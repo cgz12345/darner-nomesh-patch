@@ -81,7 +81,7 @@ index 1bb231a..c2d2486 100644
              crate::copystat::create(|| unsafe {
                  device.CreateUnorderedAccessView(
 diff --git a/crates/darner-gpu/src/draw.rs b/crates/darner-gpu/src/draw.rs
-index 0427c15..5fd4919 100644
+index 0427c15..6f4c692 100644
 --- a/crates/darner-gpu/src/draw.rs
 +++ b/crates/darner-gpu/src/draw.rs
 @@ -3048,6 +3048,20 @@ impl State {
@@ -419,7 +419,7 @@ index 0427c15..5fd4919 100644
          let ran = if let Some(([x, y, z], _total)) = grid
              && mesh_test() != 1
              && mesh_kept(self.pipeline)
-@@ -6393,6 +6427,401 @@ impl State {
+@@ -6393,6 +6427,412 @@ impl State {
          }
      }
  
@@ -522,6 +522,7 @@ index 0427c15..5fd4919 100644
 +        if total == 0 {
 +            return true;
 +        }
++        unsettle_indirect(list);
 +        self.follow_host_list(list);
 +        let cap = bufs.group_cap(emu.info.group_bytes());
 +        let l = &list.list;
@@ -619,15 +620,23 @@ index 0427c15..5fd4919 100644
 +        if max == 0 {
 +            return true;
 +        }
++        self.window = None;
++        unsettle_indirect(list);
 +        self.follow_host_list(list);
-+        let len = u64::from(stride) * u64::from(max);
++        let safe_max = max.min((args.left(arguments) / u64::from(stride.max(4))) as u32);
++        if safe_max == 0 {
++            return true;
++        }
++        let len = u64::from(stride) * u64::from(safe_max);
 +        args.refresh(list, arguments, len);
++        list.keep(&args.buffer);
 +        let args_gpu = args.gpu(arguments);
 +        let args_base = args_gpu & !15;
 +        let args_off = (args_gpu - args_base) as u32;
 +
 +        let (count_base, count_off, has_count) = if let Some((c, c_addr)) = &counter {
 +            c.refresh(list, *c_addr, 4);
++            list.keep(&c.buffer);
 +            let c_gpu = c.gpu(*c_addr);
 +            let c_base = c_gpu & !15;
 +            (c_base, (c_gpu - c_base) as u32, 1u32)
@@ -657,7 +666,7 @@ index 0427c15..5fd4919 100644
 +            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 +        );
 +        let prep_consts: [u32; 8] = [
-+            max,
++            safe_max,
 +            stride,
 +            cap,
 +            emu.info.max_primitives,
@@ -722,6 +731,8 @@ index 0427c15..5fd4919 100644
 +            D3D12_RESOURCE_STATE_COMMON,
 +            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 +        );
++        #[cfg(feature = "diagnostics")]
++        list.note_op(|| self.op_text(format!("mesh-emu-indirect-cs {safe_max}x"), true));
 +        // SAFETY: an open list with `emu.cs_root` bound and live indirect buffers.
 +        unsafe {
 +            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
@@ -821,7 +832,7 @@ index 0427c15..5fd4919 100644
      /// The walls trace (`crate::host::walls_trace`): one log line per
      /// frame with the draws of its main pass (four or more colour targets)
      /// by scissor rectangle, and how often each of the title's culling
-@@ -7723,6 +8152,15 @@ impl State {
+@@ -7723,6 +8163,15 @@ impl State {
          };
          #[cfg(feature = "diagnostics")]
          crate::copystat::stage("ei.lookup", &mut mark);
