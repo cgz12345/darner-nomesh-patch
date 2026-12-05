@@ -1,8 +1,8 @@
 diff --git a/apps/darner/src/play.rs b/apps/darner/src/play.rs
-index 34fbcbe..79910b0 100644
+index 34fbcbe..413723b 100644
 --- a/apps/darner/src/play.rs
 +++ b/apps/darner/src/play.rs
-@@ -374,6 +374,10 @@ const KEPT: &[&str] = &[
+@@ -374,6 +374,11 @@ const KEPT: &[&str] = &[
      "DARNER_VEHICLE_AUTO_CENTER",
      "DARNER_PROMPTS",
      "DARNER_VIEW_START_REMAINDER",
@@ -10,6 +10,7 @@ index 34fbcbe..79910b0 100644
 +    "DARNER_NO_BARYCENTRICS",
 +    "DARNER_SKIP_SHADOW_MESH",
 +    "DARNER_MESH_EMU_MB",
++    "DARNER_D3D12_DRED",
  ];
  
  /// The switch that turns [`auto_switches`] on (`DARNER_AUTO_SWITCHES=1`, in the settings file or
@@ -80,7 +81,7 @@ index 1bb231a..c2d2486 100644
              crate::copystat::create(|| unsafe {
                  device.CreateUnorderedAccessView(
 diff --git a/crates/darner-gpu/src/draw.rs b/crates/darner-gpu/src/draw.rs
-index 0427c15..8a60e8f 100644
+index 0427c15..5fd4919 100644
 --- a/crates/darner-gpu/src/draw.rs
 +++ b/crates/darner-gpu/src/draw.rs
 @@ -3048,6 +3048,20 @@ impl State {
@@ -418,7 +419,7 @@ index 0427c15..8a60e8f 100644
          let ran = if let Some(([x, y, z], _total)) = grid
              && mesh_test() != 1
              && mesh_kept(self.pipeline)
-@@ -6393,6 +6427,377 @@ impl State {
+@@ -6393,6 +6427,401 @@ impl State {
          }
      }
  
@@ -539,6 +540,12 @@ index 0427c15..8a60e8f 100644
 +            ) {
 +                return false;
 +            }
++            crate::mesh_emu::transition(
++                l,
++                &slot.output,
++                D3D12_RESOURCE_STATE_COMMON,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            );
 +            // SAFETY: an open list with `emu.cs_root` bound and live buffers.
 +            unsafe {
 +                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
@@ -637,6 +644,18 @@ index 0427c15..8a60e8f 100644
 +        if let Some((c, _)) = &counter {
 +            crate::mesh_emu::uav_barrier(l, &c.buffer);
 +        }
++        crate::mesh_emu::transition(
++            l,
++            &slot.indirect,
++            D3D12_RESOURCE_STATE_COMMON,
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++        );
++        crate::mesh_emu::transition(
++            l,
++            &slot.slot_map,
++            D3D12_RESOURCE_STATE_COMMON,
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++        );
 +        let prep_consts: [u32; 8] = [
 +            max,
 +            stride,
@@ -697,6 +716,12 @@ index 0427c15..8a60e8f 100644
 +            );
 +            return false;
 +        }
++        crate::mesh_emu::transition(
++            l,
++            &slot.output,
++            D3D12_RESOURCE_STATE_COMMON,
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++        );
 +        // SAFETY: an open list with `emu.cs_root` bound and live indirect buffers.
 +        unsafe {
 +            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
@@ -796,7 +821,7 @@ index 0427c15..8a60e8f 100644
      /// The walls trace (`crate::host::walls_trace`): one log line per
      /// frame with the draws of its main pass (four or more colour targets)
      /// by scissor rectangle, and how often each of the title's culling
-@@ -7723,6 +8128,15 @@ impl State {
+@@ -7723,6 +8152,15 @@ impl State {
          };
          #[cfg(feature = "diagnostics")]
          crate::copystat::stage("ei.lookup", &mut mark);
@@ -813,9 +838,20 @@ index 0427c15..8a60e8f 100644
              .then(|| host_signature(kind, stride))
              .flatten()
 diff --git a/crates/darner-gpu/src/host.rs b/crates/darner-gpu/src/host.rs
-index ec5a44a..9b1b20d 100644
+index ec5a44a..ee8b529 100644
 --- a/crates/darner-gpu/src/host.rs
 +++ b/crates/darner-gpu/src/host.rs
+@@ -1686,8 +1686,8 @@ pub(crate) fn dred_kept() -> (bool, bool) {
+         if asked.as_ref().is_some_and(|v| v == "0") {
+             return (false, false);
+         }
+-        let rt_crumbs = asked.is_some_and(|v| v == "1" || v == "light") && crate::hwrt::requested();
+-        (true, dred_on() || dred_light() || rt_crumbs)
++        let asked_crumbs = asked.is_some_and(|v| v == "1" || v == "light");
++        (true, dred_on() || dred_light() || asked_crumbs)
+     })
+ }
+ 
 @@ -2091,7 +2091,10 @@ pub(crate) fn host_made() -> Option<&'static Host> {
  
  pub(crate) fn host() -> Option<&'static Host> {
