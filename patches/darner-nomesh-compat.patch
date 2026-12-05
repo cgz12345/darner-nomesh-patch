@@ -81,7 +81,7 @@ index 1bb231a..c2d2486 100644
              crate::copystat::create(|| unsafe {
                  device.CreateUnorderedAccessView(
 diff --git a/crates/darner-gpu/src/draw.rs b/crates/darner-gpu/src/draw.rs
-index 0427c15..6f4c692 100644
+index 0427c15..a7ed4fb 100644
 --- a/crates/darner-gpu/src/draw.rs
 +++ b/crates/darner-gpu/src/draw.rs
 @@ -3048,6 +3048,20 @@ impl State {
@@ -419,7 +419,7 @@ index 0427c15..6f4c692 100644
          let ran = if let Some(([x, y, z], _total)) = grid
              && mesh_test() != 1
              && mesh_kept(self.pipeline)
-@@ -6393,6 +6427,412 @@ impl State {
+@@ -6393,6 +6427,427 @@ impl State {
          }
      }
  
@@ -649,21 +649,26 @@ index 0427c15..6f4c692 100644
 +        let l = &list.list;
 +        // Ensure any preceding GPU compute pass that filled the indirect
 +        // argument or count buffers has completed before PREP_SOURCE reads them.
-+        crate::mesh_emu::uav_barrier(l, &args.buffer);
++        // Only emit UAV barriers on resources that actually allow UAV access
++        // (upload-heap buffers reject UAV barriers and fail list.Close()).
++        crate::mesh_emu::uav_barrier_if_uav(l, &args.buffer);
 +        if let Some((c, _)) = &counter {
-+            crate::mesh_emu::uav_barrier(l, &c.buffer);
++            crate::mesh_emu::uav_barrier_if_uav(l, &c.buffer);
 +        }
-+        crate::mesh_emu::transition(
++        crate::mesh_emu::transitions(
 +            l,
-+            &slot.indirect,
-+            D3D12_RESOURCE_STATE_COMMON,
-+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+        );
-+        crate::mesh_emu::transition(
-+            l,
-+            &slot.slot_map,
-+            D3D12_RESOURCE_STATE_COMMON,
-+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            &[
++                (
++                    &slot.indirect,
++                    D3D12_RESOURCE_STATE_COMMON,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                ),
++                (
++                    &slot.slot_map,
++                    D3D12_RESOURCE_STATE_COMMON,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                ),
++            ],
 +        );
 +        let prep_consts: [u32; 8] = [
 +            safe_max,
@@ -689,17 +694,20 @@ index 0427c15..6f4c692 100644
 +        self.host_roots[1] = 0;
 +        self.host_pipeline = 0;
 +
-+        crate::mesh_emu::transition(
++        crate::mesh_emu::transitions(
 +            l,
-+            &slot.indirect,
-+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-+        );
-+        crate::mesh_emu::transition(
-+            l,
-+            &slot.slot_map,
-+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++            &[
++                (
++                    &slot.indirect,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                ),
++                (
++                    &slot.slot_map,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                ),
++            ],
 +        );
 +
 +        if !self.bind_inner(
@@ -711,17 +719,20 @@ index 0427c15..6f4c692 100644
 +            false,
 +            true,
 +        ) {
-+            crate::mesh_emu::transition(
++            crate::mesh_emu::transitions(
 +                l,
-+                &slot.indirect,
-+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-+                D3D12_RESOURCE_STATE_COMMON,
-+            );
-+            crate::mesh_emu::transition(
-+                l,
-+                &slot.slot_map,
-+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+                D3D12_RESOURCE_STATE_COMMON,
++                &[
++                    (
++                        &slot.indirect,
++                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                        D3D12_RESOURCE_STATE_COMMON,
++                    ),
++                    (
++                        &slot.slot_map,
++                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                        D3D12_RESOURCE_STATE_COMMON,
++                    ),
++                ],
 +            );
 +            return false;
 +        }
@@ -764,23 +775,25 @@ index 0427c15..6f4c692 100644
 +        );
 +
 +        if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
-+            crate::mesh_emu::transition(
++            crate::mesh_emu::transitions(
 +                l,
-+                &slot.output,
-+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+                D3D12_RESOURCE_STATE_COMMON,
-+            );
-+            crate::mesh_emu::transition(
-+                l,
-+                &slot.indirect,
-+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-+                D3D12_RESOURCE_STATE_COMMON,
-+            );
-+            crate::mesh_emu::transition(
-+                l,
-+                &slot.slot_map,
-+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+                D3D12_RESOURCE_STATE_COMMON,
++                &[
++                    (
++                        &slot.output,
++                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                        D3D12_RESOURCE_STATE_COMMON,
++                    ),
++                    (
++                        &slot.indirect,
++                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                        D3D12_RESOURCE_STATE_COMMON,
++                    ),
++                    (
++                        &slot.slot_map,
++                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                        D3D12_RESOURCE_STATE_COMMON,
++                    ),
++                ],
 +            );
 +            return false;
 +        }
@@ -801,23 +814,25 @@ index 0427c15..6f4c692 100644
 +        }
 +        self.mesh_scissor(list, false);
 +
-+        crate::mesh_emu::transition(
++        crate::mesh_emu::transitions(
 +            l,
-+            &slot.output,
-+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+            D3D12_RESOURCE_STATE_COMMON,
-+        );
-+        crate::mesh_emu::transition(
-+            l,
-+            &slot.indirect,
-+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-+            D3D12_RESOURCE_STATE_COMMON,
-+        );
-+        crate::mesh_emu::transition(
-+            l,
-+            &slot.slot_map,
-+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+            D3D12_RESOURCE_STATE_COMMON,
++            &[
++                (
++                    &slot.output,
++                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                    D3D12_RESOURCE_STATE_COMMON,
++                ),
++                (
++                    &slot.indirect,
++                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                    D3D12_RESOURCE_STATE_COMMON,
++                ),
++                (
++                    &slot.slot_map,
++                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                    D3D12_RESOURCE_STATE_COMMON,
++                ),
++            ],
 +        );
 +
 +        if self.topology_set && self.topology != 4 {
@@ -832,7 +847,7 @@ index 0427c15..6f4c692 100644
      /// The walls trace (`crate::host::walls_trace`): one log line per
      /// frame with the draws of its main pass (four or more colour targets)
      /// by scissor rectangle, and how often each of the title's culling
-@@ -7723,6 +8163,15 @@ impl State {
+@@ -7723,6 +8178,15 @@ impl State {
          };
          #[cfg(feature = "diagnostics")]
          crate::copystat::stage("ei.lookup", &mut mark);
@@ -959,10 +974,10 @@ index b016bde..65dceef 100644
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 diff --git a/crates/darner-gpu/src/mesh_emu.rs b/crates/darner-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..18a8221
+index 0000000..ed7c0e1
 --- /dev/null
 +++ b/crates/darner-gpu/src/mesh_emu.rs
-@@ -0,0 +1,1345 @@
+@@ -0,0 +1,1387 @@
 +//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`darner_shader::emit::MeshEmu`).
 +//!
@@ -983,13 +998,13 @@ index 0000000..18a8221
 +
 +use crate::host::{Host, host};
 +
-+/// Number of output buffer slots in the ring. Emulated draws synchronize CS ->
-+/// DrawInstanced on the same command list, so a single slot suffices and keeps
-+/// VRAM overhead minimal on 16 GB cards.
-+const RING: usize = 1;
++/// Number of output buffer slots in the ring. Using 4 slots lets consecutive
++/// emulated mesh draws overlap on the GPU (draw N's pixel shader overlaps with
++/// draw N+1's PREP + mesh CS) while keeping total VRAM at ~128 MiB (4 x 32 MiB).
++const RING: usize = 4;
 +
-+/// Fallback sizes for the intermediate vertex/primitive output buffer.
-+const OUTPUT_FALLBACK_SIZES: &[u64] = &[128 << 20, 64 << 20, 32 << 20];
++/// Fallback per-slot sizes for the intermediate vertex/primitive output buffer.
++const OUTPUT_FALLBACK_SIZES: &[u64] = &[32 << 20, 16 << 20, 8 << 20];
 +
 +/// Maximum number of mesh groups tracked in `slot_map` per indirect batch.
 +pub(crate) const MAX_GROUP_CAP: u32 = 4096;
@@ -1048,9 +1063,16 @@ index 0000000..18a8221
 +    BUFFERS.get_or_init(|| create_buffers(host()?)).as_ref()
 +}
 +
-+/// Emits a UAV barrier on `resource`.
-+#[allow(dead_code)]
-+pub(crate) fn uav_barrier(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
++/// Emits a UAV barrier on `resource` ONLY if it was created with
++/// `D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS`. Calling `ResourceBarrier(UAV)`
++/// on an upload-heap buffer makes `ID3D12GraphicsCommandList::Close()` fail
++/// with `E_FAIL (0x80004005)`.
++pub(crate) fn uav_barrier_if_uav(list: &ID3D12GraphicsCommandList, resource: &ID3D12Resource) {
++    // SAFETY: live D3D12 resource.
++    let flags = unsafe { resource.GetDesc() }.Flags;
++    if (flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0) == 0 {
++        return;
++    }
 +    let barrier = D3D12_RESOURCE_BARRIER {
 +        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
 +        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1063,6 +1085,35 @@ index 0000000..18a8221
 +    // SAFETY: `resource` is alive for the duration of this call; `ManuallyDrop`
 +    // avoids double-releasing the borrowed reference.
 +    unsafe { list.ResourceBarrier(&[barrier]) };
++}
++
++/// Emits up to 3 resource state transitions in a single `ResourceBarrier` call.
++pub(crate) fn transitions(
++    list: &ID3D12GraphicsCommandList,
++    items: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)],
++) {
++    let mut barriers = Vec::with_capacity(items.len());
++    for &(resource, before, after) in items {
++        if before == after {
++            continue;
++        }
++        barriers.push(D3D12_RESOURCE_BARRIER {
++            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
++            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++            Anonymous: D3D12_RESOURCE_BARRIER_0 {
++                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
++                    pResource: unsafe { std::mem::transmute_copy(resource) },
++                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                    StateBefore: before,
++                    StateAfter: after,
++                }),
++            },
++        });
++    }
++    if !barriers.is_empty() {
++        // SAFETY: all resources are alive for the duration of this call.
++        unsafe { list.ResourceBarrier(&barriers) };
++    }
 +}
 +
 +/// Emits a resource state transition on `resource` if `before != after`.
@@ -1482,17 +1533,23 @@ index 0000000..18a8221
 +            1,   // has_count_buf
 +            0,   // dispatch_arg_offset
 +        ];
-+        transition(
++        // Verify uav_barrier_if_uav safely skips upload-heap buffers (otherwise list.Close fails with E_FAIL).
++        uav_barrier_if_uav(&list, &args_buf);
++        uav_barrier_if_uav(&list, &count_buf);
++        transitions(
 +            &list,
-+            &slot.indirect,
-+            D3D12_RESOURCE_STATE_COMMON,
-+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+        );
-+        transition(
-+            &list,
-+            &slot.slot_map,
-+            D3D12_RESOURCE_STATE_COMMON,
-+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            &[
++                (
++                    &slot.indirect,
++                    D3D12_RESOURCE_STATE_COMMON,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                ),
++                (
++                    &slot.slot_map,
++                    D3D12_RESOURCE_STATE_COMMON,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                ),
++            ],
 +        );
 +        unsafe {
 +            list.SetComputeRootSignature(&bufs.prep_root);
