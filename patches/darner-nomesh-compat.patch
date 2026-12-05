@@ -81,7 +81,7 @@ index 1bb231a..c2d2486 100644
              crate::copystat::create(|| unsafe {
                  device.CreateUnorderedAccessView(
 diff --git a/crates/darner-gpu/src/draw.rs b/crates/darner-gpu/src/draw.rs
-index 0427c15..3e27ee6 100644
+index 0427c15..648735b 100644
 --- a/crates/darner-gpu/src/draw.rs
 +++ b/crates/darner-gpu/src/draw.rs
 @@ -3048,6 +3048,20 @@ impl State {
@@ -419,7 +419,7 @@ index 0427c15..3e27ee6 100644
          let ran = if let Some(([x, y, z], _total)) = grid
              && mesh_test() != 1
              && mesh_kept(self.pipeline)
-@@ -6393,6 +6427,459 @@ impl State {
+@@ -6393,6 +6427,481 @@ impl State {
          }
      }
  
@@ -657,11 +657,20 @@ index 0427c15..3e27ee6 100644
 +            crate::mesh_emu::uav_barrier_if_uav(l, &c.buffer);
 +        }
 +        if single_fast {
-+            crate::mesh_emu::transition(
++            crate::mesh_emu::transitions(
 +                l,
-+                &slot.indirect,
-+                D3D12_RESOURCE_STATE_COMMON,
-+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                &[
++                    (
++                        &slot.indirect,
++                        D3D12_RESOURCE_STATE_COMMON,
++                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    ),
++                    (
++                        &slot.output,
++                        D3D12_RESOURCE_STATE_COMMON,
++                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    ),
++                ],
 +            );
 +        } else {
 +            crate::mesh_emu::transitions(
@@ -674,6 +683,11 @@ index 0427c15..3e27ee6 100644
 +                    ),
 +                    (
 +                        &slot.slot_map,
++                        D3D12_RESOURCE_STATE_COMMON,
++                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    ),
++                    (
++                        &slot.output,
 +                        D3D12_RESOURCE_STATE_COMMON,
 +                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
 +                    ),
@@ -739,11 +753,20 @@ index 0427c15..3e27ee6 100644
 +            true,
 +        ) {
 +            if single_fast {
-+                crate::mesh_emu::transition(
++                crate::mesh_emu::transitions(
 +                    l,
-+                    &slot.indirect,
-+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-+                    D3D12_RESOURCE_STATE_COMMON,
++                    &[
++                        (
++                            &slot.indirect,
++                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                            D3D12_RESOURCE_STATE_COMMON,
++                        ),
++                        (
++                            &slot.output,
++                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                            D3D12_RESOURCE_STATE_COMMON,
++                        ),
++                    ],
 +                );
 +            } else {
 +                crate::mesh_emu::transitions(
@@ -759,17 +782,16 @@ index 0427c15..3e27ee6 100644
 +                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
 +                            D3D12_RESOURCE_STATE_COMMON,
 +                        ),
++                        (
++                            &slot.output,
++                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                            D3D12_RESOURCE_STATE_COMMON,
++                        ),
 +                    ],
 +                );
 +            }
 +            return false;
 +        }
-+        crate::mesh_emu::transition(
-+            l,
-+            &slot.output,
-+            D3D12_RESOURCE_STATE_COMMON,
-+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+        );
 +        #[cfg(feature = "diagnostics")]
 +        list.note_op(|| self.op_text(format!("mesh-emu-indirect-cs {safe_max}x"), true));
 +        // SAFETY: an open list with `emu.cs_root` bound and live indirect buffers.
@@ -879,7 +901,7 @@ index 0427c15..3e27ee6 100644
      /// The walls trace (`crate::host::walls_trace`): one log line per
      /// frame with the draws of its main pass (four or more colour targets)
      /// by scissor rectangle, and how often each of the title's culling
-@@ -7723,6 +8210,15 @@ impl State {
+@@ -7723,6 +8232,15 @@ impl State {
          };
          #[cfg(feature = "diagnostics")]
          crate::copystat::stage("ei.lookup", &mut mark);
@@ -1006,10 +1028,10 @@ index b016bde..65dceef 100644
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 diff --git a/crates/darner-gpu/src/mesh_emu.rs b/crates/darner-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..5dae15d
+index 0000000..98aba36
 --- /dev/null
 +++ b/crates/darner-gpu/src/mesh_emu.rs
-@@ -0,0 +1,1397 @@
+@@ -0,0 +1,1398 @@
 +//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`darner_shader::emit::MeshEmu`).
 +//!
@@ -1030,10 +1052,11 @@ index 0000000..5dae15d
 +
 +use crate::host::{Host, host};
 +
-+/// Number of output buffer slots in the ring. Using 16 slots lets up to 16
-+/// consecutive emulated mesh draws overlap across Volta's 80 SMs while using
-+/// only ~256 MiB total VRAM (16 x 16 MiB).
-+const RING: usize = 16;
++/// Number of output buffer slots in the ring. Using 32 slots takes advantage of
++/// high-VRAM GPUs (e.g. V100 16 GB HBM2 at 900 GB/s) so up to 32 consecutive
++/// emulated mesh draws never contend on the same output/indirect buffers, while
++/// falling back cleanly to 8 MiB / 4 MiB per slot on 8 GB cards.
++const RING: usize = 32;
 +
 +/// Fallback per-slot sizes for the intermediate vertex/primitive output buffer.
 +const OUTPUT_FALLBACK_SIZES: &[u64] = &[16 << 20, 8 << 20, 4 << 20];
@@ -3980,10 +4003,10 @@ index 1f50248..0db3c19 100644
          };
 diff --git a/crates/darner-shader/src/emit/mesh_emu.rs b/crates/darner-shader/src/emit/mesh_emu.rs
 new file mode 100644
-index 0000000..0ef4a62
+index 0000000..6627ef2
 --- /dev/null
 +++ b/crates/darner-shader/src/emit/mesh_emu.rs
-@@ -0,0 +1,644 @@
+@@ -0,0 +1,646 @@
 +//! Mesh shader emulation (`cs_6_6` + generated unpack `vs_6_6`) for SM 6.6
 +//! GPUs that lack hardware mesh shaders (`D3D12_MESH_SHADER_TIER_NOT_SUPPORTED`),
 +//! such as NVIDIA Volta (V100), Pascal (GTX 10xx), and AMD RDNA1 (RX 5000).
@@ -4177,15 +4200,17 @@ index 0000000..0ef4a62
 +    s.m.terminate(e, Term::CondBr(culled, cull_bb, draw_bb));
 +
 +    // Culled primitive: write quiet NaN to SV_Position so the rasterizer drops
-+    // the triangle regardless of depth-clip settings, and zero other outputs.
++    // the triangle regardless of depth-clip settings, and `undef` to all other
++    // outputs so the GPU compiler skips unnecessary register writes.
++    let undef_f32 = s.m.undef(s.t.f32);
 +    for (id, out) in plan.iter().enumerate() {
 +        for c in 0..out.sig.cols {
 +            let (suffix, val) = if out.sig.kind == 3 {
 +                (".f32", s.m.f32(0x7FC0_0000))
 +            } else if out.sig.comp == 9 {
-+                (".f32", s.m.f32(0))
++                (".f32", undef_f32)
 +            } else {
-+                (".i32", zero_i)
++                (".i32", undef_i32)
 +            };
 +            let id_k = s.m.i32(id as u32);
 +            let col_k = s.m.i8(c);
