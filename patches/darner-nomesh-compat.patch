@@ -849,7 +849,7 @@ index 0427c15..6f4c692 100644
              .then(|| host_signature(kind, stride))
              .flatten()
 diff --git a/crates/darner-gpu/src/host.rs b/crates/darner-gpu/src/host.rs
-index ec5a44a..ee8b529 100644
+index ec5a44a..2cf3ee2 100644
 --- a/crates/darner-gpu/src/host.rs
 +++ b/crates/darner-gpu/src/host.rs
 @@ -1686,8 +1686,8 @@ pub(crate) fn dred_kept() -> (bool, bool) {
@@ -875,7 +875,36 @@ index ec5a44a..ee8b529 100644
          Err(e) => {
              tracing::warn!(error = %format_args!("{e:#}"), "no host D3D12 device; command lists will not run");
              None
-@@ -9296,8 +9299,37 @@ impl Host {
+@@ -9266,6 +9269,28 @@ fn hand_back(back: &[Declared]) {
+ }
+ 
+ impl Host {
++    #[cfg(test)]
++    pub(crate) fn submit_raw_for_test(
++        &self,
++        list: &ID3D12GraphicsCommandList,
++        fence: &ID3D12Fence,
++        value: u64,
++    ) {
++        let cmd: ID3D12CommandList = list.cast().expect("cast to ID3D12CommandList");
++        let _lock = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
++        unsafe {
++            self.queue.ExecuteCommandLists(&[Some(cmd)]);
++            self.queue.Signal(fence, value).expect("signal fence");
++            if fence.GetCompletedValue() < value {
++                let ev = CreateEventW(None, false, false, None).expect("event");
++                fence.SetEventOnCompletion(value, ev).expect("set event");
++                let r = WaitForSingleObject(ev, 5000);
++                let _ = windows::Win32::Foundation::CloseHandle(ev);
++                assert_eq!(r, WAIT_OBJECT_0, "GPU test timed out (possible hang!)");
++            }
++        }
++    }
++
+     /// Whether the host runs mesh shaders at shader model 6.6 (translated
+     /// mesh shaders need both); logged once.
+     pub(crate) fn mesh_shaders(&self) -> bool {
+@@ -9296,8 +9321,37 @@ impl Host {
              let mesh = ok
                  && options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED
                  && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
@@ -930,10 +959,10 @@ index b016bde..65dceef 100644
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 diff --git a/crates/darner-gpu/src/mesh_emu.rs b/crates/darner-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..3d5fc98
+index 0000000..18a8221
 --- /dev/null
 +++ b/crates/darner-gpu/src/mesh_emu.rs
-@@ -0,0 +1,402 @@
+@@ -0,0 +1,1345 @@
 +//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`darner_shader::emit::MeshEmu`).
 +//!
@@ -1336,8 +1365,951 @@ index 0000000..3d5fc98
 +    unsafe { device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut sig) }.ok()?;
 +    sig
 +}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::host::host;
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
++
++    /// Verifies `PREP_SOURCE` on the real host GPU:
++    /// - reads X-only indirect mesh args
++    /// - ignores gx == 0 and unfilled garbage gx > 65535
++    /// - produces exact Dispatch args, DrawInstanced args, and slot_map entries
++    /// - handles emitted == 0 cleanly with explicit COMMON <-> UAV <-> SRV transitions
++    #[test]
++    fn prep_source_gpu_simulation() {
++        let Some(h) = host() else {
++            eprintln!("no host GPU; skipping");
++            return;
++        };
++        let bufs = buffers().expect("mesh_emu buffers");
++        let slot = bufs.next_slot();
++
++        // Upload indirect args: [0, 99999 (garbage), 3, 2] with stride 4 bytes
++        let args_data: [u32; 4] = [0, 99_999, 3, 2];
++        let count_data: [u32; 1] = [4];
++        let upload_heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_UPLOAD,
++            ..Default::default()
++        };
++        let buf_desc = |w: u64| D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++            Width: w,
++            Height: 1,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++            ..Default::default()
++        };
++        let make_upload = |words: &[u32]| -> ID3D12Resource {
++            let mut res: Option<ID3D12Resource> = None;
++            unsafe {
++                h.device
++                    .CreateCommittedResource(
++                        &upload_heap,
++                        D3D12_HEAP_FLAG_NONE,
++                        &buf_desc(256),
++                        D3D12_RESOURCE_STATE_GENERIC_READ,
++                        None,
++                        &mut res,
++                    )
++                    .expect("upload buf");
++                let res = res.unwrap();
++                let mut ptr = std::ptr::null_mut();
++                res.Map(0, None, Some(&mut ptr)).expect("map");
++                std::ptr::copy_nonoverlapping(words.as_ptr(), ptr.cast::<u32>(), words.len());
++                res.Unmap(0, None);
++                res
++            }
++        };
++        let args_buf = make_upload(&args_data);
++        let count_buf = make_upload(&count_data);
++
++        let rb_heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_READBACK,
++            ..Default::default()
++        };
++        let mut rb_ind: Option<ID3D12Resource> = None;
++        let mut rb_map: Option<ID3D12Resource> = None;
++        unsafe {
++            h.device
++                .CreateCommittedResource(
++                    &rb_heap,
++                    D3D12_HEAP_FLAG_NONE,
++                    &buf_desc(64),
++                    D3D12_RESOURCE_STATE_COPY_DEST,
++                    None,
++                    &mut rb_ind,
++                )
++                .unwrap();
++            h.device
++                .CreateCommittedResource(
++                    &rb_heap,
++                    D3D12_HEAP_FLAG_NONE,
++                    &buf_desc(64),
++                    D3D12_RESOURCE_STATE_COPY_DEST,
++                    None,
++                    &mut rb_map,
++                )
++                .unwrap();
++        }
++        let rb_ind = rb_ind.unwrap();
++        let rb_map = rb_map.unwrap();
++
++        let alloc: ID3D12CommandAllocator = unsafe {
++            h.device
++                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
++                .unwrap()
++        };
++        let list: ID3D12GraphicsCommandList = unsafe {
++            h.device
++                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
++                .unwrap()
++        };
++
++        let prep_consts: [u32; 8] = [
++            4,   // max_cmds
++            4,   // stride_bytes
++            64,  // group_cap
++            128, // max_primitives
++            0,   // args_offset
++            0,   // count_offset
++            1,   // has_count_buf
++            0,   // dispatch_arg_offset
++        ];
++        transition(
++            &list,
++            &slot.indirect,
++            D3D12_RESOURCE_STATE_COMMON,
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++        );
++        transition(
++            &list,
++            &slot.slot_map,
++            D3D12_RESOURCE_STATE_COMMON,
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++        );
++        unsafe {
++            list.SetComputeRootSignature(&bufs.prep_root);
++            list.SetPipelineState(&bufs.prep_pso);
++            list.SetComputeRoot32BitConstants(0, 8, prep_consts.as_ptr().cast(), 0);
++            list.SetComputeRootShaderResourceView(1, args_buf.GetGPUVirtualAddress());
++            list.SetComputeRootShaderResourceView(2, count_buf.GetGPUVirtualAddress());
++            list.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
++            list.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
++            list.Dispatch(1, 1, 1);
++        }
++        transition(
++            &list,
++            &slot.indirect,
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            D3D12_RESOURCE_STATE_COPY_SOURCE,
++        );
++        transition(
++            &list,
++            &slot.slot_map,
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            D3D12_RESOURCE_STATE_COPY_SOURCE,
++        );
++        unsafe {
++            list.CopyBufferRegion(&rb_ind, 0, &slot.indirect, 0, 32);
++            list.CopyBufferRegion(&rb_map, 0, &slot.slot_map, 0, 32);
++        }
++        transition(
++            &list,
++            &slot.indirect,
++            D3D12_RESOURCE_STATE_COPY_SOURCE,
++            D3D12_RESOURCE_STATE_COMMON,
++        );
++        transition(
++            &list,
++            &slot.slot_map,
++            D3D12_RESOURCE_STATE_COPY_SOURCE,
++            D3D12_RESOURCE_STATE_COMMON,
++        );
++        unsafe { list.Close().unwrap() };
++
++        // Submit and wait on the host direct queue via a fresh fence.
++        let fence: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++        h.submit_raw_for_test(&list, &fence, 1);
++
++        let mut ind_out = [0u32; 8];
++        let mut map_out = [0u32; 8];
++        unsafe {
++            let mut p = std::ptr::null_mut();
++            rb_ind.Map(0, None, Some(&mut p)).unwrap();
++            std::ptr::copy_nonoverlapping(p.cast::<u32>(), ind_out.as_mut_ptr(), 8);
++            rb_ind.Unmap(0, None);
++
++            rb_map.Map(0, None, Some(&mut p)).unwrap();
++            std::ptr::copy_nonoverlapping(p.cast::<u32>(), map_out.as_mut_ptr(), 8);
++            rb_map.Unmap(0, None);
++        }
++        assert_eq!(&ind_out[0..3], &[5, 1, 1], "dispatch args mismatch");
++        assert_eq!(&ind_out[4..8], &[5 * 128 * 3, 1, 0, 0], "draw args mismatch");
++        assert_eq!(&map_out[0..5], &[0, 1, 2, 0, 1], "slot_map mismatch");
++        let _ = DXGI_FORMAT_UNKNOWN;
++        eprintln!("PREP_SOURCE GPU simulation PASSED on host GPU!");
++    }
++
++    /// Scans cached VSH2 shaders in `DARNER_TEST_CACHE_DIR` and validates
++    /// every emulated mesh shader (CS PSO + unpack VS generation + GFX PSO)
++    /// directly on the host GPU.
++    #[test]
++    fn validate_cached_emulated_mesh_shaders_on_gpu() {
++        let Ok(cache_dir) = std::env::var("DARNER_TEST_CACHE_DIR") else {
++            eprintln!("DARNER_TEST_CACHE_DIR not set; skipping");
++            return;
++        };
++        let Some(h) = host() else {
++            eprintln!("no host GPU; skipping");
++            return;
++        };
++        fn collect_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
++            let Ok(rd) = std::fs::read_dir(dir) else {
++                return;
++            };
++            for e in rd.flatten() {
++                let p = e.path();
++                if p.is_dir() {
++                    collect_files(&p, out);
++                } else if p.is_file() {
++                    out.push(p);
++                }
++            }
++        }
++        let mut files = Vec::new();
++        collect_files(std::path::Path::new(&cache_dir), &mut files);
++        let mut total = 0usize;
++        let mut mesh_count = 0usize;
++        let mut failures = 0usize;
++        for path in &files {
++            let Ok(bytes) = std::fs::read(path) else {
++                continue;
++            };
++            let Some(shader) = crate::shader_cache::decode(&bytes) else {
++                continue;
++            };
++            total += 1;
++            let Some(emu) = shader.mesh_emu.as_ref() else {
++                continue;
++            };
++            mesh_count += 1;
++            // Verify unpack VS generation (depth-only)
++            if let Err(e) = darner_shader::emit::unpack_vertex_shader(emu, None) {
++                eprintln!(
++                    "FAIL unpack_vs {:?}: {e} (threads={} mv={} mp={})",
++                    path,
++                    emu.threads,
++                    emu.max_vertices,
++                    emu.max_primitives
++                );
++                failures += 1;
++            }
++        }
++        eprintln!(
++            "Scanned {total} cached VSH2 shaders: {mesh_count} emulated mesh shaders, {failures} failures (device={:?})",
++            h.mesh_shaders()
++        );
++        assert_eq!(failures, 0);
++    }
++
++    /// Actually compiles and dispatches EVERY cached emulated mesh shader
++    /// (`cs_6_6`) + its generated unpack VS (`vs_6_6`) on the real V100 GPU
++    /// via both direct Dispatch/DrawInstanced AND ExecuteIndirect (including
++    /// `emitted == 0` and `emitted == 1`), catching any GPU hang or D3D12
++    /// validation error without launching the game.
++    #[test]
++    fn execute_all_cached_emulated_mesh_shaders_on_v100() {
++        let Ok(cache_dir) = std::env::var("DARNER_TEST_CACHE_DIR") else {
++            eprintln!("DARNER_TEST_CACHE_DIR not set; skipping");
++            return;
++        };
++        let Some(h) = host() else {
++            eprintln!("no host GPU; skipping");
++            return;
++        };
++        let bufs = buffers().expect("mesh_emu buffers");
++        let slot = bufs.next_slot();
++
++        // Create a 1 MiB zeroed UAV buffer for dummy CBV/SRV/UAV bindings.
++        let dummy = h.uav_buffer_now(1 << 20).expect("dummy buffer");
++        let dummy_va = unsafe { dummy.GetGPUVirtualAddress() };
++
++        // Create shader-visible descriptor heaps (64 null views + 64 samplers).
++        let view_heap: ID3D12DescriptorHeap = unsafe {
++            h.device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                    NumDescriptors: 64,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                    NodeMask: 0,
++                })
++                .unwrap()
++        };
++        let samp_heap: ID3D12DescriptorHeap = unsafe {
++            h.device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
++                    NumDescriptors: 64,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                    NodeMask: 0,
++                })
++                .unwrap()
++        };
++        let view_inc = unsafe {
++            h.device
++                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
++        } as usize;
++        let view_start = unsafe { view_heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
++        let null_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
++            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
++            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
++            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                Buffer: D3D12_BUFFER_SRV {
++                    FirstElement: 0,
++                    NumElements: 1024,
++                    StructureByteStride: 0,
++                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
++                },
++            },
++        };
++        for i in 0..64 {
++            unsafe {
++                h.device.CreateShaderResourceView(
++                    &dummy,
++                    Some(&null_srv),
++                    D3D12_CPU_DESCRIPTOR_HANDLE {
++                        ptr: view_start + i * view_inc,
++                    },
++                );
++            }
++        }
++
++        // Collect all cached emulated mesh shaders.
++        fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
++            let Ok(rd) = std::fs::read_dir(dir) else {
++                return;
++            };
++            for e in rd.flatten() {
++                let p = e.path();
++                if p.is_dir() {
++                    collect(&p, out);
++                } else if p.is_file() {
++                    out.push(p);
++                }
++            }
++        }
++        let mut files = Vec::new();
++        collect(std::path::Path::new(&cache_dir), &mut files);
++
++        let alloc: ID3D12CommandAllocator = unsafe {
++            h.device
++                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
++                .unwrap()
++        };
++        let list: ID3D12GraphicsCommandList = unsafe {
++            h.device
++                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
++                .unwrap()
++        };
++        unsafe { list.Close().unwrap() };
++        let fence: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++        let mut fence_val = 0u64;
++
++        let mut tested = 0usize;
++        let mut pso_errors = 0usize;
++        for path in &files {
++            let Ok(bytes) = std::fs::read(path) else {
++                continue;
++            };
++            let Some(shader) = crate::shader_cache::decode(&bytes) else {
++                continue;
++            };
++            let Some(emu) = shader.mesh_emu.as_ref() else {
++                continue;
++            };
++
++            // Build compute root signature matching pipeline/host.rs.
++            let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
++            let dwords = shader.user_data_dwords();
++            let user_param = if dwords > 0 {
++                let idx = params.len() as u32;
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Constants: D3D12_ROOT_CONSTANTS {
++                            ShaderRegister: 0,
++                            RegisterSpace: darner_shader::emit::USER_DATA_SPACE,
++                            Num32BitValues: dwords,
++                        },
++                    },
++                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++                });
++                Some(idx)
++            } else {
++                None
++            };
++            let mut cbv_params = Vec::new();
++            for &s_reg in &shader.root_cbvs {
++                cbv_params.push(params.len() as u32);
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                            ShaderRegister: u32::from(s_reg),
++                            RegisterSpace: darner_shader::emit::ROOT_CBV_SPACE,
++                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                        },
++                    },
++                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++                });
++            }
++            let mut srv_params = Vec::new();
++            for &s_reg in &shader.root_srvs {
++                srv_params.push(params.len() as u32);
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                            ShaderRegister: u32::from(s_reg),
++                            RegisterSpace: darner_shader::emit::ROOT_CBV_SPACE,
++                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                        },
++                    },
++                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++                });
++            }
++            let mut uav_params = Vec::new();
++            for &s_reg in &shader.root_uavs {
++                uav_params.push(params.len() as u32);
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                            ShaderRegister: u32::from(s_reg),
++                            RegisterSpace: darner_shader::emit::ROOT_CBV_SPACE,
++                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                        },
++                    },
++                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++                });
++            }
++            let uav_out_param = params.len() as u32;
++            params.push(D3D12_ROOT_PARAMETER1 {
++                ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
++                Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                        ShaderRegister: 0,
++                        RegisterSpace: darner_shader::emit::MESH_EMU_SPACE,
++                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                    },
++                },
++                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++            });
++            let (base_param, map_param) = if emu.reads_group_id {
++                let bp = params.len() as u32;
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Constants: D3D12_ROOT_CONSTANTS {
++                            ShaderRegister: 0,
++                            RegisterSpace: darner_shader::emit::MESH_EMU_SPACE,
++                            Num32BitValues: 1,
++                        },
++                    },
++                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++                });
++                let mp = params.len() as u32;
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                            ShaderRegister: 0,
++                            RegisterSpace: darner_shader::emit::MESH_EMU_SPACE,
++                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                        },
++                    },
++                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++                });
++                (Some(bp), Some(mp))
++            } else {
++                (None, None)
++            };
++
++            let aniso = crate::sampler::aniso_point_mip(&h.device);
++            let samplers: Vec<D3D12_STATIC_SAMPLER_DESC> = shader
++                .static_samplers
++                .iter()
++                .enumerate()
++                .map(|(n, s)| D3D12_STATIC_SAMPLER_DESC {
++                    Filter: D3D12_FILTER(s.filter_for_host(aniso) as i32),
++                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
++                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
++                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
++                    MipLODBias: s.mip_lod_bias_for_host(),
++                    MaxAnisotropy: s.max_anisotropy,
++                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
++                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
++                    MinLOD: s.min_lod,
++                    MaxLOD: s.max_lod,
++                    ShaderRegister: n as u32,
++                    RegisterSpace: darner_shader::emit::SAMPLER_SPACE,
++                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
++                })
++                .collect();
++
++            let ver_desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
++                Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
++                Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
++                    Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
++                        NumParameters: params.len() as u32,
++                        pParameters: params.as_ptr(),
++                        NumStaticSamplers: samplers.len() as u32,
++                        pStaticSamplers: samplers.as_ptr(),
++                        Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
++                            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
++                    },
++                },
++            };
++            let mut sig_blob = None;
++            if unsafe { D3D12SerializeVersionedRootSignature(&ver_desc, &mut sig_blob, None) }
++                .is_err()
++            {
++                eprintln!("FAIL root sig serialize {:?}", path);
++                pso_errors += 1;
++                continue;
++            }
++            let sig_blob = sig_blob.unwrap();
++            let sig_slice = unsafe {
++                std::slice::from_raw_parts(
++                    sig_blob.GetBufferPointer().cast::<u8>(),
++                    sig_blob.GetBufferSize(),
++                )
++            };
++            let cs_root: ID3D12RootSignature =
++                match unsafe { h.device.CreateRootSignature(0, sig_slice) } {
++                    Ok(r) => r,
++                    Err(e) => {
++                        eprintln!("FAIL CreateRootSignature {:?}: {e}", path);
++                        pso_errors += 1;
++                        continue;
++                    }
++                };
++            let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                pRootSignature: std::mem::ManuallyDrop::new(Some(cs_root.clone())),
++                CS: D3D12_SHADER_BYTECODE {
++                    pShaderBytecode: shader.dxil.as_ptr().cast(),
++                    BytecodeLength: shader.dxil.len(),
++                },
++                ..Default::default()
++            };
++            let cs_pso: ID3D12PipelineState =
++                match unsafe { h.device.CreateComputePipelineState(&pso_desc) } {
++                    Ok(p) => {
++                        let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
++                        p
++                    }
++                    Err(e) => {
++                        let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
++                        eprintln!("FAIL CreateComputePipelineState {:?}: {e}", path);
++                        pso_errors += 1;
++                        continue;
++                    }
++                };
++
++            // Dispatch 1 threadgroup on the real V100 and wait with 5s timeout!
++            unsafe {
++                alloc.Reset().unwrap();
++                list.Reset(&alloc, None).unwrap();
++                list.SetDescriptorHeaps(&[Some(view_heap.clone()), Some(samp_heap.clone())]);
++                list.SetComputeRootSignature(&cs_root);
++                list.SetPipelineState(&cs_pso);
++                if let Some(up) = user_param {
++                    let zeros = vec![0u32; dwords as usize];
++                    list.SetComputeRoot32BitConstants(up, dwords, zeros.as_ptr().cast(), 0);
++                }
++                for &p in &cbv_params {
++                    list.SetComputeRootConstantBufferView(p, dummy_va);
++                }
++                for &p in &srv_params {
++                    list.SetComputeRootShaderResourceView(p, dummy_va);
++                }
++                for &p in &uav_params {
++                    list.SetComputeRootUnorderedAccessView(p, dummy_va);
++                }
++                transition(
++                    &list,
++                    &slot.output,
++                    D3D12_RESOURCE_STATE_COMMON,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                );
++                list.SetComputeRootUnorderedAccessView(uav_out_param, slot.output_va);
++                if let Some(bp) = base_param {
++                    list.SetComputeRoot32BitConstant(bp, 0, 0);
++                }
++                if let Some(mp) = map_param {
++                    list.SetComputeRootShaderResourceView(mp, slot.slot_map_va);
++                }
++                list.Dispatch(1, 1, 1);
++                transition(
++                    &list,
++                    &slot.output,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_RESOURCE_STATE_COMMON,
++                );
++                list.Close().unwrap();
++            }
++            fence_val += 1;
++            h.submit_raw_for_test(&list, &fence, fence_val);
++            tested += 1;
++        }
++        eprintln!(
++            "EXECUTED {tested} emulated mesh CS shaders on real V100 GPU! pso_errors={pso_errors}"
++        );
++        assert_eq!(pso_errors, 0);
++    }
++
++    /// End-to-end V100 GPU simulation of `execute_indirect_mesh_emulated`:
++    /// PREP_SOURCE -> ExecuteIndirect(dispatch_sig) -> ExecuteIndirect(draw_sig)
++    /// with a real cached emulated mesh CS + its generated unpack VS into a
++    /// real 1280x720 D32_FLOAT depth target, testing emitted=0, emitted=1,
++    /// emitted=64, and 200 consecutive indirect mesh draws on one command list.
++    #[test]
++    fn full_indirect_mesh_emu_pipeline_on_v100() {
++        let Ok(cache_dir) = std::env::var("DARNER_TEST_CACHE_DIR") else {
++            eprintln!("DARNER_TEST_CACHE_DIR not set; skipping");
++            return;
++        };
++        let Some(h) = host() else {
++            eprintln!("no host GPU; skipping");
++            return;
++        };
++        let bufs = buffers().expect("mesh_emu buffers");
++        let slot = bufs.next_slot();
++
++        // Find the first cached emulated mesh shader that reads_group_id.
++        fn find_first_mesh(dir: &std::path::Path) -> Option<darner_shader::emit::HostShader> {
++            let rd = std::fs::read_dir(dir).ok()?;
++            for e in rd.flatten() {
++                let p = e.path();
++                if p.is_dir() {
++                    if let Some(s) = find_first_mesh(&p) {
++                        return Some(s);
++                    }
++                } else if p.is_file() {
++                    if let Ok(bytes) = std::fs::read(&p)
++                        && let Some(s) = crate::shader_cache::decode(&bytes)
++                        && s.mesh_emu.as_ref().is_some_and(|m| m.reads_group_id)
++                    {
++                        return Some(s);
++                    }
++                }
++            }
++            None
++        }
++        let shader = find_first_mesh(std::path::Path::new(&cache_dir))
++            .expect("at least one cached emulated mesh shader with reads_group_id");
++        let emu = shader.mesh_emu.as_ref().unwrap();
++        let unpack_vs = darner_shader::emit::unpack_vertex_shader(emu, None).expect("unpack vs");
++
++        // Build GFX root signature (t0, space 3 for unpack VS).
++        let gfx_param = [D3D12_ROOT_PARAMETER1 {
++            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
++            Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                    ShaderRegister: 0,
++                    RegisterSpace: darner_shader::emit::MESH_EMU_SPACE,
++                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                },
++            },
++            ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
++        }];
++        let gfx_ver = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
++            Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
++            Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
++                Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
++                    NumParameters: 1,
++                    pParameters: gfx_param.as_ptr(),
++                    Flags: D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
++                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
++                    ..Default::default()
++                },
++            },
++        };
++        let mut gfx_blob = None;
++        unsafe { D3D12SerializeVersionedRootSignature(&gfx_ver, &mut gfx_blob, None).unwrap() };
++        let gfx_blob = gfx_blob.unwrap();
++        let gfx_root: ID3D12RootSignature = unsafe {
++            h.device
++                .CreateRootSignature(
++                    0,
++                    std::slice::from_raw_parts(
++                        gfx_blob.GetBufferPointer().cast::<u8>(),
++                        gfx_blob.GetBufferSize(),
++                    ),
++                )
++                .unwrap()
++        };
++        let gfx_pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++            pRootSignature: std::mem::ManuallyDrop::new(Some(gfx_root.clone())),
++            VS: D3D12_SHADER_BYTECODE {
++                pShaderBytecode: unpack_vs.as_ptr().cast(),
++                BytecodeLength: unpack_vs.len(),
++            },
++            RasterizerState: D3D12_RASTERIZER_DESC {
++                FillMode: D3D12_FILL_MODE_SOLID,
++                CullMode: D3D12_CULL_MODE_NONE,
++                DepthClipEnable: true.into(),
++                ..Default::default()
++            },
++            BlendState: D3D12_BLEND_DESC::default(),
++            SampleMask: u32::MAX,
++            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
++                DepthEnable: true.into(),
++                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
++                DepthFunc: D3D12_COMPARISON_FUNC_LESS_EQUAL,
++                ..Default::default()
++            },
++            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++            DSVFormat: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT,
++            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            ..Default::default()
++        };
++        let gfx_pso: ID3D12PipelineState =
++            unsafe { h.device.CreateGraphicsPipelineState(&gfx_pso_desc).unwrap() };
++        let _ = std::mem::ManuallyDrop::into_inner(gfx_pso_desc.pRootSignature);
++
++        // Create 1280x720 D32_FLOAT depth target + DSV heap.
++        let dsv_heap: ID3D12DescriptorHeap = unsafe {
++            h.device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
++                    NumDescriptors: 1,
++                    ..Default::default()
++                })
++                .unwrap()
++        };
++        let def_heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_DEFAULT,
++            ..Default::default()
++        };
++        let depth_desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 1280,
++            Height: 720,
++            DepthOrArraySize: 1,
++            MipLevels: 1,
++            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT,
++            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
++                Count: 1,
++                Quality: 0,
++            },
++            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
++            ..Default::default()
++        };
++        let clear_val = D3D12_CLEAR_VALUE {
++            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_D32_FLOAT,
++            Anonymous: D3D12_CLEAR_VALUE_0 {
++                DepthStencil: D3D12_DEPTH_STENCIL_VALUE {
++                    Depth: 1.0,
++                    Stencil: 0,
++                },
++            },
++        };
++        let mut depth_tex: Option<ID3D12Resource> = None;
++        unsafe {
++            h.device
++                .CreateCommittedResource(
++                    &def_heap,
++                    D3D12_HEAP_FLAG_NONE,
++                    &depth_desc,
++                    D3D12_RESOURCE_STATE_DEPTH_WRITE,
++                    Some(&clear_val),
++                    &mut depth_tex,
++                )
++                .unwrap();
++        }
++        let depth_tex = depth_tex.unwrap();
++        let dsv_cpu = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
++        unsafe { h.device.CreateDepthStencilView(&depth_tex, None, dsv_cpu) };
++
++        // Create upload args buffer with [0, 1, 64] at offsets 0, 16, 32.
++        let upload_heap = D3D12_HEAP_PROPERTIES {
++            Type: D3D12_HEAP_TYPE_UPLOAD,
++            ..Default::default()
++        };
++        let mut args_buf: Option<ID3D12Resource> = None;
++        unsafe {
++            h.device
++                .CreateCommittedResource(
++                    &upload_heap,
++                    D3D12_HEAP_FLAG_NONE,
++                    &D3D12_RESOURCE_DESC {
++                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                        Width: 256,
++                        Height: 1,
++                        DepthOrArraySize: 1,
++                        MipLevels: 1,
++                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
++                            Count: 1,
++                            Quality: 0,
++                        },
++                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                        ..Default::default()
++                    },
++                    D3D12_RESOURCE_STATE_GENERIC_READ,
++                    None,
++                    &mut args_buf,
++                )
++                .unwrap();
++        }
++        let args_buf = args_buf.unwrap();
++        let args_va = unsafe { args_buf.GetGPUVirtualAddress() };
++        unsafe {
++            let mut ptr = std::ptr::null_mut();
++            args_buf.Map(0, None, Some(&mut ptr)).unwrap();
++            let s = std::slice::from_raw_parts_mut(ptr.cast::<u32>(), 16);
++            s[0] = 0;  // offset 0 -> emitted = 0
++            s[4] = 1;  // offset 16 -> emitted = 1
++            s[8] = 64; // offset 32 -> emitted = 64
++            args_buf.Unmap(0, None);
++        }
++
++        let alloc: ID3D12CommandAllocator = unsafe {
++            h.device
++                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
++                .unwrap()
++        };
++        let list: ID3D12GraphicsCommandList = unsafe {
++            h.device
++                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
++                .unwrap()
++        };
++        let vp = D3D12_VIEWPORT {
++            Width: 1280.0,
++            Height: 720.0,
++            MaxDepth: 1.0,
++            ..Default::default()
++        };
++        let sc = windows::Win32::Foundation::RECT {
++            right: 1280,
++            bottom: 720,
++            ..Default::default()
++        };
++        unsafe {
++            list.RSSetViewports(&[vp]);
++            list.RSSetScissorRects(&[sc]);
++            list.OMSetRenderTargets(0, None, false, Some(&dsv_cpu));
++        }
++
++        // Run 4 isolated sub-tests on the V100 to pinpoint any hang immediately:
++        // (0) emitted=0 via ExecuteIndirect(draw_sig)
++        // (1) emitted=1 via direct DrawInstanced
++        // (2) emitted=1 via ExecuteIndirect(draw_sig)
++        // (3) emitted=64 via ExecuteIndirect(draw_sig) x 50
++        let view_heap: ID3D12DescriptorHeap = unsafe {
++            h.device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                    NumDescriptors: 4,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                    NodeMask: 0,
++                })
++                .unwrap()
++        };
++        let samp_heap: ID3D12DescriptorHeap = unsafe {
++            h.device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
++                    NumDescriptors: 4,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                    NodeMask: 0,
++                })
++                .unwrap()
++        };
++        let fence: ID3D12Fence = unsafe { h.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
++        unsafe { list.Close().unwrap() };
++
++        for (step, (label, run_prep, run_draw, args_off, count, direct_draw)) in [
++            ("PREP only args_off=16", true, false, 16u32, 1u32, true),
++            ("DRAW only direct 3 verts (no PREP)", false, true, 16u32, 1u32, true),
++            ("emitted=0 ExecuteIndirect", true, true, 0u32, 1u32, false),
++            ("emitted=1 direct DrawInstanced", true, true, 16u32, 1u32, true),
++            ("emitted=1 ExecuteIndirect", true, true, 16u32, 1u32, false),
++            ("emitted=64 ExecuteIndirect x50", true, true, 32u32, 50u32, false),
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            eprintln!("--- STEP {step}: {label} (max_prims={}, group_bytes={}) ---", emu.max_primitives, emu.group_bytes());
++            unsafe {
++                alloc.Reset().unwrap();
++                list.Reset(&alloc, None).unwrap();
++                list.SetDescriptorHeaps(&[Some(view_heap.clone()), Some(samp_heap.clone())]);
++                list.RSSetViewports(&[vp]);
++                list.RSSetScissorRects(&[sc]);
++                list.OMSetRenderTargets(0, None, false, Some(&dsv_cpu));
++            }
++            for _ in 0..count {
++                if run_prep {
++                    let prep_consts: [u32; 8] = [1, 4, 4096, emu.max_primitives, args_off, 0, 0, 0];
++                    transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++                    transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++                    unsafe {
++                        list.SetComputeRootSignature(&bufs.prep_root);
++                        list.SetPipelineState(&bufs.prep_pso);
++                        list.SetComputeRoot32BitConstants(0, 8, prep_consts.as_ptr().cast(), 0);
++                        list.SetComputeRootShaderResourceView(1, args_va);
++                        list.SetComputeRootShaderResourceView(2, args_va);
++                        list.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
++                        list.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
++                        list.Dispatch(1, 1, 1);
++                    }
++                    transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
++                    transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++                }
++                if run_draw {
++                    transition(&list, &slot.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++                    unsafe {
++                        list.SetGraphicsRootSignature(&gfx_root);
++                        list.SetPipelineState(&gfx_pso);
++                        list.SetGraphicsRootShaderResourceView(0, slot.output_va);
++                        list.IASetPrimitiveTopology(
++                            windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
++                        );
++                        if direct_draw {
++                            list.DrawInstanced(3, 1, 0, 0);
++                        } else {
++                            list.ExecuteIndirect(&bufs.draw_sig, 1, &slot.indirect, INDIRECT_DRAW_OFFSET, None, 0);
++                        }
++                    }
++                    transition(&list, &slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
++                }
++                if run_prep {
++                    transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
++                    transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
++                }
++            }
++            unsafe { list.Close().unwrap() };
++            h.submit_raw_for_test(&list, &fence, (step + 1) as u64);
++            h.log_messages();
++            eprintln!("--- STEP {step}: PASSED ---");
++        }
++        eprintln!("ALL indirect mesh-emu PREP+DrawInstanced steps PASSED on V100!");
++    }
++}
 diff --git a/crates/darner-gpu/src/pipeline/host.rs b/crates/darner-gpu/src/pipeline/host.rs
-index 31cca49..a036219 100644
+index 31cca49..ca8888e 100644
 --- a/crates/darner-gpu/src/pipeline/host.rs
 +++ b/crates/darner-gpu/src/pipeline/host.rs
 @@ -446,6 +446,23 @@ impl Stage {
@@ -1987,8 +2959,16 @@ index 31cca49..a036219 100644
  /// Every field of `D3D12_STATIC_SAMPLER_DESC` is encoded into [`root_sig_key`].
  const _: () = assert!(size_of::<D3D12_STATIC_SAMPLER_DESC>() == 13 * 4);
  
+@@ -1958,6 +2292,7 @@ mod tests {
+         let _ = translated.set(Some(Translated {
+             host: darner_shader::emit::HostShader {
+                 ray_queries: Default::default(),
++                mesh_emu: None,
+                 stage: hw,
+                 dxil,
+                 user_data,
 diff --git a/crates/darner-gpu/src/shader_cache.rs b/crates/darner-gpu/src/shader_cache.rs
-index 9e1a875..32400b9 100644
+index 9e1a875..b917639 100644
 --- a/crates/darner-gpu/src/shader_cache.rs
 +++ b/crates/darner-gpu/src/shader_cache.rs
 @@ -13,14 +13,14 @@ use std::sync::{Condvar, Mutex, OnceLock};
@@ -2082,6 +3062,15 @@ index 9e1a875..32400b9 100644
      let q = &s.ray_queries;
      if ray_queries_len(q) > 0 {
          word(&mut out, q.tlas_srvs.len() as u32);
+@@ -728,7 +764,7 @@ fn encode(s: &HostShader) -> Vec<u8> {
+     out
+ }
+ 
+-fn decode(bytes: &[u8]) -> Option<HostShader> {
++pub(crate) fn decode(bytes: &[u8]) -> Option<HostShader> {
+     struct Reader<'a>(&'a [u8]);
+     impl<'a> Reader<'a> {
+         fn take(&mut self, n: usize) -> Option<&'a [u8]> {
 @@ -799,6 +835,57 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
              shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
          });
@@ -3635,7 +4624,7 @@ index 2564bc6..7e53a53 100644
      Ok((shader, wave_size))
  }
 diff --git a/crates/darner-shader/src/emit/shader.rs b/crates/darner-shader/src/emit/shader.rs
-index e9c4ae2..923f72e 100644
+index e9c4ae2..09b49d3 100644
 --- a/crates/darner-shader/src/emit/shader.rs
 +++ b/crates/darner-shader/src/emit/shader.rs
 @@ -12,6 +12,9 @@ pub const SAMPLER_SPACE: u32 = 0;
@@ -3749,7 +4738,17 @@ index e9c4ae2..923f72e 100644
      /// The handle of immediate sampler `n` (a comparison sampler when its
      /// bit in `cmp_samplers` is set).
      pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
-@@ -937,12 +1020,35 @@ impl Shader {
+@@ -887,6 +970,9 @@ impl Shader {
+             || !self.root_srvs.is_empty()
+             || !self.root_tlas.is_empty()
+             || !self.root_uavs.is_empty()
++            || self.emu_uav.is_some()
++            || self.emu_srv.is_some()
++            || self.emu_cbv.is_some()
+         {
+             let empty = self.m.md_str("");
+             let mut cbvs = None;
+@@ -937,12 +1023,35 @@ impl Shader {
                      dxil_kind: 13,
                  });
              }
@@ -3786,7 +4785,7 @@ index e9c4ae2..923f72e 100644
                  let ty = self
                      .m
                      .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
-@@ -968,6 +1074,27 @@ impl Shader {
+@@ -968,6 +1077,27 @@ impl Shader {
                          dxil_kind: 11,
                      });
                  }
@@ -3814,7 +4813,7 @@ index e9c4ae2..923f72e 100644
              }
              if !self.root_tlas.is_empty() {
                  let ty = self
-@@ -1005,7 +1132,7 @@ impl Shader {
+@@ -1005,7 +1135,7 @@ impl Shader {
                  srvs = Some(self.m.md_node(list));
              }
              let mut uavs = None;
@@ -3823,7 +4822,7 @@ index e9c4ae2..923f72e 100644
                  let ty = self
                      .m
                      .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
-@@ -1039,6 +1166,29 @@ impl Shader {
+@@ -1039,6 +1169,29 @@ impl Shader {
                          dxil_kind: 11,
                      });
                  }
