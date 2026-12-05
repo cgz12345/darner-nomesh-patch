@@ -81,7 +81,7 @@ index 1bb231a..c2d2486 100644
              crate::copystat::create(|| unsafe {
                  device.CreateUnorderedAccessView(
 diff --git a/crates/darner-gpu/src/draw.rs b/crates/darner-gpu/src/draw.rs
-index 0427c15..a7ed4fb 100644
+index 0427c15..3e27ee6 100644
 --- a/crates/darner-gpu/src/draw.rs
 +++ b/crates/darner-gpu/src/draw.rs
 @@ -3048,6 +3048,20 @@ impl State {
@@ -419,7 +419,7 @@ index 0427c15..a7ed4fb 100644
          let ran = if let Some(([x, y, z], _total)) = grid
              && mesh_test() != 1
              && mesh_kept(self.pipeline)
-@@ -6393,6 +6427,427 @@ impl State {
+@@ -6393,6 +6427,459 @@ impl State {
          }
      }
  
@@ -647,6 +647,7 @@ index 0427c15..a7ed4fb 100644
 +        let slot = bufs.next_slot();
 +        let cap = bufs.group_cap(emu.info.group_bytes());
 +        let l = &list.list;
++        let single_fast = safe_max == 1 && counter.is_none();
 +        // Ensure any preceding GPU compute pass that filled the indirect
 +        // argument or count buffers has completed before PREP_SOURCE reads them.
 +        // Only emit UAV barriers on resources that actually allow UAV access
@@ -655,21 +656,30 @@ index 0427c15..a7ed4fb 100644
 +        if let Some((c, _)) = &counter {
 +            crate::mesh_emu::uav_barrier_if_uav(l, &c.buffer);
 +        }
-+        crate::mesh_emu::transitions(
-+            l,
-+            &[
-+                (
-+                    &slot.indirect,
-+                    D3D12_RESOURCE_STATE_COMMON,
-+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+                ),
-+                (
-+                    &slot.slot_map,
-+                    D3D12_RESOURCE_STATE_COMMON,
-+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+                ),
-+            ],
-+        );
++        if single_fast {
++            crate::mesh_emu::transition(
++                l,
++                &slot.indirect,
++                D3D12_RESOURCE_STATE_COMMON,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            );
++        } else {
++            crate::mesh_emu::transitions(
++                l,
++                &[
++                    (
++                        &slot.indirect,
++                        D3D12_RESOURCE_STATE_COMMON,
++                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    ),
++                    (
++                        &slot.slot_map,
++                        D3D12_RESOURCE_STATE_COMMON,
++                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    ),
++                ],
++            );
++        }
 +        let prep_consts: [u32; 8] = [
 +            safe_max,
 +            stride,
@@ -694,21 +704,30 @@ index 0427c15..a7ed4fb 100644
 +        self.host_roots[1] = 0;
 +        self.host_pipeline = 0;
 +
-+        crate::mesh_emu::transitions(
-+            l,
-+            &[
-+                (
-+                    &slot.indirect,
-+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-+                ),
-+                (
-+                    &slot.slot_map,
-+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+                ),
-+            ],
-+        );
++        if single_fast {
++            crate::mesh_emu::transition(
++                l,
++                &slot.indirect,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++            );
++        } else {
++            crate::mesh_emu::transitions(
++                l,
++                &[
++                    (
++                        &slot.indirect,
++                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                    ),
++                    (
++                        &slot.slot_map,
++                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                    ),
++                ],
++            );
++        }
 +
 +        if !self.bind_inner(
 +            list,
@@ -719,21 +738,30 @@ index 0427c15..a7ed4fb 100644
 +            false,
 +            true,
 +        ) {
-+            crate::mesh_emu::transitions(
-+                l,
-+                &[
-+                    (
-+                        &slot.indirect,
-+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-+                        D3D12_RESOURCE_STATE_COMMON,
-+                    ),
-+                    (
-+                        &slot.slot_map,
-+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+                        D3D12_RESOURCE_STATE_COMMON,
-+                    ),
-+                ],
-+            );
++            if single_fast {
++                crate::mesh_emu::transition(
++                    l,
++                    &slot.indirect,
++                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                    D3D12_RESOURCE_STATE_COMMON,
++                );
++            } else {
++                crate::mesh_emu::transitions(
++                    l,
++                    &[
++                        (
++                            &slot.indirect,
++                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                            D3D12_RESOURCE_STATE_COMMON,
++                        ),
++                        (
++                            &slot.slot_map,
++                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                            D3D12_RESOURCE_STATE_COMMON,
++                        ),
++                    ],
++                );
++            }
 +            return false;
 +        }
 +        crate::mesh_emu::transition(
@@ -748,11 +776,12 @@ index 0427c15..a7ed4fb 100644
 +        unsafe {
 +            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
 +            if let Some(base_param) = emu.cs_base_param {
-+                l.SetComputeRoot32BitConstant(
-+                    base_param,
-+                    darner_shader::emit::INDIRECT_SLOT_MAP_FLAG,
-+                    0,
-+                );
++                let base_val = if single_fast {
++                    0
++                } else {
++                    darner_shader::emit::INDIRECT_SLOT_MAP_FLAG
++                };
++                l.SetComputeRoot32BitConstant(base_param, base_val, 0);
 +            }
 +            if let Some(map_param) = emu.cs_map_param {
 +                l.SetComputeRootShaderResourceView(map_param, slot.slot_map_va);
@@ -774,27 +803,49 @@ index 0427c15..a7ed4fb 100644
 +            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
 +        );
 +
++        let restore_barriers = |l: &ID3D12GraphicsCommandList| {
++            if single_fast {
++                crate::mesh_emu::transitions(
++                    l,
++                    &[
++                        (
++                            &slot.output,
++                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                            D3D12_RESOURCE_STATE_COMMON,
++                        ),
++                        (
++                            &slot.indirect,
++                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                            D3D12_RESOURCE_STATE_COMMON,
++                        ),
++                    ],
++                );
++            } else {
++                crate::mesh_emu::transitions(
++                    l,
++                    &[
++                        (
++                            &slot.output,
++                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                            D3D12_RESOURCE_STATE_COMMON,
++                        ),
++                        (
++                            &slot.indirect,
++                            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                            D3D12_RESOURCE_STATE_COMMON,
++                        ),
++                        (
++                            &slot.slot_map,
++                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                            D3D12_RESOURCE_STATE_COMMON,
++                        ),
++                    ],
++                );
++            }
++        };
++
 +        if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
-+            crate::mesh_emu::transitions(
-+                l,
-+                &[
-+                    (
-+                        &slot.output,
-+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+                        D3D12_RESOURCE_STATE_COMMON,
-+                    ),
-+                    (
-+                        &slot.indirect,
-+                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-+                        D3D12_RESOURCE_STATE_COMMON,
-+                    ),
-+                    (
-+                        &slot.slot_map,
-+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+                        D3D12_RESOURCE_STATE_COMMON,
-+                    ),
-+                ],
-+            );
++            restore_barriers(l);
 +            return false;
 +        }
 +
@@ -814,26 +865,7 @@ index 0427c15..a7ed4fb 100644
 +        }
 +        self.mesh_scissor(list, false);
 +
-+        crate::mesh_emu::transitions(
-+            l,
-+            &[
-+                (
-+                    &slot.output,
-+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+                    D3D12_RESOURCE_STATE_COMMON,
-+                ),
-+                (
-+                    &slot.indirect,
-+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-+                    D3D12_RESOURCE_STATE_COMMON,
-+                ),
-+                (
-+                    &slot.slot_map,
-+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+                    D3D12_RESOURCE_STATE_COMMON,
-+                ),
-+            ],
-+        );
++        restore_barriers(l);
 +
 +        if self.topology_set && self.topology != 4 {
 +            self.set_topology(list, self.topology);
@@ -847,7 +879,7 @@ index 0427c15..a7ed4fb 100644
      /// The walls trace (`crate::host::walls_trace`): one log line per
      /// frame with the draws of its main pass (four or more colour targets)
      /// by scissor rectangle, and how often each of the title's culling
-@@ -7723,6 +8178,15 @@ impl State {
+@@ -7723,6 +8210,15 @@ impl State {
          };
          #[cfg(feature = "diagnostics")]
          crate::copystat::stage("ei.lookup", &mut mark);
@@ -974,10 +1006,10 @@ index b016bde..65dceef 100644
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 diff --git a/crates/darner-gpu/src/mesh_emu.rs b/crates/darner-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..ed7c0e1
+index 0000000..5dae15d
 --- /dev/null
 +++ b/crates/darner-gpu/src/mesh_emu.rs
-@@ -0,0 +1,1387 @@
+@@ -0,0 +1,1397 @@
 +//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`darner_shader::emit::MeshEmu`).
 +//!
@@ -998,13 +1030,13 @@ index 0000000..ed7c0e1
 +
 +use crate::host::{Host, host};
 +
-+/// Number of output buffer slots in the ring. Using 4 slots lets consecutive
-+/// emulated mesh draws overlap on the GPU (draw N's pixel shader overlaps with
-+/// draw N+1's PREP + mesh CS) while keeping total VRAM at ~128 MiB (4 x 32 MiB).
-+const RING: usize = 4;
++/// Number of output buffer slots in the ring. Using 16 slots lets up to 16
++/// consecutive emulated mesh draws overlap across Volta's 80 SMs while using
++/// only ~256 MiB total VRAM (16 x 16 MiB).
++const RING: usize = 16;
 +
 +/// Fallback per-slot sizes for the intermediate vertex/primitive output buffer.
-+const OUTPUT_FALLBACK_SIZES: &[u64] = &[32 << 20, 16 << 20, 8 << 20];
++const OUTPUT_FALLBACK_SIZES: &[u64] = &[16 << 20, 8 << 20, 4 << 20];
 +
 +/// Maximum number of mesh groups tracked in `slot_map` per indirect batch.
 +pub(crate) const MAX_GROUP_CAP: u32 = 4096;
@@ -1166,6 +1198,16 @@ index 0000000..ed7c0e1
 +
 +[numthreads(1, 1, 1)]
 +void main() {
++    // Fast path for single-record indirect mesh dispatches without a count
++    // buffer (nearly 100% of GTA VI's indirect mesh draws): no loop and no
++    // slot_map writes — the mesh CS uses local_group directly (base_group = 0).
++    if (max_cmds == 1u && has_count_buf == 0u) {
++        uint gx = args_buf.Load(args_offset + dispatch_arg_offset);
++        uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
++        out_ind.Store3(0, uint3(emitted, 1, 1));
++        out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
++        return;
++    }
 +    uint num_cmds = min(max_cmds, 4096u);
 +    if (has_count_buf != 0) {
 +        uint c = count_buf.Load(count_offset);
