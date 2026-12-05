@@ -80,7 +80,7 @@ index 1bb231a..c2d2486 100644
              crate::copystat::create(|| unsafe {
                  device.CreateUnorderedAccessView(
 diff --git a/crates/darner-gpu/src/draw.rs b/crates/darner-gpu/src/draw.rs
-index 0427c15..a503f15 100644
+index 0427c15..8a60e8f 100644
 --- a/crates/darner-gpu/src/draw.rs
 +++ b/crates/darner-gpu/src/draw.rs
 @@ -3048,6 +3048,20 @@ impl State {
@@ -418,7 +418,7 @@ index 0427c15..a503f15 100644
          let ran = if let Some(([x, y, z], _total)) = grid
              && mesh_test() != 1
              && mesh_kept(self.pipeline)
-@@ -6393,6 +6427,371 @@ impl State {
+@@ -6393,6 +6427,377 @@ impl State {
          }
      }
  
@@ -631,6 +631,12 @@ index 0427c15..a503f15 100644
 +        let slot = bufs.next_slot();
 +        let cap = bufs.group_cap(emu.info.group_bytes());
 +        let l = &list.list;
++        // Ensure any preceding GPU compute pass that filled the indirect
++        // argument or count buffers has completed before PREP_SOURCE reads them.
++        crate::mesh_emu::uav_barrier(l, &args.buffer);
++        if let Some((c, _)) = &counter {
++            crate::mesh_emu::uav_barrier(l, &c.buffer);
++        }
 +        let prep_consts: [u32; 8] = [
 +            max,
 +            stride,
@@ -790,7 +796,7 @@ index 0427c15..a503f15 100644
      /// The walls trace (`crate::host::walls_trace`): one log line per
      /// frame with the draws of its main pass (four or more colour targets)
      /// by scissor rectangle, and how often each of the title's culling
-@@ -7723,6 +8122,15 @@ impl State {
+@@ -7723,6 +8128,15 @@ impl State {
          };
          #[cfg(feature = "diagnostics")]
          crate::copystat::stage("ei.lookup", &mut mark);
@@ -877,10 +883,10 @@ index b016bde..65dceef 100644
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 diff --git a/crates/darner-gpu/src/mesh_emu.rs b/crates/darner-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..edaae55
+index 0000000..3d5fc98
 --- /dev/null
 +++ b/crates/darner-gpu/src/mesh_emu.rs
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,402 @@
 +//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`darner_shader::emit::MeshEmu`).
 +//!
@@ -1033,7 +1039,7 @@ index 0000000..edaae55
 +
 +[numthreads(1, 1, 1)]
 +void main() {
-+    uint num_cmds = max_cmds;
++    uint num_cmds = min(max_cmds, 4096u);
 +    if (has_count_buf != 0) {
 +        uint c = count_buf.Load(count_offset);
 +        if (c < num_cmds) num_cmds = c;
@@ -1041,12 +1047,11 @@ index 0000000..edaae55
 +    uint emitted = 0;
 +    for (uint i = 0; i < num_cmds && emitted < group_cap; ++i) {
 +        uint base = args_offset + i * stride_bytes + dispatch_arg_offset;
++        // The console supplies only X for indirect mesh dispatches; unfilled
++        // slots can hold X > 65535 (see indirect.rs).
 +        uint gx = args_buf.Load(base);
-+        uint gy = args_buf.Load(base + 4);
-+        uint gz = args_buf.Load(base + 8);
-+        if (gx == 0 || gy == 0 || gz == 0) continue;
-+        uint total = gx * gy * gz;
-+        for (uint g = 0; g < total && emitted < group_cap; ++g) {
++        if (gx == 0 || gx > 65535u) continue;
++        for (uint g = 0; g < gx && emitted < group_cap; ++g) {
 +            slot_map.Store(emitted * 4, g);
 +            emitted++;
 +        }
