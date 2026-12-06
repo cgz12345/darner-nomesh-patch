@@ -6,10 +6,12 @@ Clean compatibility patch for [TrustNo1/Darner](https://git.gtahub.st/TrustNo1/D
 - **NVIDIA Pascal** (GTX 10xx, `sm_61`)
 - **AMD RDNA 1** (RX 5000 series)
 
-## Upstream Base
+## Upstream Bases
 
-- Repository: `https://git.gtahub.st/TrustNo1/Darner.git`
-- Base Commit: `c8258f95569c10fe75b5bfb785d3865b5deeefd9` (2026-12-05)
+| Patch File | Upstream Repository | Base Commit |
+| --- | --- | --- |
+| `patches/darner-nomesh-compat.patch` | `https://git.gtahub.st/TrustNo1/Darner.git` | `c8258f95569c10fe75b5bfb785d3865b5deeefd9` (2026-12-05) |
+| `patches/larp-nomesh-compat.patch` | `https://git.gtahub.st/gamingwithhomie69/larp.git` | `e56227812e98f73aa9b3ebd82571d88b85e88971` (2026-12-06) |
 
 ## What This Patch Does
 
