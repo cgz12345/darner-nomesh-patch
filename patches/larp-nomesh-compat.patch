@@ -1434,7 +1434,7 @@ index 9eed5a9..189b94d 100644
  /// is in a shader-visible heap.
  fn mirror(handle: u64, by: host::By) {
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index 49c6b25..73eba03 100644
+index 49c6b25..2171974 100644
 --- a/crates/larp-gpu/src/draw.rs
 +++ b/crates/larp-gpu/src/draw.rs
 @@ -397,6 +397,10 @@ pub(crate) struct State {
@@ -1802,7 +1802,7 @@ index 49c6b25..73eba03 100644
                      return false;
                  }
                  #[cfg(feature = "diagnostics")]
-@@ -3925,6 +3986,114 @@ impl State {
+@@ -3925,6 +3986,135 @@ impl State {
          #[cfg(feature = "diagnostics")]
          self.note_views(list, true, None);
          DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -1832,6 +1832,12 @@ index 49c6b25..73eba03 100644
 +        let Some(t) = p.stages.first().map(|s| s.translated()) else {
 +            return false;
 +        };
++        let Some(host_heap) = (self.heaps[0] != 0)
++            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
++            .flatten()
++        else {
++            return false;
++        };
 +        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
 +            t.used.iter().find(|u| {
 +                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
@@ -1849,7 +1855,22 @@ index 49c6b25..73eba03 100644
 +            let host = crate::resource::host_resource(resource as This)?;
 +            // SAFETY: a live resource.
 +            let desc = unsafe { host.GetDesc() };
-+            let handle = crate::descriptor::host_gpu_handle(title_handle)?;
++            let slot_idx = (offset / 8) as usize;
++            let described = self.table_slots[1]
++                .get(usize::from(slot))
++                .filter(|s| s.table == table)
++                .map_or(Described::None, |s| s.described);
++            let handle = match described {
++                Described::Transient(_) => {
++                    let built = self.built_ref(true, At::Slot(slot));
++                    host_heap.gpu_handle(*built.words.get(slot_idx)?)
++                }
++                Described::Persistent(i) => {
++                    let built = self.built_ref(true, At::Persistent(i));
++                    host_heap.gpu_handle(*built.words.get(slot_idx)?)
++                }
++                Described::None => crate::descriptor::host_gpu_handle(title_handle)?,
++            };
 +            Some((desc, handle))
 +        };
 +        let stencil_view = |view: Option<View>| -> bool {
@@ -1917,7 +1938,7 @@ index 49c6b25..73eba03 100644
      }
  
      /// With the pass recorder on (`crate::passrec`), before an execution of
-@@ -4720,6 +4889,21 @@ impl State {
+@@ -4720,6 +4910,21 @@ impl State {
          } else {
              x
          };
@@ -1939,7 +1960,7 @@ index 49c6b25..73eba03 100644
          #[cfg(feature = "diagnostics")]
          self.trace("mesh", x, 0);
          let ran = self.prepare_for(list, false, true)
-@@ -4756,6 +4940,595 @@ impl State {
+@@ -4756,6 +4961,595 @@ impl State {
          }
      }
  
@@ -2535,7 +2556,7 @@ index 49c6b25..73eba03 100644
      fn roots_ref(&self, compute: bool) -> &Vec<Root> {
          if compute {
              &self.compute
-@@ -6140,6 +6913,8 @@ impl State {
+@@ -6140,6 +6934,8 @@ impl State {
          }
      }
  
@@ -2544,7 +2565,7 @@ index 49c6b25..73eba03 100644
      /// A title draw on `list`, recorded on the host if `ran`: the title's
      /// occlusion queries open there note it (`crate::query::drawn`), with
      /// the host pipeline's depth, stencil and blend state and the targets
-@@ -6427,6 +7202,8 @@ impl State {
+@@ -6427,6 +7223,8 @@ impl State {
              dropped(self.pipeline);
          }
      }
@@ -2553,7 +2574,7 @@ index 49c6b25..73eba03 100644
  }
  
  impl State {
-@@ -6514,6 +7291,19 @@ impl State {
+@@ -6514,6 +7312,19 @@ impl State {
              },
              None => None,
          };
