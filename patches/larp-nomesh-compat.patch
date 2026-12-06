@@ -1,9 +1,9 @@
 diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
 new file mode 100644
-index 0000000..ca4178b
+index 0000000..45550a9
 --- /dev/null
 +++ b/crates/larp-gpu/src/ambient.rs
-@@ -0,0 +1,1408 @@
+@@ -0,0 +1,1418 @@
 +#![allow(dead_code)]
 +//! A stand-in for the indirect light the title traces rays for.
 +//!
@@ -169,9 +169,9 @@ index 0000000..ca4178b
 +        }
 +        if !crate::rt::on() {
 +            tracing::info!(
-+                "ambient fallback: enabled automatically at 1.4 (host has no DXR tier 1.1; set LARP_AMBIENT=0 to disable)"
++                "ambient fallback: enabled automatically at 0.85 (once=1, hold=0.45, aside=1; set LARP_AMBIENT=0 to disable)"
 +            );
-+            return Set::Estimate(1.4);
++            return Set::Estimate(0.85);
 +        }
 +        Set::Off
 +    })
@@ -262,7 +262,11 @@ index 0000000..ca4178b
 +fn hold() -> f32 {
 +    static HOLD: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
 +    *HOLD.get_or_init(|| {
-+        let share = std::env::var("LARP_AMBIENT_HOLD").ok().and_then(|v| v.trim().parse::<f32>().ok()).unwrap_or(0.0);
++        let share = match std::env::var("LARP_AMBIENT_HOLD") {
++            Ok(v) => v.trim().parse::<f32>().ok().unwrap_or(0.0),
++            Err(_) if !crate::rt::on() => 0.45,
++            Err(_) => 0.0,
++        };
 +        let share = if share.is_finite() { share.clamp(0.0, 0.9) } else { 0.0 };
 +        if share > 0.0 {
 +            tracing::info!(share, "the stand-in holds the room's light (LARP_AMBIENT_HOLD)");
@@ -333,7 +337,10 @@ index 0000000..ca4178b
 +/// it: shortcut, no albedo to tell the two apart.
 +fn once() -> bool {
 +    static ON: OnceLock<bool> = OnceLock::new();
-+    *ON.get_or_init(|| std::env::var_os("LARP_AMBIENT_ONCE").is_some_and(|v| v == "1"))
++    *ON.get_or_init(|| match std::env::var("LARP_AMBIENT_ONCE") {
++        Ok(v) => v.trim() == "1",
++        Err(_) => !crate::rt::on(),
++    })
 +}
 +
 +/// The most the air scatters, as a multiple of the light around
@@ -716,7 +723,7 @@ index 0000000..ca4178b
 +    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
 +    found = clamp(found, 0.2 * all, 2.5 * all);
 +    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
-+    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
++    found = (isnan(found) || isinf(found)) ? 0.0 : max(found, float3(0.04, 0.038, 0.035) * open);
 +    float3 was = unpack(light[p]);
 +    was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
 +    // Magenta/violet garbage the probes' memory held (green far under red and
@@ -867,7 +874,10 @@ index 0000000..ca4178b
 +/// past the title's 30 s watchdog.
 +fn aside() -> bool {
 +    static ON: OnceLock<bool> = OnceLock::new();
-+    *ON.get_or_init(|| std::env::var_os("LARP_AMBIENT_ASIDE").is_some_and(|v| v == "1"))
++    *ON.get_or_init(|| match std::env::var("LARP_AMBIENT_ASIDE") {
++        Ok(v) => v.trim() != "0",
++        Err(_) => true,
++    })
 +}
 +
 +fn pass() -> Option<&'static Pass> {
@@ -1406,7 +1416,7 @@ index 0000000..ca4178b
 +
 +    #[test]
 +    fn v100_ambient_pipeline_test() {
-+        assert!(pass().is_some(), "ambient fallback full Pass must compile on host GPU");
++        assert!(build().is_some(), "ambient fallback full Pass must compile on host GPU");
 +        assert_eq!(role(b"xxxxCS_ScreenProbes_TemporalResolve.pdb"), Some(Role::Resolve));
 +        assert_eq!(role(b"xxxxCS_CacheScreenSpaceRadiance.pdb"), Some(Role::Radiance));
 +        assert_eq!(role(b"xxxxCS_AccumulateLocalLightInscatteringVolume.pdb"), Some(Role::Air));
@@ -3230,10 +3240,10 @@ index 1db0e91..e5ee69e 100644
                  s.queried(list, ran);
 diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..56142d4
+index 0000000..2960fda
 --- /dev/null
 +++ b/crates/larp-gpu/src/mesh_emu.rs
-@@ -0,0 +1,1226 @@
+@@ -0,0 +1,1292 @@
 +//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`larp_shader::emit::MeshEmu`).
 +//!
@@ -3444,25 +3454,34 @@ index 0000000..56142d4
 +    let has_indirect = items.iter().any(|item| item.direct_groups == 0);
 +
 +    // Phase 0: Transition all batch slots' `output` (and indirect slots' `indirect`) to UAV in ONE call.
-+    let mut to_uav = Vec::with_capacity(items.len() * 2);
++    // Stack-allocated to avoid ~3,000 heap Vec allocations per frame.
++    let mut to_uav_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
++        [None; RING * 2];
++    let mut n_uav = 0usize;
 +    for item in items {
 +        let slot = bufs.slot(item.slot_index);
 +        if item.direct_groups == 0 {
 +            let ind_before = list.mesh_emu_take_indirect(item.slot_index);
-+            to_uav.push((
-+                &slot.indirect,
-+                ind_before,
-+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+            ));
++            if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_uav < RING * 2 {
++                to_uav_buf[n_uav] = Some((
++                    &slot.indirect,
++                    ind_before,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                ));
++                n_uav += 1;
++            }
 +        }
 +        let out_before = list.mesh_emu_take_output(item.slot_index);
-+        to_uav.push((
-+            &slot.output,
-+            out_before,
-+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+        ));
++        if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_uav < RING * 2 {
++            to_uav_buf[n_uav] = Some((
++                &slot.output,
++                out_before,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            ));
++            n_uav += 1;
++        }
 +    }
-+    transitions(l, to_uav.as_slice());
++    transitions_opt(l, &to_uav_buf[..n_uav]);
 +
 +    // Phase 1: All `PREP_FAST` dispatches for indirect items back-to-back (1 root/PSO bind).
 +    if has_indirect {
@@ -3483,19 +3502,24 @@ index 0000000..56142d4
 +        }
 +
 +        // Transition indirect items' `indirect` from UAV -> INDIRECT_ARGUMENT in ONE call.
-+        let mut to_ind = Vec::with_capacity(items.len());
++        let mut to_ind_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING] =
++            [None; RING];
++        let mut n_ind = 0usize;
 +        for item in items {
 +            if item.direct_groups != 0 {
 +                continue;
 +            }
 +            let slot = bufs.slot(item.slot_index);
-+            to_ind.push((
-+                &slot.indirect,
-+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-+            ));
++            if n_ind < RING {
++                to_ind_buf[n_ind] = Some((
++                    &slot.indirect,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                ));
++                n_ind += 1;
++            }
 +        }
-+        transitions(l, to_ind.as_slice());
++        transitions_opt(l, &to_ind_buf[..n_ind]);
 +    }
 +
 +    // Phase 2: All emulated mesh compute dispatches back-to-back.
@@ -3547,16 +3571,21 @@ index 0000000..56142d4
 +    }
 +
 +    // Transition all batch slots' `output` from UAV -> NON_PIXEL_SHADER_RESOURCE in ONE call.
-+    let mut to_srv = Vec::with_capacity(items.len());
++    let mut to_srv_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING] =
++        [None; RING];
++    let mut n_srv = 0usize;
 +    for item in items {
 +        let slot = bufs.slot(item.slot_index);
-+        to_srv.push((
-+            &slot.output,
-+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-+        ));
++        if n_srv < RING {
++            to_srv_buf[n_srv] = Some((
++                &slot.output,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++            ));
++            n_srv += 1;
++        }
 +    }
-+    transitions(l, to_srv.as_slice());
++    transitions_opt(l, &to_srv_buf[..n_srv]);
 +
 +    // Phase 3: All unpack-VS + PS graphics draws back-to-back.
 +    let mut cur_gfx_root = 0usize;
@@ -3602,6 +3631,53 @@ index 0000000..56142d4
 +                    0,
 +                );
 +            }
++        }
++    }
++}
++
++/// Stack-backed batch transition helper used by `flush_batch` (zero heap allocs).
++fn transitions_opt(
++    list: &ID3D12GraphicsCommandList,
++    items: &[Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>],
++) {
++    if items.is_empty() {
++        return;
++    }
++    let mut stack: [std::mem::MaybeUninit<D3D12_RESOURCE_BARRIER>; RING * 2] =
++        [const { std::mem::MaybeUninit::uninit() }; RING * 2];
++    let mut count = 0usize;
++    for entry in items {
++        let Some((res, before, after)) = *entry else {
++            continue;
++        };
++        if before == after || count >= RING * 2 {
++            continue;
++        }
++        stack[count].write(D3D12_RESOURCE_BARRIER {
++            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
++            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++            Anonymous: D3D12_RESOURCE_BARRIER_0 {
++                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
++                    pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
++                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++                    StateBefore: before,
++                    StateAfter: after,
++                }),
++            },
++        });
++        count += 1;
++    }
++    if count == 0 {
++        return;
++    }
++    // SAFETY: `stack[..count]` are initialized `D3D12_RESOURCE_BARRIER`s; we drop each ManuallyDrop after the call.
++    unsafe {
++        let slice = std::slice::from_raw_parts(stack.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), count);
++        list.ResourceBarrier(slice);
++        for slot in &mut stack[..count] {
++            let mut b = slot.assume_init_read();
++            let mut tr = std::mem::ManuallyDrop::take(&mut b.Anonymous.Transition);
++            let _ = std::mem::ManuallyDrop::take(&mut tr.pResource);
 +        }
 +    }
 +}
@@ -5064,6 +5140,28 @@ index e627c3e..9ad0552 100644
      };
      for p in &native.layout {
          match p.root {
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 577a9b2..73cc7c1 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -364,11 +364,12 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+ /// the title gets pads at rest and no keys.
+ fn menu_input(pads: &[Option<PadState>; PADS], keys: &[KeyState]) -> bool {
+     use crate::settings as menu;
+-    // Virtual keys: F10, F7, the arrows, Enter, Escape, Tab, Page Up, Page Down,
+-    // Q and E (the tabs of the new look), Space and F (back to the default:
+-    // the row, the tab).
+-    const KEYS: [(u8, u32); 15] = [
+-        (0x79, menu::TOGGLE),
++    // Virtual keys: F10 / F1 / Insert (settings menu), F7, the arrows, Enter, Escape, Tab,
++    // Page Up, Page Down, Q and E, Space and F.
++    const KEYS: [(u8, u32); 17] = [
++        (0x79, menu::TOGGLE), // F10
++        (0x70, menu::TOGGLE), // F1
++        (0x2D, menu::TOGGLE), // Insert
+         (0x76, menu::FIRST_PERSON),
+         (0x26, menu::UP),
+         (0x28, menu::DOWN),
 diff --git a/crates/larp-shader/src/emit/host.rs b/crates/larp-shader/src/emit/host.rs
 index 0f05a96..af1c5e7 100644
 --- a/crates/larp-shader/src/emit/host.rs
