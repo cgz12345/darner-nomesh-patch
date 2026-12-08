@@ -6072,7 +6072,7 @@ index b7991cd..368dff9 100644
      let _zone = larp_tracy::zone!("ray tracing: set-up");
      let host = host()?;
 diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
-index 97f99ca..2d84556 100644
+index 97f99ca..cd5e89c 100644
 --- a/crates/larp-gpu/src/shader_cache.rs
 +++ b/crates/larp-gpu/src/shader_cache.rs
 @@ -18,7 +18,7 @@ use std::sync::OnceLock;
@@ -6091,7 +6091,7 @@ index 97f99ca..2d84556 100644
 -        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
 +        hash.update(&[
 +            u8::from(larp_shader::emit::host_uses_wave32()),
-+            u8::from(larp_shader::emit::mesh_emulation()),
++            if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
 +            u8::from(larp_shader::emit::no_barycentrics()),
 +        ]);
          // So are the switches a translation reads: without them here a
@@ -6266,7 +6266,7 @@ index b56d83a..e94760b 100644
      }
  }
 diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
-index 15802cc..e001486 100644
+index 15802cc..022ad3f 100644
 --- a/crates/larp-shader/src/emit/lower.rs
 +++ b/crates/larp-shader/src/emit/lower.rs
 @@ -80,6 +80,8 @@ pub(crate) struct Lowered {
@@ -6336,7 +6336,7 @@ index 15802cc..e001486 100644
          s.outputs = x.outputs.clone();
          let quad_mask = s.pixel && QUAD_MASK.get();
          if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
-@@ -2917,15 +2960,43 @@ impl<'a> Lower<'a> {
+@@ -2917,15 +2960,49 @@ impl<'a> Lower<'a> {
              }
          }
          let mut no_barrier = HashSet::new();
@@ -6350,6 +6350,12 @@ index 15802cc..e001486 100644
 +                let wave = if x.native.wave64 { 64 } else { 32 };
 +                let threads = ms.threads.next_multiple_of(wave);
 +                s.threads = Some([threads, 1, 1]);
++                // Explicitly declare DXIL WaveSize so dual-wave GPUs (e.g. AMD
++                // RDNA 1 with min=32, max=64) run the emulated mesh CS at the
++                // exact wave width the console mesh shader expects.
++                if wave == 32 || !host_uses_wave32() {
++                    s.wave_size = Some(wave);
++                }
 +                s.inputs.clear();
 +                s.outputs.clear();
 +                s.prims.clear();
@@ -6386,7 +6392,7 @@ index 15802cc..e001486 100644
              // Barriers order the lanes' LDS accesses; the console's
              // allocation request needs them too, but the host does not. One
              // lane sends that request, and what it dominates (the path for
-@@ -3098,6 +3169,7 @@ impl<'a> Lower<'a> {
+@@ -3098,6 +3175,7 @@ impl<'a> Lower<'a> {
              round16: &fixed.round16,
              mode16: Some(0),
              ray_queries: HashMap::new(),
@@ -6394,7 +6400,7 @@ index 15802cc..e001486 100644
          }
      }
  
-@@ -3711,6 +3783,9 @@ impl<'a> Lower<'a> {
+@@ -3711,6 +3789,9 @@ impl<'a> Lower<'a> {
          }
          self.cur = self.s.entry;
          self.find_sections();
@@ -6404,7 +6410,7 @@ index 15802cc..e001486 100644
          self.inputs()?;
          if self.s.pixel && QUAD_MASK.get() {
              let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
-@@ -3721,6 +3796,11 @@ impl<'a> Lower<'a> {
+@@ -3721,6 +3802,11 @@ impl<'a> Lower<'a> {
          if let Some(mesh) = self.s.mesh {
              self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
              self.block[order[0]] = Some(self.cur);
@@ -6416,7 +6422,7 @@ index 15802cc..e001486 100644
          }
          for &b in &order {
              self.cur = self.block[b].expect("reachable");
-@@ -3824,6 +3904,34 @@ impl<'a> Lower<'a> {
+@@ -3824,6 +3910,34 @@ impl<'a> Lower<'a> {
          let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
              .map(|(name, props, mask)| (name.to_owned(), props, mask))
              .collect();
@@ -6451,7 +6457,7 @@ index 15802cc..e001486 100644
          let dxil = {
              let _zone = larp_tracy::zone!("shader: write DXIL");
              self.s.finish()
-@@ -3832,6 +3940,7 @@ impl<'a> Lower<'a> {
+@@ -3832,6 +3946,7 @@ impl<'a> Lower<'a> {
              #[cfg(all(test, windows))]
              typed_buffer_accesses,
              wave_size,
@@ -6459,7 +6465,7 @@ index 15802cc..e001486 100644
              cmp_samplers,
              root_cbvs,
              root_srvs,
-@@ -3924,6 +4033,57 @@ impl<'a> Lower<'a> {
+@@ -3924,6 +4039,57 @@ impl<'a> Lower<'a> {
              }
              Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
              Input::MeshGroup => {
@@ -6517,7 +6523,7 @@ index 15802cc..e001486 100644
                  let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                      unreachable!()
                  };
-@@ -4127,6 +4287,9 @@ impl<'a> Lower<'a> {
+@@ -4127,6 +4293,9 @@ impl<'a> Lower<'a> {
      /// shortcut: triangles only; on lines and points the console's i and j
      /// are not checked against the host's weights.
      fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
@@ -6527,7 +6533,7 @@ index 15802cc..e001486 100644
          let Some(mode) = interp_mode(kind) else {
              return Val::Missing("pull-model barycentrics");
          };
-@@ -6213,7 +6376,7 @@ impl<'a> Lower<'a> {
+@@ -6213,7 +6382,7 @@ impl<'a> Lower<'a> {
      /// the console's wave size (lanes are thread ids in group order there).
      /// Pixel lanes match only within a quad.
      fn cross_lane(&mut self, quad: bool) -> Result<(), Why> {
@@ -6536,7 +6542,7 @@ index 15802cc..e001486 100644
              // shortcut: no wave size for mesh shaders in SM 6.6, so host
              // lanes cannot follow the console's; emulate through group-shared
              // memory if mesh programs turn out to need these.
-@@ -6299,6 +6462,116 @@ impl<'a> Lower<'a> {
+@@ -6299,6 +6468,116 @@ impl<'a> Lower<'a> {
          })
      }
  
@@ -6653,7 +6659,7 @@ index 15802cc..e001486 100644
      /// Mesh: the counts and the primitives no lane exports. The console's
      /// counts come from one lane's allocation request, which DXIL cannot
      /// express (one call, dominating every output write).
-@@ -6396,7 +6669,7 @@ impl<'a> Lower<'a> {
+@@ -6396,7 +6675,7 @@ impl<'a> Lower<'a> {
      }
  
      fn lane_index(&mut self) -> V {
@@ -6662,7 +6668,7 @@ index 15802cc..e001486 100644
              // The console's lane: mesh code reads no other lanes, so host
              // waves need not match the console's.
              let f = self.mesh_thread();
-@@ -6886,7 +7159,7 @@ impl<'a> Lower<'a> {
+@@ -6886,7 +7165,7 @@ impl<'a> Lower<'a> {
              let quad = quad_swizzle(offset);
              // Mesh: host quads are threads 4n..4n+3 of a 1D group, as the
              // console's, so quad-local swizzles read through quad operations.
@@ -6671,7 +6677,7 @@ index 15802cc..e001486 100644
              if !mesh_quad {
                  self.cross_lane(quad)?;
              }
-@@ -10146,7 +10419,7 @@ impl<'a> Lower<'a> {
+@@ -10146,7 +10425,7 @@ impl<'a> Lower<'a> {
          let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
          // Quad permutations and DPP8 stay in groups the pixel layout shares.
          let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
@@ -6680,7 +6686,7 @@ index 15802cc..e001486 100644
          if !mesh_quad {
              self.cross_lane(quad)?;
          }
-@@ -12263,7 +12536,7 @@ impl<'a> Lower<'a> {
+@@ -12263,7 +12542,7 @@ impl<'a> Lower<'a> {
                          return Err("v_mbcnt of a mask that is no ballot (console lane layout)");
                      }
                      self.s.flags |= flags::WAVE_OPS;
@@ -6689,7 +6695,7 @@ index 15802cc..e001486 100644
                      self.cross_lane(false)?;
                  }
                  let mut lane = self.console_lane();
-@@ -12717,8 +12990,10 @@ impl<'a> Lower<'a> {
+@@ -12717,8 +12996,10 @@ impl<'a> Lower<'a> {
          let (id, col) = self
              .find_input(row, ch)
              .ok_or("an input the signature lacks")?;
@@ -6700,7 +6706,7 @@ index 15802cc..e001486 100644
              Eval::Weights { .. } => 1,
          };
          let e = &mut self.s.inputs[id];
-@@ -12751,6 +13026,12 @@ impl<'a> Lower<'a> {
+@@ -12751,6 +13032,12 @@ impl<'a> Lower<'a> {
      /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
      /// of a constant input element's channel, as a float.
      fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
@@ -6713,7 +6719,7 @@ index 15802cc..e001486 100644
          let e = &mut self.s.inputs[id];
          e.usage |= 1 << col;
          let int = e.comp != 9;
-@@ -13290,7 +13571,7 @@ impl<'a> Lower<'a> {
+@@ -13290,7 +13577,7 @@ impl<'a> Lower<'a> {
                  // of the coordinates the host's sampler takes (a cube's direction, not the array
                  // layer). A bias scales both gradients by 2^bias: the level they select is the
                  // one the bias moves to, and their ratio (anisotropy) is kept.
@@ -6722,7 +6728,7 @@ index 15802cc..e001486 100644
                      self.cross_lane(false)?;
                      let bias = if op == 61 { Some(read_bias(self)?) } else { None };
                      let mut lanes: [Vec<V>; 3] = Default::default();
-@@ -14319,7 +14600,7 @@ impl<'a> Lower<'a> {
+@@ -14319,7 +14606,7 @@ impl<'a> Lower<'a> {
              return Err("a compressed export");
          }
          let guard = self.guard(b, i)?;
@@ -6731,7 +6737,7 @@ index 15802cc..e001486 100644
          let c = self.cur;
          if let Some(g) = guard
              && !mesh
-@@ -14343,6 +14624,9 @@ impl<'a> Lower<'a> {
+@@ -14343,6 +14630,9 @@ impl<'a> Lower<'a> {
                  .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
          }
          if mesh && e.target == Target::Primitive {
@@ -6741,7 +6747,7 @@ index 15802cc..e001486 100644
              return self.emit_indices(e, guard);
          }
          let param_row = |usage: Usage, row: u8| match usage {
-@@ -14355,10 +14639,11 @@ impl<'a> Lower<'a> {
+@@ -14355,10 +14645,11 @@ impl<'a> Lower<'a> {
          // outputs are elements of `prims`.
          let mut stores = Vec::new();
          let primitive = matches!(e.target, Target::PrimitiveParam { .. });
@@ -6757,7 +6763,7 @@ index 15802cc..e001486 100644
          };
          let by_kind = |kind: u8| outputs.iter().position(|o| o.kind == kind);
          // 16-bit vertex outputs: the halves each dword carries, as (output
-@@ -14461,7 +14746,13 @@ impl<'a> Lower<'a> {
+@@ -14461,7 +14752,13 @@ impl<'a> Lower<'a> {
              }
          }
          fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
@@ -6772,7 +6778,7 @@ index 15802cc..e001486 100644
                  &mut l.s.prims
              } else {
                  &mut l.s.outputs
-@@ -14473,6 +14764,9 @@ impl<'a> Lower<'a> {
+@@ -14473,6 +14770,9 @@ impl<'a> Lower<'a> {
          {
              return Err("a 16-bit output the stage data does not mark");
          }
@@ -6782,7 +6788,7 @@ index 15802cc..e001486 100644
          // A mesh lane writes its own vertex or primitive, where it exports.
          let at = if mesh {
              let flat = self.mesh_thread();
-@@ -14611,6 +14905,180 @@ impl<'a> Lower<'a> {
+@@ -14611,6 +14911,180 @@ impl<'a> Lower<'a> {
          Ok(())
      }
  
@@ -6963,7 +6969,7 @@ index 15802cc..e001486 100644
      /// The per-vertex arbitrary row no mesh output entry names but one
      /// (the 2020 compiler's zeroed entry).
      fn unnamed_row(&self) -> Option<u8> {
-@@ -14622,9 +15090,11 @@ impl<'a> Lower<'a> {
+@@ -14622,9 +15096,11 @@ impl<'a> Lower<'a> {
                  .iter()
                  .any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r)
          };
@@ -6978,7 +6984,7 @@ index 15802cc..e001486 100644
              .iter()
              .filter(|o| o.kind == 0)
              .filter_map(|o| o.row)
-@@ -14817,7 +15287,7 @@ impl<'a> Lower<'a> {
+@@ -14817,7 +15293,7 @@ impl<'a> Lower<'a> {
          // stop reading data that is not there yet.)
          let limit = match super::loop_limit() {
              LOOP_LIMIT if self.s.pixel => 1 << 7,
