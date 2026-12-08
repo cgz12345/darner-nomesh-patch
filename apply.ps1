@@ -1,28 +1,32 @@
 param(
     [Parameter(Mandatory = $true)]
-    [string]$DarnerDir,
+    [Alias('DarnerDir')]
+    [string]$RepoDir,
+    [ValidateSet('larp', 'darner')]
+    [string]$Target = 'larp',
     [switch]$CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
-$patch = Join-Path $PSScriptRoot 'patches\darner-nomesh-compat.patch'
+$patchName = if ($Target -eq 'larp') { 'larp-nomesh-compat.patch' } else { 'darner-nomesh-compat.patch' }
+$patch = Join-Path $PSScriptRoot "patches\$patchName"
 
 if (-not (Test-Path $patch)) {
     throw "Patch file not found: $patch"
 }
-if (-not (Test-Path (Join-Path $DarnerDir '.git'))) {
-    throw "Target directory is not a git repository: $DarnerDir"
+if (-not (Test-Path (Join-Path $RepoDir '.git'))) {
+    throw "Target directory is not a git repository: $RepoDir"
 }
 
-Push-Location $DarnerDir
+Push-Location $RepoDir
 try {
     if ($CheckOnly) {
         git apply --check $patch
-        Write-Host "Patch applies cleanly to $DarnerDir" -ForegroundColor Green
+        Write-Host "Patch ($patchName) applies cleanly to $RepoDir" -ForegroundColor Green
     } else {
         git apply --check $patch
         git apply $patch
-        Write-Host "Successfully applied darner-nomesh-compat.patch to $DarnerDir" -ForegroundColor Green
+        Write-Host "Successfully applied $patchName to $RepoDir" -ForegroundColor Green
     }
 } finally {
     Pop-Location
