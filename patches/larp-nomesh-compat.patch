@@ -1522,7 +1522,7 @@ index 545b1ee..4c42851 100644
  /// is in a shader-visible heap.
  fn mirror(handle: u64, by: host::By) {
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index 872bf04..4e0402c 100644
+index 872bf04..7b67178 100644
 --- a/crates/larp-gpu/src/draw.rs
 +++ b/crates/larp-gpu/src/draw.rs
 @@ -400,6 +400,9 @@ pub(crate) struct State {
@@ -2130,7 +2130,19 @@ index 872bf04..4e0402c 100644
      }
  
      /// With the pass recorder on (`crate::passrec`), before an execution of
-@@ -5053,6 +5289,22 @@ impl State {
+@@ -5041,6 +5277,11 @@ impl State {
+     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
+     /// programs are one-dimensional).
+     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
++        if crate::pipeline::is_skipped(self.pipeline as This) {
++            #[cfg(feature = "diagnostics")]
++            crate::pipeline::note_drop(self.pipeline as This);
++            return;
++        }
+         if self.masked_out() {
+             return;
+         }
+@@ -5053,6 +5294,22 @@ impl State {
          } else {
              x
          };
@@ -2153,7 +2165,7 @@ index 872bf04..4e0402c 100644
          #[cfg(feature = "diagnostics")]
          self.trace("mesh", x, 0);
          let ran = self.prepare_for(list, false, true)
-@@ -5089,6 +5341,719 @@ impl State {
+@@ -5089,6 +5346,719 @@ impl State {
          }
      }
  
@@ -2873,7 +2885,7 @@ index 872bf04..4e0402c 100644
      fn roots_ref(&self, compute: bool) -> &Vec<Root> {
          if compute {
              &self.compute
-@@ -6471,6 +7436,8 @@ impl State {
+@@ -6471,6 +7441,8 @@ impl State {
          }
      }
  
@@ -2882,7 +2894,7 @@ index 872bf04..4e0402c 100644
      /// A title draw on `list`, recorded on the host if `ran`: the title's
      /// occlusion queries open there note it (`crate::query::drawn`), with
      /// the host pipeline's depth, stencil and blend state and the targets
-@@ -6770,6 +7737,8 @@ impl State {
+@@ -6770,6 +7742,8 @@ impl State {
              dropped(self.pipeline);
          }
      }
@@ -2891,7 +2903,7 @@ index 872bf04..4e0402c 100644
  }
  
  impl State {
-@@ -6857,6 +7826,19 @@ impl State {
+@@ -6857,6 +7831,19 @@ impl State {
              },
              None => None,
          };
@@ -2911,7 +2923,7 @@ index 872bf04..4e0402c 100644
          let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
              .then(|| host_signature(kind, stride))
              .flatten()
-@@ -6994,6 +7976,14 @@ impl State {
+@@ -6994,6 +7981,14 @@ impl State {
          self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
          if kind == DISPATCH {
              DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -3681,10 +3693,10 @@ index 9a021f8..74334df 100644
      }
 diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..cfcdce3
+index 0000000..6071010
 --- /dev/null
 +++ b/crates/larp-gpu/src/mesh_emu.rs
-@@ -0,0 +1,1904 @@
+@@ -0,0 +1,1907 @@
 +﻿//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`larp_shader::emit::MeshEmu`).
 +//!
@@ -4137,6 +4149,9 @@ index 0000000..cfcdce3
 +            }
 +        }
 +        transitions_opt(l, &to_ind_uav[..n_ind_uav]);
++        // Flush any prior compute UAV writes into the title's indirect args buffer
++        // before PREP_FAST reads `item.args_base` via root SRV (critical on AMD RDNA 1).
++        uav_barrier_all(l);
 +
 +        unsafe {
 +            l.SetComputeRootSignature(&bufs.prep_fast_root);
@@ -6986,10 +7001,10 @@ index 7eeac45..371eeb8 100644
  
 diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
 new file mode 100644
-index 0000000..6627ef2
+index 0000000..a390d59
 --- /dev/null
 +++ b/crates/larp-shader/src/emit/mesh_emu.rs
-@@ -0,0 +1,646 @@
+@@ -0,0 +1,650 @@
 +//! Mesh shader emulation (`cs_6_6` + generated unpack `vs_6_6`) for SM 6.6
 +//! GPUs that lack hardware mesh shaders (`D3D12_MESH_SHADER_TIER_NOT_SUPPORTED`),
 +//! such as NVIDIA Volta (V100), Pascal (GTX 10xx), and AMD RDNA1 (RX 5000).
@@ -7182,18 +7197,22 @@ index 0000000..6627ef2
 +    let draw_bb = s.m.new_block();
 +    s.m.terminate(e, Term::CondBr(culled, cull_bb, draw_bb));
 +
-+    // Culled primitive: write quiet NaN to SV_Position so the rasterizer drops
-+    // the triangle regardless of depth-clip settings, and `undef` to all other
-+    // outputs so the GPU compiler skips unnecessary register writes.
-+    let undef_f32 = s.m.undef(s.t.f32);
++    // Culled primitive: write a finite, identical off-screen degenerate position
++    // (-2, -2, -2, 1) to SV_Position so every corner lies strictly outside the
++    // clip frustum (x < -w, y < -w, z < 0) with zero screen area. This avoids
++    // NaN rasterizer hangs observed on AMD RDNA 1 (RX 5700 XT) while remaining
++    // guaranteed-culled regardless of DepthClipEnable.
++    let neg_two_f = s.m.f32((-2.0f32).to_bits());
++    let one_f = s.m.f32(1.0f32.to_bits());
++    let zero_f_cull = s.m.f32(0);
 +    for (id, out) in plan.iter().enumerate() {
 +        for c in 0..out.sig.cols {
 +            let (suffix, val) = if out.sig.kind == 3 {
-+                (".f32", s.m.f32(0x7FC0_0000))
++                (".f32", if c == 3 { one_f } else { neg_two_f })
 +            } else if out.sig.comp == 9 {
-+                (".f32", undef_f32)
++                (".f32", zero_f_cull)
 +            } else {
-+                (".i32", undef_i32)
++                (".i32", zero_i)
 +            };
 +            let id_k = s.m.i32(id as u32);
 +            let col_k = s.m.i8(c);
