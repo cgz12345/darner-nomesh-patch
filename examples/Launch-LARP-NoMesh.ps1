@@ -1,7 +1,8 @@
 <#
 .SYNOPSIS
     Ready-to-run launcher for LARP No-Mesh Edition (Volta / Pascal / RDNA 1).
-    Automatically detects `shader-replace` and `fidelityfx` folders beside `larp.exe`.
+    Automatically creates persistent `data`, `cache`, and `logs` folders beside
+    `larp.exe` and auto-wires `shader-replace` and `fidelityfx` if present.
 .EXAMPLE
     .\Launch-LARP-NoMesh.ps1 -GameExe "D:\Games\GTA6\game_scarlett_master.exe"
 #>
@@ -23,6 +24,18 @@ if (-not (Test-Path $LarpExe)) {
     throw "larp.exe not found at: $LarpExe"
 }
 $larpDir = Split-Path -Parent (Resolve-Path $LarpExe)
+$gameDir = Split-Path -Parent (Resolve-Path $GameExe)
+
+# Ensure persistent home / save data / shader cache / logs directories beside larp.exe
+$dataDir  = Join-Path $larpDir 'data'
+$cacheDir = Join-Path $larpDir 'cache'
+$logsDir  = Join-Path $larpDir 'logs'
+New-Item -ItemType Directory -Force -Path $dataDir, $cacheDir, $logsDir | Out-Null
+
+$env:LARP_HOME = $larpDir
+$env:LARP_DATA_DIR = $dataDir
+$env:LARP_CACHE_DIR = $cacheDir
+$env:LARP_GAME_DIR = $gameDir
 
 # Auto-wire bundled runtime folders if present beside larp.exe
 $shaderReplace = Join-Path $larpDir 'shader-replace'
