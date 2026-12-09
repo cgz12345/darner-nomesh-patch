@@ -2942,7 +2942,7 @@ index 872bf04..14ba211 100644
              DRAWN.fetch_add(1, Ordering::Relaxed);
          }
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 36df1bc..3300cbc 100644
+index 36df1bc..47fd2e0 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
 @@ -2679,16 +2679,17 @@ fn require_shader_caps(device: &ID3D12Device) {
@@ -3134,6 +3134,33 @@ index 36df1bc..3300cbc 100644
              })
          }
      }
+@@ -10473,18 +10574,18 @@ impl Host {
+     }
+ 
+     fn send_tile_mappings(
+-        unmaps: bool,
++        _unmaps: bool,
+         wait_for_copies: impl FnOnce(),
+         order_graphics_send: impl FnOnce(),
+-        mark_graphics_send: impl FnOnce(),
++        _mark_graphics_send: impl FnOnce(),
+         send: impl FnOnce(),
+     ) {
+-        if unmaps {
+-            wait_for_copies();
+-            order_graphics_send();
+-        } else {
+-            mark_graphics_send();
+-        }
++        // D3D12 UpdateTileMappings is a resource-level GPU write on the entire
++        // reserved ID3D12Resource, so BOTH maps and unmaps must wait for any
++        // in-flight copy-queue or compute-queue writes to finish first (fixes
++        // D3D12 debug layer error 1047 on `pieces ... large`).
++        wait_for_copies();
++        order_graphics_send();
+         send();
+     }
+ 
 @@ -11907,6 +12008,10 @@ impl HostList {
      }
  
@@ -3360,6 +3387,15 @@ index 36df1bc..3300cbc 100644
              if let Some(report) = ON_EVERY_REPORT.get() {
                  report();
              }
+@@ -18848,7 +19144,7 @@ mod lazy_touch_and_submit_tests {
+         );
+         assert_eq!(
+             operations(false),
+-            ["mark graphics send", "update tile mappings"]
++            ["wait for copies", "order graphics after compute", "update tile mappings"]
+         );
+     }
+ 
 @@ -19321,6 +19617,8 @@ pub(crate) mod pix_test_support {
              pipelines: Mutex::default(),
              budget: OnceLock::new(),
@@ -6296,6 +6332,18 @@ index 618ed69..9c77426 100644
      };
      for p in &native.layout {
          match p.root {
+diff --git a/crates/larp-gpu/src/sparse.rs b/crates/larp-gpu/src/sparse.rs
+index 21821a5..7b811bc 100644
+--- a/crates/larp-gpu/src/sparse.rs
++++ b/crates/larp-gpu/src/sparse.rs
+@@ -514,6 +514,7 @@ pub(crate) fn send(host: &crate::host::Host) {
+                 continue;
+             }
+             let Some(k) = e.chunks.remove(&c) else { continue };
++            geometry |= e.class == Class::Geometry;
+             let tiles = (e.chunk / TILE) as u32;
+             unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+             back.push(k.tiles);
 diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
 index 1d222b2..38c93ec 100644
 --- a/crates/larp-hle/src/modules/gameinput.rs
