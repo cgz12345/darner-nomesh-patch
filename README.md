@@ -35,8 +35,9 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
 2. Extract the entire zip into any folder, e.g. `D:\larp-nomesh\`. **Keep all subfolders intact beside `larp.exe`:**
    ```text
    D:\larp-nomesh\
-     ├── larp.exe                     (patched LARP binary)
+     ├── Play-LARP-NoMesh.cmd         (double-click to play — drag & drop setup!)
      ├── Launch-LARP-NoMesh.ps1       (auto-configured launcher)
+     ├── larp.exe                     (patched LARP binary)
      ├── D3D12\
      │     ├── D3D12Core.dll          (DirectX 12 Agility SDK)
      │     └── d3d12SDKLayers.dll     (D3D12 debug layer)
@@ -45,15 +46,27 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
    ```
 3. Make sure the [**Microsoft Visual C++ 2015–2022 Redistributable (x64)**](https://aka.ms/vs/17/release/vc_redist.x64.exe) is installed (otherwise `larp.exe` will report missing `VCRUNTIME140.dll` / `MSVCP140.dll`).
 
-### Step 2: Launch the Game
-Right-click empty space inside `D:\larp-nomesh\` → **Open in Terminal** (PowerShell), and run:
+### Step 2: Launch the Game (Just Double-Click!)
+1. Double-click **`Play-LARP-NoMesh.cmd`** inside `D:\larp-nomesh\`.
+2. On first run, **drag and drop your game folder** (or `game_scarlett_master.exe`) into the terminal window and press **Enter**, then choose your shadow preset and 6 GB VRAM option if applicable.
+   - Your settings are saved in `larp-nomesh-config.json` — next time, just double-click `Play-LARP-NoMesh.cmd` to launch directly! (Delete `larp-nomesh-config.json` to run setup again.)
+   - Persistent `data\`, `cache\`, and `logs\` folders are created automatically beside `larp.exe`.
+
+<details>
+<summary><b>Command-line / Diagnostic Launch Options (Optional)</b></summary>
 
 ```powershell
+# Launch directly via PowerShell
 .\Launch-LARP-NoMesh.ps1 -GameExe "D:\path\to\game_scarlett_master.exe"
+
+# Capture a DRED + D3D12 Debug log (saved automatically to logs\dred-*.log)
+.\Launch-LARP-NoMesh.ps1 -DebugDred
+
+# Re-run first-time setup wizard
+.\Launch-LARP-NoMesh.ps1 -Reconfigure
 ```
 
-Replace `"D:\path\to\game_scarlett_master.exe"` with your actual game executable path.
-- `Launch-LARP-NoMesh.ps1` automatically creates persistent `data\`, `cache\`, and `logs\` folders beside `larp.exe` (so saves, shader cache, and `F10` settings persist!) and wires up `shader-replace\` and `fidelityfx\`.
+</details>
 - *(Optional, NVIDIA GPUs only — run once in an **Administrator** PowerShell)*:
   ```powershell
   .\larp.exe nv-profile --mb 2048
@@ -115,9 +128,11 @@ I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. Earlier rele
 ```text
 larp-nomesh-patch/
   ├── README.md                              # This guide
+  ├── AGENTS.md                              # AI assistant guide (Antigravity / Claude Code / Codex / Cursor)
   ├── apply.ps1                              # Applies patch cleanly to upstream LARP git repo
   ├── examples/
-  │     └── Launch-LARP-NoMesh.ps1           # Ready-to-run Windows PowerShell launcher
+  │     ├── Play-LARP-NoMesh.cmd           # Double-click launcher (drag & drop first-time setup)
+  │     └── Launch-LARP-NoMesh.ps1         # Auto-configured PowerShell launcher (+ -DebugDred)
   └── patches/
         ├── larp-nomesh-compat.patch         # Active unified patch (upstream LARP 038c34e)
         └── legacy/

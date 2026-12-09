@@ -1,30 +1,146 @@
 <#
 .SYNOPSIS
-    Ready-to-run launcher for LARP No-Mesh Edition (Volta / Pascal / RDNA 1).
-    Automatically creates persistent `data`, `cache`, and `logs` folders beside
-    `larp.exe` and auto-wires `shader-replace` and `fidelityfx` if present.
+    Ready-to-run interactive launcher for LARP No-Mesh Edition (Volta / Pascal / RDNA 1).
+    - Double-click `Play-LARP-NoMesh.cmd` (or run this script directly): on first run,
+      drag & drop your game folder (or `game_scarlett_master.exe`) into the window!
+    - Saves your choices in `larp-nomesh-config.json` beside `larp.exe` (delete it or
+      pass `-Reconfigure` to run setup again).
+    - Automatically creates persistent `data`, `cache`, and `logs` folders beside
+      `larp.exe` and auto-wires `shader-replace` and `fidelityfx` if present.
+.EXAMPLE
+    .\Launch-LARP-NoMesh.ps1
 .EXAMPLE
     .\Launch-LARP-NoMesh.ps1 -GameExe "D:\Games\GTA6\game_scarlett_master.exe"
+.EXAMPLE
+    .\Launch-LARP-NoMesh.ps1 -DebugDred
 #>
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$GameExe,
+    [string]$GameExe = '',
     [string]$LarpExe = (Join-Path $PSScriptRoot 'larp.exe'),
     [string]$Adapter = '',
     [ValidateSet('series-s', 'series-x')]
     [string]$Console = 'series-s',
     [ValidateSet('0', 'far', 'keep=1', '1')]
-    [string]$ShadowMode = 'far',
+    [string]$ShadowMode = '',
     [ValidateSet('auto', 'xbox', 'ps', 'keys')]
-    [string]$Prompts = 'auto'
+    [string]$Prompts = '',
+    [int]$StreamBudget = 0,
+    [switch]$DebugDred,
+    [switch]$Reconfigure
 )
 
 $ErrorActionPreference = 'Stop'
+
 if (-not (Test-Path $LarpExe)) {
-    throw "larp.exe not found at: $LarpExe"
+    Write-Host "[ERROR] larp.exe not found at: $LarpExe" -ForegroundColor Red
+    Write-Host "Make sure you extracted the ENTIRE release zip and kept Play-LARP-NoMesh.cmd beside larp.exe." -ForegroundColor Yellow
+    exit 1
 }
+
 $larpDir = Split-Path -Parent (Resolve-Path $LarpExe)
-$gameDir = Split-Path -Parent (Resolve-Path $GameExe)
+$configPath = Join-Path $larpDir 'larp-nomesh-config.json'
+
+function Resolve-GameExecutable([string]$rawInput) {
+    $cleaned = $rawInput.Trim().Trim('"').Trim("'")
+    if (-not $cleaned) { return $null }
+    if (Test-Path $cleaned -PathType Container) {
+        $candidate = Join-Path $cleaned 'game_scarlett_master.exe'
+        if (Test-Path $candidate -PathType Leaf) { return (Resolve-Path $candidate).Path }
+        return $null
+    }
+    if (Test-Path $cleaned -PathType Leaf) {
+        return (Resolve-Path $cleaned).Path
+    }
+    return $null
+}
+
+# Load saved config if present
+$saved = $null
+if ((-not $Reconfigure) -and (Test-Path $configPath)) {
+    try {
+        $saved = Get-Content $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    } catch {
+        $saved = $null
+    }
+}
+
+# Interactive first-run setup when -GameExe was not passed and no valid config exists
+$resolvedGame = if ($GameExe) { Resolve-GameExecutable $GameExe } elseif ($saved -and $saved.gameExe) { Resolve-GameExecutable $saved.gameExe } else { $null }
+
+if (-not $resolvedGame) {
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host "  LARP No-Mesh Edition - First-Time Setup" -ForegroundColor Cyan
+    Write-Host "============================================================" -ForegroundColor Cyan
+    Write-Host ""
+
+    # Detect GPUs for helpful VRAM hint
+    try {
+        $gpus = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Where-Object { $_.Name -notmatch 'Basic Display|Microsoft' }
+        if ($gpus) {
+            Write-Host "Detected GPU(s):" -ForegroundColor Gray
+            foreach ($g in $gpus) {
+                $vramGb = if ($g.AdapterRAM -gt 0) { [math]::Round($g.AdapterRAM / 1GB, 1) } else { '?' }
+                Write-Host "  - $($g.Name)" -ForegroundColor White
+            }
+            Write-Host ""
+        }
+    } catch {}
+
+    while (-not $resolvedGame) {
+        Write-Host "Drag and drop your GAME FOLDER (or game_scarlett_master.exe) into this window, then press Enter:" -ForegroundColor Yellow
+        $userPath = Read-Host "Game path"
+        $resolvedGame = Resolve-GameExecutable $userPath
+        if (-not $resolvedGame) {
+            Write-Host "[!] Could not find game_scarlett_master.exe at that path. Please try again." -ForegroundColor Red
+            Write-Host ""
+        }
+    }
+
+    if (-not $ShadowMode) {
+        Write-Host ""
+        Write-Host "Shadow quality preset:" -ForegroundColor Yellow
+        Write-Host "  [1] far  (Recommended: keeps near character/vehicle shadows, skips distant cascades for +25-30% FPS)"
+        Write-Host "  [2] 0    (Full stock shadows, slower)"
+        Write-Host "  [3] 1    (Skip all shadow meshes, fastest)"
+        $sChoice = (Read-Host "Choose 1/2/3 [default: 1]").Trim()
+        $ShadowMode = switch ($sChoice) {
+            '2' { '0' }
+            '3' { '1' }
+            default { 'far' }
+        }
+    }
+
+    if ($StreamBudget -le 0) {
+        Write-Host ""
+        Write-Host "Do you have a 6 GB VRAM GPU (e.g. RX 5600 XT / GTX 1060 6 GB)?" -ForegroundColor Yellow
+        Write-Host "  Enabling --stream-budget 3000 prevents infinite loading screens on 6 GB cards."
+        $vChoice = (Read-Host "Enable 6 GB VRAM budget (--stream-budget 3000)? (y/N)").Trim().ToLowerInvariant()
+        if ($vChoice -eq 'y' -or $vChoice -eq 'yes') {
+            $StreamBudget = 3000
+        }
+    }
+
+    if (-not $Prompts) { $Prompts = 'auto' }
+
+    $cfgObj = [ordered]@{
+        gameExe      = $resolvedGame
+        shadowMode   = $ShadowMode
+        streamBudget = $StreamBudget
+        prompts      = $Prompts
+        console      = $Console
+    }
+    $cfgObj | ConvertTo-Json | Set-Content -Path $configPath -Encoding UTF8
+    Write-Host ""
+    Write-Host "Saved settings to: $configPath" -ForegroundColor Green
+    Write-Host "(Delete that file or run with -Reconfigure anytime to change settings.)" -ForegroundColor Gray
+    Write-Host ""
+} else {
+    if (-not $ShadowMode) { $ShadowMode = if ($saved -and $saved.shadowMode) { [string]$saved.shadowMode } else { 'far' } }
+    if (-not $Prompts)    { $Prompts    = if ($saved -and $saved.prompts)    { [string]$saved.prompts }    else { 'auto' } }
+    if ($StreamBudget -le 0 -and $saved -and $saved.streamBudget) { $StreamBudget = [int]$saved.streamBudget }
+}
+
+$gameDir = Split-Path -Parent $resolvedGame
 
 # Ensure persistent home / save data / shader cache / logs directories beside larp.exe
 $dataDir  = Join-Path $larpDir 'data'
@@ -54,9 +170,40 @@ $env:LARP_SKIP_SHADOW_MESH = $ShadowMode
 $env:LARP_PROMPTS = $Prompts
 $env:LARP_DSP_REVERB = '0'
 
-# Ensure debug layers are unset for normal play
-Remove-Item Env:LARP_D3D12_DEBUG -ErrorAction SilentlyContinue
-Remove-Item Env:LARP_D3D12_DRED -ErrorAction SilentlyContinue
-Remove-Item Env:LARP_D3D12_GBV -ErrorAction SilentlyContinue
+# Safety: avoid accidental global LARP_MESH_EMU_MB=128 (128 MiB x 64 slots = 8,192 MiB OOM on 6-8 GB GPUs)
+if ($env:LARP_MESH_EMU_MB -eq '128') {
+    Remove-Item Env:LARP_MESH_EMU_MB -ErrorAction SilentlyContinue
+}
 
-& $LarpExe run --execute --console $Console $GameExe
+if ($DebugDred) {
+    $env:LARP_D3D12_DRED = '1'
+    $env:LARP_D3D12_DEBUG = '1'
+} else {
+    Remove-Item Env:LARP_D3D12_DEBUG -ErrorAction SilentlyContinue
+    Remove-Item Env:LARP_D3D12_DRED -ErrorAction SilentlyContinue
+    Remove-Item Env:LARP_D3D12_GBV -ErrorAction SilentlyContinue
+}
+
+$argList = @('run', '--execute', '--console', $Console)
+if ($StreamBudget -gt 0) {
+    $argList += @('--stream-budget', "$StreamBudget")
+}
+$argList += $resolvedGame
+
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host "  Launching LARP No-Mesh Edition" -ForegroundColor Cyan
+Write-Host "  Game    : $resolvedGame"
+Write-Host "  Saves   : $dataDir"
+Write-Host "  Cache   : $cacheDir"
+Write-Host "  Shadows : $ShadowMode | Console: $Console | StreamBudget: $(if ($StreamBudget -gt 0) { "$StreamBudget MB" } else { 'auto' })"
+Write-Host "  Keys    : F10=Settings, F9=FPS Overlay, F7=First-Person"
+Write-Host "============================================================" -ForegroundColor Cyan
+
+if ($DebugDred) {
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    $logFile = Join-Path $logsDir "dred-$stamp.log"
+    Write-Host "[DEBUG/DRED] Saving diagnostic log to: $logFile" -ForegroundColor Yellow
+    & $LarpExe @argList 2>&1 | Tee-Object -FilePath $logFile
+} else {
+    & $LarpExe @argList
+}
