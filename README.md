@@ -69,6 +69,7 @@ Replace `"D:\path\to\game_scarlett_master.exe"` with your actual game executable
   - **Upscaler**: `fsr` (`balanced` or `performance`, sharpening `0.2`–`0.3`)
   - **Frame Generation**: `fsr` (`2x`, cleanest) or `mvfg` (`3x`, smoothest 60 FPS)
   - **Texture Detail**: `default` (keep full textures if you have 12–16 GB VRAM)
+- **6 GB VRAM GPUs (e.g. GTX 1060 6 GB, RX 5600 XT)**: Pass `--stream-budget 3000` (e.g. `.\larp.exe run --execute --console series-s --stream-budget 3000 ...`) and leave `LARP_MESH_EMU_MB` **unset** (default `8 MiB × 64 = 512 MiB` total) to avoid VRAM exhaustion / infinite loading screens.
 
 ### Alternative: Using Inside an Existing Official LARP Folder
 If you already have an official LARP folder (`Larp\bin\`), simply replace `Larp\bin\larp.exe` with our `larp.exe` from the Release zip and add these environment variables to your launch script:
@@ -92,9 +93,12 @@ $env:LARP_SKIP_SHADOW_MESH = 'far'
 
 ### AMD RDNA 1 (and Other Untested GPUs): Fix Locally & PRs Welcome
 
-I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. All GPU crash reports in this repository so far are from RX 5700 XT users: a black screen at startup ([#2](https://github.com/cgz12345/larp-nomesh-patch/issues/2)), a GPU hang after entering the world ([#3](https://github.com/cgz12345/larp-nomesh-patch/issues/3)), or a crash at the first cutscene ([#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)). Stable gameplay on RDNA 1 has not been verified yet, and it is unknown whether the RX 5600 XT or RX 5700 are affected.
+I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. Earlier releases hit `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) view-heap page faults on Windows AMD RDNA 1 (RX 5600 XT / RX 5700 XT — [#2](https://github.com/cgz12345/larp-nomesh-patch/issues/2), [#3](https://github.com/cgz12345/larp-nomesh-patch/issues/3), [#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)).
 
-Because remote blind-debugging without the hardware is slow, **if you own an RDNA 1 (or Pascal) GPU, the fastest path is to test and debug it directly on your own machine (an AI coding assistant makes this much easier) and open a Pull Request so we can merge your fix for everyone!**
+- **`v0.3.1+` includes two Windows-AMD pixel-shader crash fixes** ported from upstream `v1.3.0-amd-rc.2` (active by default on Windows AMD only; zero effect on NVIDIA):
+  1. **`LARP_HEAP_FIRST_LANE=1`**: scalarizes uniform pixel-shader descriptor heap indices via `WaveReadLaneFirst` before view/sampler heap clamping (`amdxc64.dll` view-heap page fault fix).
+  2. **`LARP_NO_LIVE_QUADS=all`**: exits discarded pixels at the `discard` instead of keeping dead lanes live across 2×2 quads (`amdxc64.dll` pixel shader hang fix).
+- Because remote blind-debugging without the hardware is slow, **if you own an RDNA 1 (or Pascal) GPU, please test `v0.3.1+` and report back (or debug locally with AI and open a Pull Request)!**
 
 - **If you want to debug & contribute a fix**: Clone upstream LARP `038c34e`, apply `patches/larp-nomesh-compat.patch`, reproduce with `LARP_D3D12_DEBUG=1` + `LARP_D3D12_DRED=1`, iterate locally (with AI if helpful), export the updated patch (`git diff --binary 038c34e..HEAD`), and open a **PR**.
 - **If you just want to share a test result** (both working runs and crashes help!): Reply to the matching issue or open a new one with your GPU model, driver version, Windows version, release tag, how far you got, and a DRED + Debug Layer log (with personal paths removed):
@@ -157,7 +161,9 @@ cargo build --release -p larp
 | `LARP_ALLOW_NO_RT` | `0` | Allow running without hardware DXR Tier 1.1 (`1`) |
 | `LARP_MESH_EMU_BATCH` | `1` | Enable 3-phase batched mesh emulation (`1` / `0`) |
 | `LARP_MESH_EMU_COMPACT` | `0` | Opt-in GPU stream compaction → `DrawIndexedInstanced` (`1`) |
-| `LARP_MESH_EMU_MB` | `128` | Intermediate buffer size in MiB (`8`–`1024`) |
+| `LARP_MESH_EMU_MB` | `8` (per slot) | Intermediate buffer size **per ring slot** in MiB (`RING = 64` slots; unset = `8 MiB × 64 = 512 MiB` total). **Do NOT set `128` on 6–8 GB GPUs** (`128 × 64 = 8,192 MiB`!). |
+| `LARP_HEAP_FIRST_LANE` | `1` (Win AMD) / `0` (NVIDIA) | Scalarize uniform pixel-shader heap indices via `WaveReadLaneFirst` (fixes Windows `amdxc64.dll` view-heap page faults) |
+| `LARP_NO_LIVE_QUADS` | `all` (Win AMD) / `0` (NVIDIA) | Exit killed pixel-shader lanes at discard instead of keeping 2×2 quads live (`0`, `all`, or comma-separated 16-hex hashes) |
 | `LARP_SKIP_SHADOW_MESH` | `0` | `0`: full shadows; `far` / `keep=2`: keep near cascades 0–1, skip far 2+; `keep=1`: keep cascade 0 only; `1`: skip all square shadow mesh passes |
 | `LARP_AMBIENT_SPECULAR` | Unset | Smooth non-RT water reflection fallback after `CS_RayMiss`, e.g. `0.75,0.12` |
 | `LARP_AMBIENT_FLOOR` | `0.15` (non-RT) / `0` (RT) | Upper cap for scene-adaptive non-RT GI floor (`0` disables completely) |
