@@ -2915,7 +2915,10 @@ impl<'a> Lower<'a> {
             Some("0") => false,
             _ => host_is_amd(),
         };
-        if matches!(x.native.stage, HwStage::Cs)
+        if (matches!(x.native.stage, HwStage::Cs)
+            || (matches!(&x.native.io, StageIo::Ms(_))
+                && super::mesh_emulation()
+                && std::env::var_os("LARP_MESH_EMU_COHERENT_VIEWS").is_some_and(|v| v == "1")))
             && writes_uavs
             && insts().any(|i| i.name() == "s_barrier")
             && insts().any(|i| {
@@ -6875,6 +6878,54 @@ impl<'a> Lower<'a> {
             140,
             &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
         );
+        self.end_guarded(at, &[]);
+        if std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1") {
+            let m = self.mesh_emu.as_ref().expect("mesh emu");
+            let v = m.vals.as_ref().expect("mesh emu init");
+            let position = m.vertex_sigs.iter().position(|o| o.kind == 3 && o.cols == 4)
+                .map(|i| m.vertex_offsets[i]);
+            let vertex = (v.flat_lt_verts, v.index_bytes, v.vertex_stride_bytes, m.vertex_dwords);
+            let primitive = (v.flat_lt_prims, v.prim_offset_bytes, v.prim_stride_bytes, m.prim_dwords);
+            self.mesh_emu_clear_record(uav, group_base, flat, vertex, position);
+            self.mesh_emu_clear_record(uav, group_base, flat, primitive, None);
+        }
+    }
+
+    fn mesh_emu_clear_record(
+        &mut self, uav: V, group_base: V, flat: V,
+        record: (Option<V>, u32, u32, u32), position: Option<u32>,
+    ) {
+        let (guard, offset, stride, dwords) = record;
+        if dwords == 0 {
+            return;
+        }
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let kstride = self.s.m.i32(stride);
+        let rel = self.s.m.bin(c, Bin::Mul, flat, kstride);
+        let base = self.s.m.bin(c, Bin::Add, group_base, rel);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let align4 = self.s.m.i32(4);
+        for i in (0..dwords).step_by(4) {
+            let off = self.s.m.i32(offset + i * 4);
+            let addr = self.s.m.bin(c, Bin::Add, base, off);
+            let mut words = [self.s.m.i32(0); 4];
+            for (j, word) in words.iter_mut().enumerate() {
+                let channel = i + j as u32;
+                if let Some(pos) = position {
+                    if channel >= pos && channel < pos + 4 {
+                        *word = self.s.m.i32(if channel == pos + 3 {
+                            1.0f32.to_bits()
+                        } else {
+                            (-2.0f32).to_bits()
+                        });
+                    }
+                }
+            }
+            let mask = self.s.m.i8((1u8 << (dwords - i).min(4)) - 1);
+            self.s.op(c, "rawBufferStore.i32", Attr::NoUnwind, self.s.t.void, 140,
+                &[uav, addr, undef, words[0], words[1], words[2], words[3], mask, align4]);
+        }
         self.end_guarded(at, &[]);
     }
 

@@ -93,6 +93,11 @@ pub fn sources() -> &'static [&'static str] {
 pub const SWITCHES: &[&str] = &[
     "LARP_COHERENT_VIEWS",
     "LARP_HEAP_FIRST_LANE",
+    "LARP_HEAP_NONUNIFORM",
+    "LARP_MESH_EMU_CLEAR",
+    "LARP_MESH_EMU_HEAP_FIRST_LANE",
+    "LARP_MESH_EMU_COHERENT_VIEWS",
+    "LARP_MESH_EMU_GUARD_POS",
     "LARP_JOIN_EDGES",
     "LARP_LOOP_EXIT",
     "LARP_LOOP_REPORT",

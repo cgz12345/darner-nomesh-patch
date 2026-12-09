@@ -940,6 +940,38 @@ impl HostPipeline {
                 }
             };
 
+            if std::env::var_os("LARP_MESH_EMU_VALIDATE_VS").is_some_and(|v| v == "1") {
+                use larp_shader::emit::validator::Validator;
+                use std::sync::{Mutex, OnceLock, atomic::{AtomicUsize, Ordering}};
+                static VALIDATOR: OnceLock<Mutex<Result<Validator, String>>> = OnceLock::new();
+                static PASSED: AtomicUsize = AtomicUsize::new(0);
+                static FAILED: AtomicUsize = AtomicUsize::new(0);
+                let mut validator = VALIDATOR.get_or_init(|| {
+                    let v = Validator::load(Validator::default_path().as_deref());
+                    if let Err(e) = &v {
+                        tracing::warn!(error = %e, "mesh emulation: DXIL validator unavailable");
+                    }
+                    Mutex::new(v)
+                }).lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(v) = &mut *validator {
+                    let mut copy = unpack_vs.clone();
+                    match v.validate(&mut copy) {
+                        Ok(()) => {
+                            let n = PASSED.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 || n % 1000 == 0 {
+                                tracing::info!(passed = n, failed = FAILED.load(Ordering::Relaxed),
+                                    "mesh emulation: unpack VS DXIL validation");
+                            }
+                        }
+                        Err(e) => {
+                            let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                            tracing::warn!(error = %e, failed = n, ?shaders,
+                                "mesh emulation: unpack VS DXIL validation failed");
+                        }
+                    }
+                }
+            }
+
             // 3. Graphics root signature & PSO (unpack VS + optional title PS).
             let mut gfx_params = Vec::new();
             let mut gfx_ranges = Vec::new();

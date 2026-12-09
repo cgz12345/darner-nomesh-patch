@@ -157,12 +157,26 @@ impl Buffers {
     /// Maximum number of mesh threadgroups that fit into `slot.output` for a
     /// shader whose per-group slice is `group_bytes` bytes.
     pub(crate) fn group_cap(&self, group_bytes: u32) -> u32 {
-        let stride = u64::from(group_bytes.max(1));
-        ((self.output_bytes / stride) as u32).clamp(1, MAX_GROUP_CAP)
+        let limit = *GROUP_CAP.get_or_init(|| {
+            std::env::var("LARP_MESH_EMU_GROUP_CAP").ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(MAX_GROUP_CAP)
+                .min(MAX_GROUP_CAP)
+        });
+        bounded_group_cap(self.output_bytes, group_bytes, limit)
     }
 }
 
+fn bounded_group_cap(output_bytes: u64, group_bytes: u32, limit: u32) -> u32 {
+    if group_bytes == 0 {
+        return 0;
+    }
+    (output_bytes / u64::from(group_bytes)).min(u64::from(limit.min(MAX_GROUP_CAP))) as u32
+}
+
 static BUFFERS: OnceLock<Option<Buffers>> = OnceLock::new();
+static GROUP_CAP: OnceLock<u32> = OnceLock::new();
 
 /// Returns the shared mesh-emulation buffers, creating them on first use.
 pub(crate) fn buffers() -> Option<&'static Buffers> {
@@ -317,7 +331,7 @@ pub(crate) struct PendingMeshDraw {
 }
 
 #[inline]
-fn note_dred(list: &crate::host::HostList, what: impl FnOnce() -> String) {
+pub(crate) fn note_dred(list: &crate::host::HostList, what: impl FnOnce() -> String) {
     if !crate::host::dred_on() {
         return;
     }
@@ -339,6 +353,11 @@ pub(crate) fn batch_enabled() -> bool {
 pub(crate) fn compact_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_COMPACT").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn skip_draw() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_SKIP_DRAW").is_some_and(|v| v == "1"))
 }
 
 /// Flushes a batch of up to `RING` deferred emulated mesh draws in batched GPU phases:
@@ -400,6 +419,9 @@ pub(crate) fn flush_batch(
             }
         }
         transitions_opt(l, &to_prep_uav[..n_prep_uav]);
+        if has_indirect {
+            uav_barrier_all(l);
+        }
 
         // Phase 1: Initialize `compact` header (and `indirect` for indirect draws) in ONE PSO bind.
         unsafe {
@@ -699,6 +721,9 @@ pub(crate) fn flush_batch(
                 }
             }
             l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, slot.output_va);
+            if skip_draw() {
+                continue;
+            }
             if use_compact {
                 note_dred(list, || {
                     format!(
@@ -726,9 +751,11 @@ pub(crate) fn flush_batch(
             } else if item.direct_groups != 0 {
                 note_dred(list, || {
                     format!(
-                        "mesh_emu draw direct slot={} out={:#x} {}",
+                        "mesh_emu draw direct slot={} out={:#x} groups={} vertices={} {}",
                         item.slot_index,
                         slot.output_va,
+                        item.direct_groups,
+                        item.direct_groups * item.max_primitives * 3,
                         item.dred_label.as_deref().unwrap_or("")
                     )
                 });
@@ -736,10 +763,13 @@ pub(crate) fn flush_batch(
             } else {
                 note_dred(list, || {
                     format!(
-                        "mesh_emu draw indirect slot={} out={:#x} ind={:#x} {}",
+                        "mesh_emu draw indirect slot={} out={:#x} ind={:#x} cap={} max_prims={} stride={} {}",
                         item.slot_index,
                         slot.output_va,
                         slot.indirect_va,
+                        item.cap,
+                        item.max_primitives,
+                        item.group_bytes,
                         item.dred_label.as_deref().unwrap_or("")
                     )
                 });
@@ -1037,6 +1067,7 @@ groupshared uint sh_base;
 [numthreads(128, 1, 1)]
 void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     uint total_prims = out_comp.Load(20);
+    uint limit = (max_compact_indices / 3u) * 3u;
     uint tri = gtid.x;
     uint active = 0u;
     if (tri < total_prims) {
@@ -1059,13 +1090,17 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
         sh_base = 0u;
         if (total > 0u) {
             out_comp.InterlockedAdd(0, total * 3u, sh_base);
+            if (sh_base + total * 3u > limit) {
+                uint ignored;
+                out_comp.InterlockedMin(0, limit, ignored);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
     if (active != 0u) {
         uint local_off = sh_scan[tid] - 1u;
         uint dst = sh_base + local_off * 3u;
-        if (dst + 3u <= max_compact_indices) {
+        if (dst + 3u <= limit) {
             uint v0 = tri * 3u;
             out_comp.Store3(32u + dst * 4u, uint3(v0, v0 + 1u, v0 + 2u));
         }
@@ -1676,6 +1711,15 @@ fn create_command_signature(
 mod tests {
     use super::*;
     use crate::host::host;
+
+    #[test]
+    fn mesh_group_cap_never_exceeds_allocation() {
+        assert_eq!(bounded_group_cap(4096, 0, 4096), 0);
+        assert_eq!(bounded_group_cap(4096, 4097, 4096), 0);
+        assert_eq!(bounded_group_cap(4096, 1024, 4096), 4);
+        assert_eq!(bounded_group_cap(4096, 1, 2), 2);
+        assert_eq!(bounded_group_cap(u64::MAX, 1, u32::MAX), MAX_GROUP_CAP);
+    }
 
     /// End-to-end V100 GPU test with `LARP_D3D12_DEBUG=1`:
     /// 1. Allocates 32-slot mesh_emu ring + PREP_FAST / PREP / dummy_srv / command signatures.

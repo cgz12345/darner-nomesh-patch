@@ -5657,10 +5657,16 @@ impl State {
         }
         self.sync_mesh_emu_flush(list);
         let cap = bufs.group_cap(emu.info.group_bytes());
+        if cap == 0 {
+            return false;
+        }
         let can_batch = crate::mesh_emu::batch_enabled()
             && !emu.cs_stage.translated().stores
+            && !emu.cs_stage.translated().stores_images
             && emu.cs_stage.root_uavs.is_empty()
-            && !p.stages.iter().any(|s| s.translated().stores || !s.root_uavs.is_empty());
+            && !p.stages.iter().any(|s| {
+                s.translated().stores || s.translated().stores_images || !s.root_uavs.is_empty()
+            });
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);
@@ -5785,6 +5791,10 @@ impl State {
                 if let Some(map_param) = emu.cs_map_param {
                     l.SetComputeRootShaderResourceView(map_param, bufs.dummy_srv_va);
                 }
+                crate::mesh_emu::note_dred(list, || format!(
+                    "mesh_emu cs immediate direct slot={} out={:#x} groups={} base={} {}",
+                    slot.index, slot.output_va, count, base, p.name
+                ));
                 l.Dispatch(count, 1, 1);
             }
             crate::mesh_emu::transition(
@@ -5798,7 +5808,13 @@ impl State {
             }
             // SAFETY: an open list with `p.pso` bound and valid vertex count.
             unsafe {
-                l.DrawInstanced(count * emu.info.max_primitives * 3, 1, 0, 0);
+                crate::mesh_emu::note_dred(list, || format!(
+                    "mesh_emu draw immediate direct slot={} out={:#x} groups={} vertices={} {}",
+                    slot.index, slot.output_va, count, count * emu.info.max_primitives * 3, p.name
+                ));
+                if !crate::mesh_emu::skip_draw() {
+                    l.DrawInstanced(count * emu.info.max_primitives * 3, 1, 0, 0);
+                }
             }
             base += count;
         }
@@ -5834,8 +5850,17 @@ impl State {
         if max == 0 {
             return true;
         }
+        if stride < 4 || stride % 4 != 0 || arguments % 4 != 0
+            || counter.as_ref().is_some_and(|(_, address)| address % 4 != 0)
+        {
+            return false;
+        }
+        let cap = bufs.group_cap(emu.info.group_bytes());
+        if cap == 0 {
+            return false;
+        }
         self.sync_mesh_emu_flush(list);
-        let safe_max = max.min((args.left(arguments) / u64::from(stride.max(4))) as u32);
+        let safe_max = u64::from(max).min(args.left(arguments) / u64::from(stride)) as u32;
         if safe_max == 0 {
             return true;
         }
@@ -5850,8 +5875,11 @@ impl State {
         let can_batch = single_fast
             && crate::mesh_emu::batch_enabled()
             && !emu.cs_stage.translated().stores
+            && !emu.cs_stage.translated().stores_images
             && emu.cs_stage.root_uavs.is_empty()
-            && !p.stages.iter().any(|s| s.translated().stores || !s.root_uavs.is_empty());
+            && !p.stages.iter().any(|s| {
+                s.translated().stores || s.translated().stores_images || !s.root_uavs.is_empty()
+            });
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);
@@ -5876,7 +5904,6 @@ impl State {
                 list.keep(&p.root);
             }
             let slot = bufs.next_slot();
-            let cap = bufs.group_cap(emu.info.group_bytes());
             list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                 slot_index: slot.index,
                 direct_groups: 0,
@@ -5919,7 +5946,6 @@ impl State {
         };
 
         let slot = bufs.next_slot();
-        let cap = bufs.group_cap(emu.info.group_bytes());
         let l = &list.list;
         crate::mesh_emu::uav_barrier_all(l);
         let ind_before = list.mesh_emu_take_indirect(slot.index);
@@ -5940,6 +5966,10 @@ impl State {
                 l.SetComputeRoot32BitConstants(0, 4, fast_consts.as_ptr().cast(), 0);
                 l.SetComputeRootShaderResourceView(1, args_base);
                 l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+                crate::mesh_emu::note_dred(list, || format!(
+                    "mesh_emu prep immediate slot={} args={:#x}+{} cap={} {}",
+                    slot.index, args_base, args_off, cap, p.name
+                ));
                 l.Dispatch(1, 1, 1);
             }
             crate::mesh_emu::transition(
@@ -5977,6 +6007,10 @@ impl State {
                 l.SetComputeRootShaderResourceView(2, count_base);
                 l.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
                 l.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
+                crate::mesh_emu::note_dred(list, || format!(
+                    "mesh_emu prep immediate slot={} args={:#x}+{} cap={} {}",
+                    slot.index, args_base, args_off, cap, p.name
+                ));
                 l.Dispatch(1, 1, 1);
             }
             crate::mesh_emu::transitions(
@@ -6026,6 +6060,10 @@ impl State {
                 };
                 l.SetComputeRootShaderResourceView(map_param, map_va);
             }
+            crate::mesh_emu::note_dred(list, || format!(
+                "mesh_emu cs immediate slot={} out={:#x} ind={:#x} cap={} {}",
+                slot.index, slot.output_va, slot.indirect_va, cap, p.name
+            ));
             l.ExecuteIndirect(
                 &bufs.dispatch_sig,
                 1,
@@ -6048,14 +6086,20 @@ impl State {
         }
         // SAFETY: an open list with `p.pso` bound and live indirect draw args.
         unsafe {
-            l.ExecuteIndirect(
-                &bufs.draw_sig,
-                1,
-                &slot.indirect,
-                crate::mesh_emu::INDIRECT_DRAW_OFFSET,
-                None,
-                0,
-            );
+            crate::mesh_emu::note_dred(list, || format!(
+                "mesh_emu draw immediate indirect slot={} out={:#x} ind={:#x} cap={} max_prims={} stride={} {}",
+                slot.index, slot.output_va, slot.indirect_va, cap, emu.info.max_primitives, emu.info.group_bytes(), p.name
+            ));
+            if !crate::mesh_emu::skip_draw() {
+                l.ExecuteIndirect(
+                    &bufs.draw_sig,
+                    1,
+                    &slot.indirect,
+                    crate::mesh_emu::INDIRECT_DRAW_OFFSET,
+                    None,
+                    0,
+                );
+            }
         }
 
         if self.topology_set && self.topology != 4 {

@@ -273,6 +273,22 @@ pub(crate) struct Geometry {
     pub max_vertices: u32,
 }
 
+fn heap_nonuniform_here() -> bool {
+    static HASHES: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    HASHES.get_or_init(|| {
+        std::env::var("LARP_HEAP_NONUNIFORM").ok().map_or_else(Vec::new, |v| {
+            if v.trim() == "1" {
+                vec![0x3e28_ebd6_128b_d351]
+            } else {
+                v.split(',').filter_map(|h| {
+                    u64::from_str_radix(h.trim().trim_start_matches("0x"), 16)
+                        .ok().filter(|&n| n != 0)
+                }).collect()
+            }
+        })
+    }).contains(&super::by_hash::current_hash())
+}
+
 /// The null slot every host view heap keeps at its end (0: no limit). Shaders translated while
 /// it is set read that slot for any view index at or past it. A read past a heap's end is
 /// undefined: a host that caps its heap (NVIDIA at 1 000 000 views; a retail game's heap is
@@ -788,13 +804,21 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        let first_lane = if self.pixel {
+            super::lower::heap_first_lane_enabled()
+        } else {
+            self.emu_uav.is_some()
+                && std::env::var_os("LARP_MESH_EMU_HEAP_FIRST_LANE").is_some_and(|v| v == "1")
+        };
+        let nonuniform = nonuniform || (self.threads.is_some() && !self.pixel
+            && !matches!(index, V::Const(_)) && heap_nonuniform_here());
         self.heap_handle_with_first_lane(
             block,
             index,
             sampler,
             nonuniform,
             props,
-            super::lower::heap_first_lane_enabled(),
+            first_lane,
         )
     }
 
@@ -814,7 +838,7 @@ impl Shader {
         // Limited to pixel shaders so compute shaders keep per-lane values intact
         // (iceboerg00/larp-amd `5d7f95f`).
         let index = if first_lane
-            && self.pixel
+            && (self.pixel || self.emu_uav.is_some())
             && !nonuniform
             && !matches!(index, V::Const(_))
             && !super::lower::in_lane_pairs()
