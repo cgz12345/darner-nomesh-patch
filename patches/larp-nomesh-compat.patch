@@ -4099,10 +4099,10 @@ index 6c04ecd..4da3d90 100644
      /// named: its pages stay as shaders reach them.
 diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..8cf934f
+index 0000000..d6e9ff4
 --- /dev/null
 +++ b/crates/larp-gpu/src/mesh_emu.rs
-@@ -0,0 +1,2078 @@
+@@ -0,0 +1,2121 @@
 +﻿//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`larp_shader::emit::MeshEmu`).
 +//!
@@ -4351,6 +4351,21 @@ index 0000000..8cf934f
 +    pub(crate) user_data: Option<(u32, InlineList<u32, 16>)>,
 +    /// `(root_param_index, kind: 0=CBV 1=SRV 2=Table, gpu_va_or_handle)`
 +    pub(crate) views: InlineList<(u32, u8, u64), 8>,
++}
++
++fn same_stage_bindings(a: &ResolvedStage, b: &ResolvedStage) -> bool {
++    let user_data = match (&a.user_data, &b.user_data) {
++        (Some((ap, av)), Some((bp, bv))) => ap == bp && av.as_slice() == bv.as_slice(),
++        (None, None) => true,
++        _ => false,
++    };
++    user_data && a.views.as_slice() == b.views.as_slice()
++}
++
++fn same_gfx_bindings(a: &GfxBindings, b: &GfxBindings) -> bool {
++    let a = a.as_slice();
++    let b = b.as_slice();
++    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_stage_bindings(a, b))
 +}
 +
 +/// Inline container for the 0..2 graphics stages (usually 1 PS) of a batched mesh draw.
@@ -4683,11 +4698,13 @@ index 0000000..8cf934f
 +    // Phase 2: All emulated mesh compute dispatches back-to-back.
 +    let mut cur_cs_root = 0usize;
 +    let mut cur_cs_pso = 0usize;
++    let mut prev_cs: Option<&PendingMeshDraw> = None;
 +    unsafe {
 +        for item in items {
 +            let slot = bufs.slot(item.slot_index);
 +            let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
 +            let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
++            let same_pipeline = cur_cs_root == root_raw && cur_cs_pso == pso_raw;
 +            if cur_cs_root != root_raw {
 +                l.SetComputeRootSignature(&item.cs_root);
 +                cur_cs_root = root_raw;
@@ -4696,17 +4713,20 @@ index 0000000..8cf934f
 +                l.SetPipelineState(&item.cs_pso);
 +                cur_cs_pso = pso_raw;
 +            }
-+            if let Some((param, vals)) = &item.cs_binding.user_data {
-+                let s = vals.as_slice();
-+                l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
-+            }
-+            for &(param, kind, va) in item.cs_binding.views.as_slice() {
-+                match kind {
-+                    0 => l.SetComputeRootConstantBufferView(param, va),
-+                    2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
-+                    _ => l.SetComputeRootShaderResourceView(param, va),
++            if !same_pipeline || !prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding)) {
++                if let Some((param, vals)) = &item.cs_binding.user_data {
++                    let s = vals.as_slice();
++                    l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
++                }
++                for &(param, kind, va) in item.cs_binding.views.as_slice() {
++                    match kind {
++                        0 => l.SetComputeRootConstantBufferView(param, va),
++                        2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
++                        _ => l.SetComputeRootShaderResourceView(param, va),
++                    }
 +                }
 +            }
++            prev_cs = Some(item);
 +            l.SetComputeRootUnorderedAccessView(item.cs_uav_param, slot.output_va);
 +            if let Some(base_param) = item.cs_base_param {
 +                l.SetComputeRoot32BitConstant(base_param, item.direct_base, 0);
@@ -4827,6 +4847,7 @@ index 0000000..8cf934f
 +    // Phase 3: All unpack-VS + PS graphics draws back-to-back.
 +    let mut cur_gfx_root = 0usize;
 +    let mut cur_gfx_pso = 0usize;
++    let mut prev_gfx: Option<&PendingMeshDraw> = None;
 +    let ib_bytes = (bufs.compact_bytes - COMPACT_IB_OFFSET) as u32;
 +    unsafe {
 +        l.IASetPrimitiveTopology(
@@ -4839,6 +4860,7 @@ index 0000000..8cf934f
 +            let slot = bufs.slot(item.slot_index);
 +            let root_raw = windows::core::Interface::as_raw(&item.gfx_root) as usize;
 +            let pso_raw = windows::core::Interface::as_raw(&item.gfx_pso) as usize;
++            let same_pipeline = cur_gfx_root == root_raw && cur_gfx_pso == pso_raw;
 +            if cur_gfx_root != root_raw {
 +                l.SetGraphicsRootSignature(&item.gfx_root);
 +                cur_gfx_root = root_raw;
@@ -4847,19 +4869,22 @@ index 0000000..8cf934f
 +                l.SetPipelineState(&item.gfx_pso);
 +                cur_gfx_pso = pso_raw;
 +            }
-+            for stage in item.gfx_bindings.as_slice() {
-+                if let Some((param, vals)) = &stage.user_data {
-+                    let s = vals.as_slice();
-+                    l.SetGraphicsRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
-+                }
-+                for &(param, kind, va) in stage.views.as_slice() {
-+                    match kind {
-+                        0 => l.SetGraphicsRootConstantBufferView(param, va),
-+                        2 => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
-+                        _ => l.SetGraphicsRootShaderResourceView(param, va),
++            if !same_pipeline || !prev_gfx.is_some_and(|p| same_gfx_bindings(&p.gfx_bindings, &item.gfx_bindings)) {
++                for stage in item.gfx_bindings.as_slice() {
++                    if let Some((param, vals)) = &stage.user_data {
++                        let s = vals.as_slice();
++                        l.SetGraphicsRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
++                    }
++                    for &(param, kind, va) in stage.views.as_slice() {
++                        match kind {
++                            0 => l.SetGraphicsRootConstantBufferView(param, va),
++                            2 => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
++                            _ => l.SetGraphicsRootShaderResourceView(param, va),
++                        }
 +                    }
 +                }
 +            }
++            prev_gfx = Some(item);
 +            l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, slot.output_va);
 +            if skip_draw() {
 +                continue;
@@ -5853,6 +5878,24 @@ index 0000000..8cf934f
 +mod tests {
 +    use super::*;
 +    use crate::host::host;
++
++    #[test]
++    fn mesh_root_binding_comparison_requires_exact_match() {
++        let mut a = ResolvedStage { user_data: Some((0, InlineList::with_zeros(2))), views: InlineList::new() };
++        a.views.push((1, 0, 256));
++        let mut b = a.clone();
++        assert!(same_stage_bindings(&a, &b));
++        b.views.as_mut_slice()[0].1 = 1;
++        assert!(!same_stage_bindings(&a, &b));
++        b = a.clone();
++        b.user_data.as_mut().unwrap().1.as_mut_slice()[0] = 1;
++        assert!(!same_stage_bindings(&a, &b));
++        b = a.clone();
++        b.user_data.as_mut().unwrap().0 = 2;
++        assert!(!same_stage_bindings(&a, &b));
++        assert!(same_gfx_bindings(&GfxBindings::One(a.clone()), &GfxBindings::One(a)));
++        assert!(!same_gfx_bindings(&GfxBindings::Zero, &GfxBindings::One(b)));
++    }
 +
 +    #[test]
 +    fn mesh_indirect_count_and_compact_capacity_are_bounded() {
@@ -7209,7 +7252,7 @@ index b56d83a..e94760b 100644
      }
  }
 diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
-index 9f2d797..5f0f1eb 100644
+index 9f2d797..7ee5525 100644
 --- a/crates/larp-shader/src/emit/lower.rs
 +++ b/crates/larp-shader/src/emit/lower.rs
 @@ -84,6 +84,8 @@ pub(crate) struct Lowered {
@@ -7868,18 +7911,60 @@ index 9f2d797..5f0f1eb 100644
                      self.cross_lane(false)?;
                  }
                  let mut lane = self.console_lane();
-@@ -12919,8 +13370,10 @@ impl<'a> Lower<'a> {
+@@ -12740,7 +13191,7 @@ impl<'a> Lower<'a> {
+                 ..
+             } => {
+                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
+-                let eval = if self.per_vertex(attribute.row) {
++                let eval = if self.per_vertex(attribute.row) && !super::no_barycentrics() {
+                     // The element is read per vertex elsewhere, so it is
+                     // constant: weigh its vertices with SV_Barycentrics.
+                     let mut ij = [None; 2];
+@@ -12919,8 +13370,25 @@ impl<'a> Lower<'a> {
          let (id, col) = self
              .find_input(row, ch)
              .ok_or("an input the signature lacks")?;
 +        let is_float = self.s.inputs[id].comp == 9;
++        let native_fallback = super::no_barycentrics();
++        let native_mode = if native_fallback && is_float {
++            self.x.io.interps.iter().find_map(|(_, i)| match *i {
++                Interp::Interpolated { attribute, barycentric, .. } if attribute.row == row => {
++                    interp_mode(barycentric)
++                }
++                _ => None,
++            })
++        } else {
++            None
++        };
          let mode = match eval {
-             Eval::Mode(mode) => mode,
-+            Eval::Weights { .. } if super::no_barycentrics() && is_float => 2,
+-            Eval::Mode(mode) => mode,
++            Eval::Mode(mode) => {
++                if native_fallback && !is_float { 1 }
++                else if native_fallback && self.per_vertex(row) { native_mode.unwrap_or(mode) }
++                else { mode }
++            }
++            Eval::Weights { .. } if super::no_barycentrics() && is_float => native_mode.unwrap_or(2),
              Eval::Weights { .. } => 1,
          };
          let e = &mut self.s.inputs[id];
-@@ -12953,6 +13406,12 @@ impl<'a> Lower<'a> {
+@@ -12934,6 +13402,16 @@ impl<'a> Lower<'a> {
+                 _ => Err("an input"),
+             };
+         };
++        if native_fallback {
++            return if p0 {
++                match self.load_any_input(id, col) {
++                    Val::I32(x) => Ok(x),
++                    _ => Err("an input"),
++                }
++            } else {
++                Ok(self.s.m.i32(0))
++            };
++        }
+         let v0 = self.vertex_input(id, col, 0);
+         let c = self.cur;
+         let mut acc = p0.then_some(v0);
+@@ -12953,6 +13431,12 @@ impl<'a> Lower<'a> {
      /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
      /// of a constant input element's channel, as a float.
      fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
@@ -7892,7 +7977,7 @@ index 9f2d797..5f0f1eb 100644
          let e = &mut self.s.inputs[id];
          e.usage |= 1 << col;
          let int = e.comp != 9;
-@@ -13492,7 +13951,7 @@ impl<'a> Lower<'a> {
+@@ -13492,7 +13976,7 @@ impl<'a> Lower<'a> {
                  // of the coordinates the host's sampler takes (a cube's direction, not the array
                  // layer). A bias scales both gradients by 2^bias: the level they select is the
                  // one the bias moves to, and their ratio (anisotropy) is kept.
@@ -7901,7 +7986,7 @@ index 9f2d797..5f0f1eb 100644
                      self.cross_lane(false)?;
                      let bias = if op == 61 { Some(read_bias(self)?) } else { None };
                      let mut lanes: [Vec<V>; 3] = Default::default();
-@@ -14432,17 +14891,25 @@ impl<'a> Lower<'a> {
+@@ -14432,17 +14916,25 @@ impl<'a> Lower<'a> {
                  let h = self.handle(site, src, false, (10 | u, kind))?;
                  let i32t = self.s.t.i32;
                  let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
@@ -7930,7 +8015,7 @@ index 9f2d797..5f0f1eb 100644
              }
          } else {
              let mask = self.s.m.i8((1u8 << count) - 1);
-@@ -14521,7 +14988,7 @@ impl<'a> Lower<'a> {
+@@ -14521,7 +15013,7 @@ impl<'a> Lower<'a> {
              return Err("a compressed export");
          }
          let guard = self.guard(b, i)?;
@@ -7939,7 +8024,7 @@ index 9f2d797..5f0f1eb 100644
          let c = self.cur;
          if let Some(g) = guard
              && !mesh
-@@ -14545,6 +15012,9 @@ impl<'a> Lower<'a> {
+@@ -14545,6 +15037,9 @@ impl<'a> Lower<'a> {
                  .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
          }
          if mesh && e.target == Target::Primitive {
@@ -7949,7 +8034,7 @@ index 9f2d797..5f0f1eb 100644
              return self.emit_indices(e, guard);
          }
          let param_row = |usage: Usage, row: u8| match usage {
-@@ -14557,10 +15027,11 @@ impl<'a> Lower<'a> {
+@@ -14557,10 +15052,11 @@ impl<'a> Lower<'a> {
          // outputs are elements of `prims`.
          let mut stores = Vec::new();
          let primitive = matches!(e.target, Target::PrimitiveParam { .. });
@@ -7965,7 +8050,7 @@ index 9f2d797..5f0f1eb 100644
          };
          let by_kind = |kind: u8| outputs.iter().position(|o| o.kind == kind);
          // 16-bit vertex outputs: the halves each dword carries, as (output
-@@ -14663,7 +15134,13 @@ impl<'a> Lower<'a> {
+@@ -14663,7 +15159,13 @@ impl<'a> Lower<'a> {
              }
          }
          fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
@@ -7980,7 +8065,7 @@ index 9f2d797..5f0f1eb 100644
                  &mut l.s.prims
              } else {
                  &mut l.s.outputs
-@@ -14675,6 +15152,9 @@ impl<'a> Lower<'a> {
+@@ -14675,6 +15177,9 @@ impl<'a> Lower<'a> {
          {
              return Err("a 16-bit output the stage data does not mark");
          }
@@ -7990,7 +8075,24 @@ index 9f2d797..5f0f1eb 100644
          // A mesh lane writes its own vertex or primitive, where it exports.
          let at = if mesh {
              let flat = self.mesh_thread();
-@@ -14813,6 +15293,180 @@ impl<'a> Lower<'a> {
+@@ -14735,6 +15240,16 @@ impl<'a> Lower<'a> {
+                 }
+                 _ => (".i32", x),
+             };
++            let x = if self.s.pixel && matches!(e.target, Target::Color(0)) && col < 3 && suffix == ".f32" {
++                if let Some(scale) = ps_color_scale(super::by_hash::current_hash()).filter(|v| *v != 1.0) {
++                    let scale = self.s.m.f32(scale.to_bits());
++                    self.s.m.bin(self.cur, Bin::Mul, x, scale)
++                } else {
++                    x
++                }
++            } else {
++                x
++            };
+             let mut args = vec![
+                 self.s.m.i32(id as u32),
+                 self.s.m.i32(0),
+@@ -14813,6 +15328,180 @@ impl<'a> Lower<'a> {
          Ok(())
      }
  
@@ -8171,7 +8273,7 @@ index 9f2d797..5f0f1eb 100644
      /// The per-vertex arbitrary row no mesh output entry names but one
      /// (the 2020 compiler's zeroed entry).
      fn unnamed_row(&self) -> Option<u8> {
-@@ -14824,9 +15478,11 @@ impl<'a> Lower<'a> {
+@@ -14824,9 +15513,11 @@ impl<'a> Lower<'a> {
                  .iter()
                  .any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r)
          };
@@ -8186,7 +8288,7 @@ index 9f2d797..5f0f1eb 100644
              .iter()
              .filter(|o| o.kind == 0)
              .filter_map(|o| o.row)
-@@ -14844,6 +15500,13 @@ impl<'a> Lower<'a> {
+@@ -14844,6 +15535,13 @@ impl<'a> Lower<'a> {
              .last()
              .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
          let term = match self.x.st.exits[b] {
@@ -8200,7 +8302,7 @@ index 9f2d797..5f0f1eb 100644
              LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                  let ok = self.count_iteration(t, pred::IULT);
                  let abort = self.abort_block();
-@@ -14944,7 +15607,28 @@ impl<'a> Lower<'a> {
+@@ -14944,7 +15642,28 @@ impl<'a> Lower<'a> {
                      |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                  // (No `xor` of a compare: a loop exit testing one hung the
                  // AMD driver.)
@@ -8230,7 +8332,7 @@ index 9f2d797..5f0f1eb 100644
                      let ok = self.count_iteration(taken, pred::IULT);
                      self.s.m.bin(self.cur, Bin::And, cond, ok)
                  } else if back(self, not_taken) {
-@@ -15002,10 +15686,85 @@ impl<'a> Lower<'a> {
+@@ -15002,10 +15721,85 @@ impl<'a> Lower<'a> {
      /// critical-edge block): the count goes up; the result compares it with
      /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
      fn count_iteration(&mut self, to: usize, p: u8) -> V {
@@ -8316,7 +8418,7 @@ index 9f2d797..5f0f1eb 100644
          // Per stage unless the switch names one: a loop that never meets its
          // exit (a count read from a buffer the host has not got yet, say)
          // runs to the limit in every lane. A million iterations a pixel
-@@ -15019,28 +15778,11 @@ impl<'a> Lower<'a> {
+@@ -15019,28 +15813,11 @@ impl<'a> Lower<'a> {
          // stop reading data that is not there yet.)
          let limit = match super::loop_limit() {
              LOOP_LIMIT if self.s.pixel => 1 << 7,
@@ -8347,7 +8449,7 @@ index 9f2d797..5f0f1eb 100644
      }
  
      /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
-@@ -15083,7 +15825,9 @@ impl<'a> Lower<'a> {
+@@ -15083,7 +15860,9 @@ impl<'a> Lower<'a> {
      /// a lane can take on its way there: each step back adds the branch a lane took on that
      /// edge, and a contradiction (a lane that skipped an arm is not one that ran it) leaves
      /// the edge dead. A back edge forgets the branches (the loop redefines their
@@ -8358,7 +8460,7 @@ index 9f2d797..5f0f1eb 100644
      /// whole wave takes together (`wide`), and the way out a wave with no lane left takes
      /// behind a branch a stripped form left out ([`Self::exit`]), say nothing of the lane's
      /// own condition. Fewer conditions are weaker, so keeping only the last few stays sound.
-@@ -15132,6 +15876,10 @@ impl<'a> Lower<'a> {
+@@ -15132,6 +15911,10 @@ impl<'a> Lower<'a> {
                      && self.rpo[not_taken] > self.rpo[q]
                      && !st.wide.contains(&q)
                      && !way
@@ -8369,6 +8471,44 @@ index 9f2d797..5f0f1eb 100644
                  {
                      k.clone_from(&known);
                      k.push((when, taken == b));
+@@ -15363,6 +16146,21 @@ impl<'a> Lower<'a> {
+     }
+ }
+ 
++fn parse_ps_color_scale(set: &str, hash: u64) -> Option<f32> {
++    set.split(',').find_map(|entry| {
++        let (id, scale) = entry.trim().split_once(':')?;
++        if id.trim().len() != 16 || u64::from_str_radix(id.trim(), 16).ok()? != hash {
++            return None;
++        }
++        scale.trim().parse::<f32>().ok().filter(|v| v.is_finite() && (0.25..=16.0).contains(v))
++    })
++}
++
++fn ps_color_scale(hash: u64) -> Option<f32> {
++    static SET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
++    parse_ps_color_scale(SET.get_or_init(|| std::env::var("LARP_PS_COLOR_SCALE").unwrap_or_default()), hash)
++}
++
+ /// The DXIL interpolation mode of a kind of barycentrics (none for the
+ /// pull model).
+ fn interp_mode(kind: Barycentric) -> Option<u8> {
+@@ -16452,3 +17250,15 @@ mod walked_tests {
+         assert!(!walked.first(Value(1), &[(0, false)]));
+     }
+ }
++
++#[cfg(test)]
++#[test]
++fn ps_color_scale_requires_exact_hash_and_finite_value() {
++    let hash = 0x1234567890abcdef;
++    assert_eq!(parse_ps_color_scale("1234567890abcdef:3", hash), Some(3.0));
++    assert_eq!(parse_ps_color_scale("ffffffffffffffff:2,1234567890ABCDEF:4", hash), Some(4.0));
++    assert_eq!(parse_ps_color_scale("1234567890abcdef:NaN", hash), None);
++    assert_eq!(parse_ps_color_scale("1234567890abcdef:100", hash), None);
++    assert_eq!(parse_ps_color_scale("1234567890abcde:3", hash), None);
++    assert_eq!(parse_ps_color_scale("ffffffffffffffff:3", hash), None);
++}
 diff --git a/crates/larp-shader/src/emit/lower/perm.rs b/crates/larp-shader/src/emit/lower/perm.rs
 index 2354197..2ee51d3 100644
 --- a/crates/larp-shader/src/emit/lower/perm.rs
@@ -8383,10 +8523,10 @@ index 2354197..2ee51d3 100644
  
 diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
 new file mode 100644
-index 0000000..7a0ebe5
+index 0000000..1e128fe
 --- /dev/null
 +++ b/crates/larp-shader/src/emit/mesh_emu.rs
-@@ -0,0 +1,696 @@
+@@ -0,0 +1,693 @@
 +//! Mesh shader emulation (`cs_6_6` + generated unpack `vs_6_6`) for SM 6.6
 +//! GPUs that lack hardware mesh shaders (`D3D12_MESH_SHADER_TIER_NOT_SUPPORTED`),
 +//! such as NVIDIA Volta (V100), Pascal (GTX 10xx), and AMD RDNA1 (RX 5000).
@@ -8576,13 +8716,14 @@ index 0000000..7a0ebe5
 +    let mut culled = s.m.cmp(e, pred::SLT, packed, zero_i);
 +    let mask = s.m.i32(0x1ff);
 +    let max_vertices = s.m.i32(emu.max_vertices);
++    let guard_pos = std::env::var_os("LARP_MESH_EMU_GUARD_POS").is_some_and(|v| v == "1");
 +    for k in 0..3 {
 +        let shift = s.m.i32(k * 10);
 +        let bits = s.m.bin(e, Bin::LShr, packed, shift);
 +        let idx = s.m.bin(e, Bin::And, bits, mask);
 +        let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
 +        culled = s.m.bin(e, Bin::Or, culled, past);
-+        if std::env::var_os("LARP_MESH_EMU_GUARD_POS").is_some_and(|v| v == "1") {
++        if guard_pos {
 +            if let Some(pos) = emu.vertex_outputs.iter().find(|o| o.kind == 3 && o.cols == 4) {
 +                let last = s.m.i32(emu.max_vertices - 1);
 +                let safe = s.m.select(e, past, last, idx);
@@ -8655,11 +8796,7 @@ index 0000000..7a0ebe5
 +        let shifted = s.m.bin(draw_bb, Bin::LShr, packed, shift);
 +        // 9-bit vertex index per 10-bit corner field; bits 9, 19, 29 are console edge flags.
 +        let mask = s.m.i32(0x1FF);
-+        let v_raw = s.m.bin(draw_bb, Bin::And, shifted, mask);
-+        let mv = s.m.i32(emu.max_vertices);
-+        let in_bounds = s.m.cmp(draw_bb, pred::IULT, v_raw, mv);
-+        let last_v = s.m.i32(emu.max_vertices - 1);
-+        let v_idx = s.m.select(draw_bb, in_bounds, v_raw, last_v);
++        let v_idx = s.m.bin(draw_bb, Bin::And, shifted, mask);
 +        let v_stride = s.m.i32(emu.vertex_stride_bytes());
 +        let v_rel = s.m.bin(draw_bb, Bin::Mul, v_idx, v_stride);
 +        let v_off_base = s.m.i32(emu.vertex_offset_bytes());
@@ -10225,10 +10362,10 @@ index 03af746..f7e2351 100644
  
  /// D3D12 ray flags.
 diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
-index 49e4b20..e62916b 100644
+index 49e4b20..2ddd105 100644
 --- a/crates/larp-shader/src/lib.rs
 +++ b/crates/larp-shader/src/lib.rs
-@@ -91,8 +91,18 @@ pub fn sources() -> &'static [&'static str] {
+@@ -91,8 +91,19 @@ pub fn sources() -> &'static [&'static str] {
  /// The switches the translation of a shader reads (`LARP_...`): part of
  /// what a kept translation was made with.
  pub const SWITCHES: &[&str] = &[
@@ -10239,6 +10376,7 @@ index 49e4b20..e62916b 100644
 +    "LARP_MESH_EMU_HEAP_FIRST_LANE",
 +    "LARP_MESH_EMU_COHERENT_VIEWS",
 +    "LARP_MESH_EMU_GUARD_POS",
++    "LARP_PS_COLOR_SCALE",
 +    "LARP_JOIN_EDGES",
 +    "LARP_LOOP_EXIT",
      "LARP_LOOP_REPORT",

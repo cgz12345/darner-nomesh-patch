@@ -34,6 +34,7 @@ Please download the latest release zip from GitHub Releases, extract it cleanly,
   - **In-game phone screen is very dark in bright daylight** (auto-exposure crushes the backlit phone screen outdoors during the day; visible at night or in dark rooms — a common non-RT LARP limitation).
   - **FSR 3.1 upscaling & frame generation artifacts at low native FPS**: At ~15–20 base FPS, FSR 3.1 can produce noticeable character-edge shimmering and rectangular ghosting trails behind moving vehicles (upstream LARP + FSR 3.1 limitation; disabling FSR for native TAA or pairing native TAA with external Lossless Scaling looks cleaner).
   - **Non-RT lighting & reflections** still differ from hardware DXR in some scenes, and **AMD RDNA 1** long-session stability is still under active investigation.
+- Experimental source changes and maintainer-only diagnostics are described in [the stability audit testing guide](docs/rdna1-audit-testing.md). Normal players should use the default settings.
 - **Hardware Performance Ceiling**:
   - Older GPUs lacking hardware Mesh Shaders and DXR must pay extra compute-emulation and `wave64 → wave32` translation overhead. Typical native performance on Volta / Pascal / RDNA 1 is around **15–25 FPS**, so both visual fidelity and smoothness are inherently limited compared to modern RTX / RDNA 2+ cards.
 

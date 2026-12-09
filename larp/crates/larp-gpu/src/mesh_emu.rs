@@ -248,6 +248,21 @@ pub(crate) struct ResolvedStage {
     pub(crate) views: InlineList<(u32, u8, u64), 8>,
 }
 
+fn same_stage_bindings(a: &ResolvedStage, b: &ResolvedStage) -> bool {
+    let user_data = match (&a.user_data, &b.user_data) {
+        (Some((ap, av)), Some((bp, bv))) => ap == bp && av.as_slice() == bv.as_slice(),
+        (None, None) => true,
+        _ => false,
+    };
+    user_data && a.views.as_slice() == b.views.as_slice()
+}
+
+fn same_gfx_bindings(a: &GfxBindings, b: &GfxBindings) -> bool {
+    let a = a.as_slice();
+    let b = b.as_slice();
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_stage_bindings(a, b))
+}
+
 /// Inline container for the 0..2 graphics stages (usually 1 PS) of a batched mesh draw.
 #[derive(Clone)]
 pub(crate) enum GfxBindings {
@@ -578,11 +593,13 @@ pub(crate) fn flush_batch(
     // Phase 2: All emulated mesh compute dispatches back-to-back.
     let mut cur_cs_root = 0usize;
     let mut cur_cs_pso = 0usize;
+    let mut prev_cs: Option<&PendingMeshDraw> = None;
     unsafe {
         for item in items {
             let slot = bufs.slot(item.slot_index);
             let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
             let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
+            let same_pipeline = cur_cs_root == root_raw && cur_cs_pso == pso_raw;
             if cur_cs_root != root_raw {
                 l.SetComputeRootSignature(&item.cs_root);
                 cur_cs_root = root_raw;
@@ -591,17 +608,20 @@ pub(crate) fn flush_batch(
                 l.SetPipelineState(&item.cs_pso);
                 cur_cs_pso = pso_raw;
             }
-            if let Some((param, vals)) = &item.cs_binding.user_data {
-                let s = vals.as_slice();
-                l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
-            }
-            for &(param, kind, va) in item.cs_binding.views.as_slice() {
-                match kind {
-                    0 => l.SetComputeRootConstantBufferView(param, va),
-                    2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
-                    _ => l.SetComputeRootShaderResourceView(param, va),
+            if !same_pipeline || !prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding)) {
+                if let Some((param, vals)) = &item.cs_binding.user_data {
+                    let s = vals.as_slice();
+                    l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+                }
+                for &(param, kind, va) in item.cs_binding.views.as_slice() {
+                    match kind {
+                        0 => l.SetComputeRootConstantBufferView(param, va),
+                        2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
+                        _ => l.SetComputeRootShaderResourceView(param, va),
+                    }
                 }
             }
+            prev_cs = Some(item);
             l.SetComputeRootUnorderedAccessView(item.cs_uav_param, slot.output_va);
             if let Some(base_param) = item.cs_base_param {
                 l.SetComputeRoot32BitConstant(base_param, item.direct_base, 0);
@@ -722,6 +742,7 @@ pub(crate) fn flush_batch(
     // Phase 3: All unpack-VS + PS graphics draws back-to-back.
     let mut cur_gfx_root = 0usize;
     let mut cur_gfx_pso = 0usize;
+    let mut prev_gfx: Option<&PendingMeshDraw> = None;
     let ib_bytes = (bufs.compact_bytes - COMPACT_IB_OFFSET) as u32;
     unsafe {
         l.IASetPrimitiveTopology(
@@ -734,6 +755,7 @@ pub(crate) fn flush_batch(
             let slot = bufs.slot(item.slot_index);
             let root_raw = windows::core::Interface::as_raw(&item.gfx_root) as usize;
             let pso_raw = windows::core::Interface::as_raw(&item.gfx_pso) as usize;
+            let same_pipeline = cur_gfx_root == root_raw && cur_gfx_pso == pso_raw;
             if cur_gfx_root != root_raw {
                 l.SetGraphicsRootSignature(&item.gfx_root);
                 cur_gfx_root = root_raw;
@@ -742,19 +764,22 @@ pub(crate) fn flush_batch(
                 l.SetPipelineState(&item.gfx_pso);
                 cur_gfx_pso = pso_raw;
             }
-            for stage in item.gfx_bindings.as_slice() {
-                if let Some((param, vals)) = &stage.user_data {
-                    let s = vals.as_slice();
-                    l.SetGraphicsRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
-                }
-                for &(param, kind, va) in stage.views.as_slice() {
-                    match kind {
-                        0 => l.SetGraphicsRootConstantBufferView(param, va),
-                        2 => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
-                        _ => l.SetGraphicsRootShaderResourceView(param, va),
+            if !same_pipeline || !prev_gfx.is_some_and(|p| same_gfx_bindings(&p.gfx_bindings, &item.gfx_bindings)) {
+                for stage in item.gfx_bindings.as_slice() {
+                    if let Some((param, vals)) = &stage.user_data {
+                        let s = vals.as_slice();
+                        l.SetGraphicsRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+                    }
+                    for &(param, kind, va) in stage.views.as_slice() {
+                        match kind {
+                            0 => l.SetGraphicsRootConstantBufferView(param, va),
+                            2 => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
+                            _ => l.SetGraphicsRootShaderResourceView(param, va),
+                        }
                     }
                 }
             }
+            prev_gfx = Some(item);
             l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, slot.output_va);
             if skip_draw() {
                 continue;
@@ -1748,6 +1773,24 @@ fn create_command_signature(
 mod tests {
     use super::*;
     use crate::host::host;
+
+    #[test]
+    fn mesh_root_binding_comparison_requires_exact_match() {
+        let mut a = ResolvedStage { user_data: Some((0, InlineList::with_zeros(2))), views: InlineList::new() };
+        a.views.push((1, 0, 256));
+        let mut b = a.clone();
+        assert!(same_stage_bindings(&a, &b));
+        b.views.as_mut_slice()[0].1 = 1;
+        assert!(!same_stage_bindings(&a, &b));
+        b = a.clone();
+        b.user_data.as_mut().unwrap().1.as_mut_slice()[0] = 1;
+        assert!(!same_stage_bindings(&a, &b));
+        b = a.clone();
+        b.user_data.as_mut().unwrap().0 = 2;
+        assert!(!same_stage_bindings(&a, &b));
+        assert!(same_gfx_bindings(&GfxBindings::One(a.clone()), &GfxBindings::One(a)));
+        assert!(!same_gfx_bindings(&GfxBindings::Zero, &GfxBindings::One(b)));
+    }
 
     #[test]
     fn mesh_indirect_count_and_compact_capacity_are_bounded() {

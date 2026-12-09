@@ -187,13 +187,14 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
     let mut culled = s.m.cmp(e, pred::SLT, packed, zero_i);
     let mask = s.m.i32(0x1ff);
     let max_vertices = s.m.i32(emu.max_vertices);
+    let guard_pos = std::env::var_os("LARP_MESH_EMU_GUARD_POS").is_some_and(|v| v == "1");
     for k in 0..3 {
         let shift = s.m.i32(k * 10);
         let bits = s.m.bin(e, Bin::LShr, packed, shift);
         let idx = s.m.bin(e, Bin::And, bits, mask);
         let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
         culled = s.m.bin(e, Bin::Or, culled, past);
-        if std::env::var_os("LARP_MESH_EMU_GUARD_POS").is_some_and(|v| v == "1") {
+        if guard_pos {
             if let Some(pos) = emu.vertex_outputs.iter().find(|o| o.kind == 3 && o.cols == 4) {
                 let last = s.m.i32(emu.max_vertices - 1);
                 let safe = s.m.select(e, past, last, idx);
@@ -266,11 +267,7 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         let shifted = s.m.bin(draw_bb, Bin::LShr, packed, shift);
         // 9-bit vertex index per 10-bit corner field; bits 9, 19, 29 are console edge flags.
         let mask = s.m.i32(0x1FF);
-        let v_raw = s.m.bin(draw_bb, Bin::And, shifted, mask);
-        let mv = s.m.i32(emu.max_vertices);
-        let in_bounds = s.m.cmp(draw_bb, pred::IULT, v_raw, mv);
-        let last_v = s.m.i32(emu.max_vertices - 1);
-        let v_idx = s.m.select(draw_bb, in_bounds, v_raw, last_v);
+        let v_idx = s.m.bin(draw_bb, Bin::And, shifted, mask);
         let v_stride = s.m.i32(emu.vertex_stride_bytes());
         let v_rel = s.m.bin(draw_bb, Bin::Mul, v_idx, v_stride);
         let v_off_base = s.m.i32(emu.vertex_offset_bytes());
