@@ -4,9 +4,8 @@ This repository (`cgz12345/larp-nomesh-patch`) is **100% AI-built** and designed
 
 ## 1. Repository Layout & Upstream Base
 
-- **Active patch**: `patches/larp-nomesh-compat.patch`
-- **Upstream repo**: `https://git.gtahub.st/gamingwithhomie69/larp.git`
-- **Exact base commit**: `038c34ec15f6b2d7be508ca55ac2107bce38ffdd`
+- **Full patched source**: `larp/` (ready to edit, test, and `cargo build --release -p larp` directly!)
+- **Unified patch (optional)**: `patches/larp-nomesh-compat.patch` (diff against upstream LARP `038c34ec15f6b2d7be508ca55ac2107bce38ffdd`)
 - **Apply helper**: `.\apply.ps1 -RepoDir "<path-to-larp-src>" -Target larp`
 - **Player launchers**: `examples/Play-LARP-NoMesh.cmd` + `examples/Launch-LARP-NoMesh.ps1`
 

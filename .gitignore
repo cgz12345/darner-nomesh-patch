@@ -1,0 +1,9 @@
+# Build outputs & runtime caches
+target/
+larp/target/
+*.pdb
+*.log
+larp-nomesh-config.json
+data/
+cache/
+logs/

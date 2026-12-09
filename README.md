@@ -129,22 +129,34 @@ I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. Earlier rele
 larp-nomesh-patch/
   ├── README.md                              # This guide
   ├── AGENTS.md                              # AI assistant guide (Antigravity / Claude Code / Codex / Cursor)
-  ├── apply.ps1                              # Applies patch cleanly to upstream LARP git repo
+  ├── larp/                                  # Full patched LARP source tree (based on 038c34e, ready to cargo build!)
+  ├── apply.ps1                              # Optional: applies patch to a separate upstream LARP clone
   ├── examples/
   │     ├── Play-LARP-NoMesh.cmd           # Double-click launcher (drag & drop first-time setup)
   │     └── Launch-LARP-NoMesh.ps1         # Auto-configured PowerShell launcher (+ -DebugDred)
   └── patches/
-        ├── larp-nomesh-compat.patch         # Active unified patch (upstream LARP 038c34e)
+        ├── larp-nomesh-compat.patch         # Unified diff against upstream LARP 038c34e
         └── legacy/
               └── darner-nomesh-compat.patch # Archived legacy Darner patch (c8258f9)
 ```
 
-- **Why a `.patch` repo + GitHub Releases?**
-  Upstream LARP updates frequently. Keeping this repository as a clean, auditable unified `.patch` makes rebasing easy and avoids full-repo mirror bloat, while [**GitHub Releases**](https://github.com/cgz12345/larp-nomesh-patch/releases) provide ready-to-run pre-built Windows binaries for players.
-
 ---
 
 ## Build From Source (For Developers / AI Agents)
+
+This repository now includes the **full patched LARP source tree** under [`larp/`](larp/) (based on upstream `038c34ec15f6b2d7be508ca55ac2107bce38ffdd`), so you can clone, edit, build, and open PRs directly without fetching from a separate remote:
+
+```powershell
+# 1. Clone this repository
+git clone https://github.com/cgz12345/larp-nomesh-patch.git
+cd larp-nomesh-patch\larp
+
+# 2. Build release binary
+cargo build --release -p larp
+```
+
+<details>
+<summary><b>Alternative: Apply unified `.patch` to an existing upstream LARP checkout</b></summary>
 
 | Patch File | Upstream Repository | Exact Base Commit | Status |
 | --- | --- | --- | --- |
@@ -152,18 +164,14 @@ larp-nomesh-patch/
 | `patches/legacy/darner-nomesh-compat.patch` | `https://git.gtahub.st/TrustNo1/Darner.git` | `c8258f95569c10fe75b5bfb785d3865b5deeefd9` | Legacy |
 
 ```powershell
-# 1. Clone upstream LARP at the exact base commit
 git clone https://git.gtahub.st/gamingwithhomie69/larp.git larp-src
 Set-Location larp-src
 git checkout 038c34ec15f6b2d7be508ca55ac2107bce38ffdd
-
-# 2. Apply our patch (run from this repo's directory)
-.\apply.ps1 -RepoDir "D:\path\to\larp-src" -Target larp
-
-# 3. Build release binary
-Set-Location "D:\path\to\larp-src"
+..\larp-nomesh-patch\apply.ps1 -RepoDir . -Target larp
 cargo build --release -p larp
 ```
+
+</details>
 
 ---
 
