@@ -85,7 +85,7 @@ pub(crate) const INDIRECT_DRAW_OFFSET: u64 = 16;
 pub(crate) const INDIRECT_COMPACT_DISPATCH_OFFSET: u64 = 32;
 
 /// Byte offset of compacted `u32` vertex IDs inside `Slot::compact` (bytes `0..20`
-/// hold `D3D12_DRAW_INDEXED_ARGUMENTS`, byte `24` holds `total_prims`).
+/// hold `D3D12_DRAW_INDEXED_ARGUMENTS`, byte `20` holds `total_prims`).
 pub(crate) const COMPACT_IB_OFFSET: u64 = 32;
 
 /// Combined read-only state for `Slot::compact` during Phase 3 (`IASetIndexBuffer` + `ExecuteIndirect`).
@@ -355,6 +355,38 @@ pub(crate) fn compact_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_COMPACT").is_some_and(|v| v == "1"))
 }
 
+pub(crate) fn batch_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("LARP_MESH_EMU_BATCH_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| (1..=RING).contains(&v))
+            .unwrap_or(RING)
+    })
+}
+
+pub(crate) fn safe_indirect_count(available: u64, stride: u32, max: u32, offset: u32) -> u32 {
+    if stride < 4 || stride % 4 != 0 || available < 4 || offset % 4 != 0 {
+        return 0;
+    }
+    let stride = u64::from(stride);
+    let last = u64::from(u32::MAX) - 3;
+    let offset = u64::from(offset);
+    if offset > last {
+        return 0;
+    }
+    u64::from(max.min(4096))
+        .min(1 + (available - 4) / stride)
+        .min(1 + (last - offset) / stride) as u32
+}
+
+fn compact_fits(bytes: u64, groups: u32, max_primitives: u32) -> bool {
+    let indices = u64::from(groups) * u64::from(max_primitives);
+    indices <= bytes.saturating_sub(COMPACT_IB_OFFSET) / 12
+        && indices.div_ceil(128) <= 65535
+}
+
 pub(crate) fn skip_draw() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_SKIP_DRAW").is_some_and(|v| v == "1"))
@@ -383,7 +415,10 @@ pub(crate) fn flush_batch(
     };
     let l = &list.list;
     let has_indirect = items.iter().any(|item| item.direct_groups == 0);
-    let use_compact = compact_enabled();
+    let use_compact = compact_enabled() && items.iter().all(|item| {
+        let groups = if item.direct_groups == 0 { item.cap } else { item.direct_groups };
+        compact_fits(bufs.compact_bytes, groups, item.max_primitives)
+    });
 
     // Phase 0 + 1: Transition `indirect` (and `compact` when enabled) to UAV so Phase 1
     // overlaps with the previous batch's graphics draws draining from `output`.
@@ -397,16 +432,14 @@ pub(crate) fn flush_batch(
         let mut n_prep_uav = 0usize;
         for item in items {
             let slot = bufs.slot(item.slot_index);
-            if item.direct_groups == 0 {
-                let ind_before = list.mesh_emu_take_indirect(item.slot_index);
-                if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
-                    to_prep_uav[n_prep_uav] = Some((
-                        &slot.indirect,
-                        ind_before,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    ));
-                    n_prep_uav += 1;
-                }
+            let ind_before = list.mesh_emu_take_indirect(item.slot_index);
+            if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
+                to_prep_uav[n_prep_uav] = Some((
+                    &slot.indirect,
+                    ind_before,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                n_prep_uav += 1;
             }
             let comp_before = list.mesh_emu_take_compact(item.slot_index);
             if comp_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
@@ -440,29 +473,26 @@ pub(crate) fn flush_batch(
                     1,
                     if item.direct_groups == 0 { item.args_base } else { bufs.dummy_srv_va },
                 );
-                l.SetComputeRootUnorderedAccessView(
-                    2,
-                    if item.direct_groups == 0 { slot.indirect_va } else { slot.compact_va },
-                );
+                l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
                 l.SetComputeRootUnorderedAccessView(3, slot.compact_va);
+                note_dred(list, || format!(
+                    "mesh_emu prep compact slot={} ind={:#x} comp={:#x} {}",
+                    slot.index, slot.indirect_va, slot.compact_va,
+                    item.dred_label.as_deref().unwrap_or("")
+                ));
                 l.Dispatch(1, 1, 1);
             }
         }
 
-        if has_indirect {
-            for item in items {
-                if item.direct_groups != 0 {
-                    continue;
-                }
-                let slot = bufs.slot(item.slot_index);
-                if n_pre_cs < RING * 2 {
-                    pre_cs_buf[n_pre_cs] = Some((
-                        &slot.indirect,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                    ));
-                    n_pre_cs += 1;
-                }
+        for item in items {
+            let slot = bufs.slot(item.slot_index);
+            if n_pre_cs < RING * 2 {
+                pre_cs_buf[n_pre_cs] = Some((
+                    &slot.indirect,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ));
+                n_pre_cs += 1;
             }
         }
     } else if has_indirect {
@@ -648,6 +678,11 @@ pub(crate) fn flush_batch(
                 l.SetComputeRoot32BitConstants(0, 4, consts.as_ptr().cast(), 0);
                 l.SetComputeRootShaderResourceView(1, slot.output_va);
                 l.SetComputeRootUnorderedAccessView(2, slot.compact_va);
+                note_dred(list, || format!(
+                    "mesh_emu compact slot={} out={:#x} comp={:#x} {}",
+                    slot.index, slot.output_va, slot.compact_va,
+                    item.dred_label.as_deref().unwrap_or("")
+                ));
                 if item.direct_groups != 0 {
                     let total_prims = item.direct_groups.saturating_mul(item.max_primitives);
                     let groups = total_prims.div_ceil(128);
@@ -1125,7 +1160,9 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     for size in candidates {
         let mut made = Vec::with_capacity(RING);
         let mut ok = true;
-        compact_size = if size >= (8 << 20) {
+        compact_size = if !compact_enabled() {
+            64 << 10
+        } else if size >= (8 << 20) {
             COMPACT_FALLBACK_SIZES[0]
         } else if size >= (4 << 20) {
             COMPACT_FALLBACK_SIZES[1]
@@ -1711,6 +1748,23 @@ fn create_command_signature(
 mod tests {
     use super::*;
     use crate::host::host;
+
+    #[test]
+    fn mesh_indirect_count_and_compact_capacity_are_bounded() {
+        assert_eq!(safe_indirect_count(3, 4, 1, 0), 0);
+        assert_eq!(safe_indirect_count(4, 16, 1, 12), 1);
+        assert_eq!(safe_indirect_count(19, 16, 2, 0), 1);
+        assert_eq!(safe_indirect_count(20, 16, 2, 0), 2);
+        assert_eq!(safe_indirect_count(u64::MAX, 4, u32::MAX, 0), 4096);
+        assert_eq!(safe_indirect_count(u64::MAX, 0xffff_fffc, 9, 12), 1);
+        assert_eq!(safe_indirect_count(u64::MAX, 0xffff_fffc, 9, 0), 2);
+        assert_eq!(safe_indirect_count(64, 0, 1, 0), 0);
+        assert_eq!(safe_indirect_count(64, 6, 1, 0), 0);
+        assert!(!compact_fits(43, 1, 1));
+        assert!(compact_fits(44, 1, 1));
+        assert!(!compact_fits(2 << 20, 4096, 256));
+        assert!(compact_fits(2 << 20, 256, 256));
+    }
 
     #[test]
     fn mesh_group_cap_never_exceeds_allocation() {

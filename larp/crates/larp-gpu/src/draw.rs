@@ -3536,6 +3536,7 @@ impl State {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) },
+                            None if p.mesh_emu.is_some() => return false,
                             None => once!("view heap: a shader picks buffers from one that is not set"),
                         }
                         continue;
@@ -3547,6 +3548,7 @@ impl State {
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) },
+                            None if p.mesh_emu.is_some() => return false,
                             None => once!("view heap: a shader reads buffers through one that is not set"),
                         }
                         continue;
@@ -3557,6 +3559,10 @@ impl State {
                         // A root view left unset is undefined: zeros.
                         if srv && !root_srv_at(&mut self.sent, list, None, param, compute_host) {
                             return false;
+                        }
+                        if !srv && p.mesh_emu.is_some() {
+                            let Some(gpu) = crate::shadow::zeros() else { return false; };
+                            unsafe { self.sent.set(list, compute_host, param, Arg::Cbv, gpu) };
                         }
                         continue;
                     };
@@ -3578,7 +3584,12 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    let gpu = if p.mesh_emu.is_some() { gpu.or_else(crate::shadow::zeros) } else { gpu };
+                    let Some(gpu) = gpu else {
+                        if p.mesh_emu.is_some() {
+                            return false;
+                        }
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
@@ -5481,6 +5492,17 @@ impl State {
         }
     }
 
+    fn mesh_emu_batch_safe(stage: &crate::pipeline::host::Stage) -> bool {
+        let t = stage.translated();
+        !t.stores
+            && !t.stores_images
+            && stage.root_uavs.is_empty()
+            && !stage.plan.memory
+            && !stage.plan.structures
+            && !stage.heap_structures
+            && !stage.walks_listed
+    }
+
     /// Pre-resolves all descriptor tables, root constants, and root CBV/SRV/Table
     /// bindings for one read-only shader stage so it can be replayed inside a
     /// 3-phase batched emulated mesh flush.
@@ -5581,22 +5603,18 @@ impl State {
                     continue;
                 }
                 if srv && slot == larp_shader::emit::SLOT_STRIDES {
-                    if let Some(gpu) = self.heap_buffers(list) {
-                        views.push((param, 1, gpu));
-                    }
+                    let gpu = self.heap_buffers(list)?;
+                    views.push((param, 1, gpu));
                     continue;
                 }
                 if srv && slot == larp_shader::emit::SLOT_SHIFTS {
-                    if let Some(gpu) = self.view_shifts(list) {
-                        views.push((param, 1, gpu));
-                    }
+                    let gpu = self.view_shifts(list)?;
+                    views.push((param, 1, gpu));
                     continue;
                 }
                 let Some(&Root::View(address, size)) = self.roots_ref(false).get(usize::from(slot)) else {
-                    if srv {
-                        let gpu = crate::shadow::zeros()?;
-                        views.push((param, 1, gpu));
-                    }
+                    let gpu = crate::shadow::zeros()?;
+                    views.push((param, u8::from(srv), gpu));
                     continue;
                 };
                 if srv {
@@ -5610,9 +5628,8 @@ impl State {
                     .upload_view(list, address)
                     .map(|(_, _, gpu, _)| gpu)
                     .filter(|gpu| gpu % 256 == 0);
-                let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
-                    continue;
-                };
+                let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size))
+                    .or_else(crate::shadow::zeros)?;
                 views.push((param, 0, gpu));
             }
         }
@@ -5661,12 +5678,8 @@ impl State {
             return false;
         }
         let can_batch = crate::mesh_emu::batch_enabled()
-            && !emu.cs_stage.translated().stores
-            && !emu.cs_stage.translated().stores_images
-            && emu.cs_stage.root_uavs.is_empty()
-            && !p.stages.iter().any(|s| {
-                s.translated().stores || s.translated().stores_images || !s.root_uavs.is_empty()
-            });
+            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+            && p.stages.iter().all(Self::mesh_emu_batch_safe);
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);
@@ -5851,7 +5864,10 @@ impl State {
             return true;
         }
         if stride < 4 || stride % 4 != 0 || arguments % 4 != 0
-            || counter.as_ref().is_some_and(|(_, address)| address % 4 != 0)
+            || args.offset_in(arguments).is_none()
+            || counter.as_ref().is_some_and(|(c, address)| {
+                address % 4 != 0 || c.offset_in(*address).is_none() || c.left(*address) < 4
+            })
         {
             return false;
         }
@@ -5860,26 +5876,22 @@ impl State {
             return false;
         }
         self.sync_mesh_emu_flush(list);
-        let safe_max = u64::from(max).min(args.left(arguments) / u64::from(stride)) as u32;
-        if safe_max == 0 {
-            return true;
-        }
-        let len = u64::from(stride) * u64::from(safe_max);
-        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-        list.keep(&args.buffer);
         let args_gpu = args.gpu(arguments);
         let args_base = args_gpu & !15;
         let args_off = (args_gpu - args_base) as u32;
+        let safe_max = crate::mesh_emu::safe_indirect_count(args.left(arguments), stride, max, args_off);
+        if safe_max == 0 {
+            return true;
+        }
+        let len = u64::from(stride) * u64::from(safe_max - 1) + 4;
+        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+        list.keep(&args.buffer);
 
         let single_fast = safe_max == 1 && counter.is_none();
         let can_batch = single_fast
             && crate::mesh_emu::batch_enabled()
-            && !emu.cs_stage.translated().stores
-            && !emu.cs_stage.translated().stores_images
-            && emu.cs_stage.root_uavs.is_empty()
-            && !p.stages.iter().any(|s| {
-                s.translated().stores || s.translated().stores_images || !s.root_uavs.is_empty()
-            });
+            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+            && p.stages.iter().all(Self::mesh_emu_batch_safe);
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);
@@ -7868,7 +7880,22 @@ impl State {
             ));
             return false;
         }
-        let len = u64::from(stride) * u64::from(max.max(1));
+        let records = if kind == MESH && p.mesh_emu.is_some() {
+            if max == 0 {
+                return true;
+            }
+            crate::mesh_emu::safe_indirect_count(u64::MAX, stride, max, 12)
+        } else {
+            max.max(1)
+        };
+        if records == 0 {
+            return false;
+        }
+        let len = if kind == MESH && p.mesh_emu.is_some() {
+            u64::from(stride) * u64::from(records - 1) + 4
+        } else {
+            u64::from(stride) * u64::from(records)
+        };
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;

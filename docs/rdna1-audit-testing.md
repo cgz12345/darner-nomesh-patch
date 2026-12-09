@@ -36,6 +36,7 @@ $env:LARP_D3D12_DEBUG = '1'
 $env:LARP_D3D12_GBV = '1'
 cargo test --release -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture
 cargo test --release -p larp-gpu --lib mesh_group_cap_never_exceeds_allocation
+cargo test --release -p larp-gpu --lib mesh_indirect_count_and_compact_capacity_are_bounded
 cargo test --release -p larp-gpu --lib ambient::tests
 cargo test --release -p larp-gpu --lib sparse_tile_mappings
 cargo build --release -p larp
@@ -71,3 +72,15 @@ The logs record reads in `shadow.rs:3093` crossing GPU-owned (taken) buffers: 26
 | `LARP_MEMORY_REFRESH_IDLE=1` | Refresh and declare writes for all numbered copies a list can reach rather than skip idle copies; may add enormous refresh/copy-back overhead. Diagnostic only. |
 
 Run `cargo test -p larp-gpu --lib naming_an_idle_copy_reopens_the_refresh_epoch_once` and `cargo test -p larp-gpu --lib write_combined_heap_mirror_modes_are_explicit` in addition to the earlier suite. Compare default vs one switch at a time on the V100, GTX 1070 and RDNA1, in particular DRED, window-reach/stale-read counts, unmapped-page warnings, visual correctness, crash time and memory/FPS. Do not infer resolution from suppressed warnings alone. The raw-address directory still cannot faithfully represent a page containing multiple independently owned sub-page buffers; a general solution would need a GPU-visible sub-page mapping design and synchronization. No game assets or logs are included.
+
+
+## Third audit: shared ring and binding safety
+
+- The mesh output, indirect arguments, slot map and compact buffers are process-global. Host graphics and compute queues both use direct command lists. A late submission touching these buffers now waits on the other queue's most recent mesh submission fence; only mesh submissions are ordered against one another. Unrelated work does not trigger this dependency. The recorded-list marker survives close and repeat execution, and is cleared on reset. Same-queue ordering and explicit transitions to COMMON at close are retained. This closes an untracked resource dependency, but does not establish that it caused #12 or #14.
+- Stages that access the raw memory directory or acceleration structures are no longer deferred into the reordered batch. Their ordinary immediate binding path retains the associated dependencies. Missing CBVs use the same zero buffer as null views instead of inheriting stale bindings. Missing required stride/shift tables cause the emulated draw to fail rather than submit an undefined root binding.
+- Indirect preparation bounds the number of records by both the actual readable bytes and the shader's 32-bit byte offsets. It requests only the span containing the X dwords the console supplies, validates argument/count coverage, and caps records to the PREP shader's 4096-record limit. The existing maximum group capacity per indirect dispatch can still truncate oversized batches; direct dispatches split.
+- Optional COMPACT falls back to normal drawing if its index buffer cannot hold every possible triangle or its dispatch would exceed the D3D12 limit. The direct PREP path no longer binds one resource to both UAV roots, and its state transitions now match the indirect path. DRED markers identify PREP_COMPACT and COMPACT. COMPACT remains opt-in because the atomic allocation order is not guaranteed to preserve the original primitive order (not safe for order-dependent blending, stencil or depth ties).
+- With COMPACT disabled, its per-slot allocation is reduced to 64 KiB (from 2 MiB at the default output size). This saves about 124 MiB of allocated buffer width across 64 slots, without changing the ordinary mesh-output buffer size.
+- `LARP_MESH_EMU_BATCH_LIMIT=1|4|16|64` limits the number of draws per deferred batch, independently of the group cap, with no intentional geometry truncation. Default is 64. Use this to isolate cross-phase ordering/driver behavior without disabling the batched path.
+
+Compare default against the previous branch commit. Run the new bounded-indirect/compact unit test, the existing GPU ring-wrap E2E test at default and separately with COMPACT enabled, then the title with the normal two-queue mode, `LARP_ONE_QUEUE=1`, and each BATCH_LIMIT value independently. Test both single-record and counted indirect draws; verify no D3D12 state mismatch and no new missing geometry. Check queue waits, frame timing and GPU memory usage in addition to DRED. The new fence covers cross-queue overlap, not all possible driver or upstream raw-address issues.
