@@ -10,7 +10,17 @@ Compute-based **Mesh Shader emulation**, **No-Barycentrics fallback**, **Non-RT 
 | --- | --- | --- |
 | **NVIDIA Volta (`sm_70`)** | Tesla V100, Titan V | **Tested & Verified** (`LARP_D3D12_DEBUG=1` + live gameplay) |
 | **NVIDIA Pascal (`sm_61`)** | GTX 1060 / 1070 / 1080 / 1080 Ti | Supported (compute mesh emu + no-barycentrics + UAV guard) |
-| **AMD RDNA 1 (`gfx1010`)** | RX 5600 XT / 5700 / 5700 XT | **v0.2.0 RDNA 1 fixes** (finite off-screen cull + `PREP_FAST` UAV barrier — feedback welcome in [#3](https://github.com/cgz12345/larp-nomesh-patch/issues/3)) |
+| **AMD RDNA 1 (`gfx1010`)** | RX 5600 XT / 5700 / 5700 XT | **Experimental. Known crashes on RX 5700 XT; testers wanted.** |
+
+### AMD RDNA 1: Community Testers Wanted
+
+I don't have an AMD GPU to test locally. All GPU crash reports in this repository so far are from RX 5700 XT users: a black screen at startup ([#2](https://github.com/cgz12345/larp-nomesh-patch/issues/2)), a GPU hang after entering the world ([#3](https://github.com/cgz12345/larp-nomesh-patch/issues/3)), or a crash at the first cutscene ([#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)). Stable gameplay on RDNA 1 has not been verified. The reports don't establish whether the RX 5600 XT or RX 5700 are affected.
+
+If you have an RX 5600 XT, RX 5700, or RX 5700 XT, please try the [latest release](https://github.com/cgz12345/larp-nomesh-patch/releases/latest). **Successful runs are just as useful as crash reports.** Reply to the matching issue, or open a new one if your results don't match. Include:
+
+- Exact GPU model, AMD driver version, Windows version, and LARP NoMesh release tag.
+- How far you got (menu, first cutscene, or in-game), how long it ran, and any graphics options or overrides you changed.
+- If it crashed, the error code and `play.log` or console output. A DRED log (Direct3D's GPU crash diagnostics) is especially helpful; see the [capture instructions in #6](https://github.com/cgz12345/larp-nomesh-patch/issues/6#issuecomment-7536824851). Remove personal information from logs before posting.
 
 ---
 
@@ -84,7 +94,7 @@ Measured across the first **40,000** square depth-only shadow mesh draws in-worl
 1. **Compute-Based Mesh Shader Emulation (`cs_6_6` + Unpack `vs_6_6`)**
    - Translates console `HwStage::Ms` shaders into SM 6.6 compute shaders (`cs_6_6`) with wave-aligned threadgroups, full wave64 lane indexing (`console_lane`), `find_exit_caps`, `hoist_lds_inits`, and `lds_bounds`.
    - Synthesizes a matching unpack vertex shader (`vs_6_6`) at PSO creation time reading packed `OSG1`/`PSG1` attributes from `t0, space 3`.
-   - **Finite Off-Screen Degenerate Culling (v0.2.0 RDNA 1 fix)**: Culled primitives (both bit-31 culled and out-of-bounds vertex indices `>= max_vertices` in `emit_indices_emu`) emit finite off-screen `(-2.0, -2.0, -2.0, 1.0)` on `SV_Position` instead of quiet `NaN`, avoiding AMD RDNA 1 rasterizer hangs while staying guaranteed-culled regardless of `DepthClipEnable`.
+   - **Finite Off-Screen Degenerate Culling (v0.2.0 RDNA 1 fix)**: Culled primitives (both bit-31 culled and out-of-bounds vertex indices `>= max_vertices` in `emit_indices_emu`) emit finite off-screen `(-2.0, -2.0, -2.0, 1.0)` on `SV_Position` instead of quiet `NaN`, to avoid NaN-dependent rasterizer behavior. This change did not resolve the reported RX 5700 XT crashes.
    - **3-Phase Zero-Alloc Batching**: 64-slot ring buffer, deferred OM/RS state batching (`Viewports`, `Scissors`, `BlendFactor`, `StencilRef`, `DepthBounds`), explicit `uav_barrier_all` before `PREP_FAST` (for L2 coherence of indirect `args_base` on RDNA 1), `LARP_SKIP_PIPELINES` honored on both direct and indirect emulated mesh paths, and optional GPU stream compaction (`LARP_MESH_EMU_COMPACT=1`).
 
 2. **No-Barycentrics Fallback & Perspective UV Fix**
@@ -142,7 +152,7 @@ Set-Location "D:\path\to\larp-src"
 cargo build --release -p larp
 ```
 
-### Recommended Launch Preset (Volta / Pascal / RDNA 1)
+### Launch Preset (Volta / Pascal; experimental on RDNA 1)
 ```powershell
 # Optional (NVIDIA, run once as Administrator): raise shader heap to 2048 MiB
 .\larp.exe nv-profile --mb 2048
