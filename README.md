@@ -96,7 +96,7 @@ I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. All GPU cras
 
 Because remote blind-debugging without the hardware is slow, **if you own an RDNA 1 (or Pascal) GPU, the fastest path is to test and debug it directly on your own machine (an AI coding assistant makes this much easier) and open a Pull Request so we can merge your fix for everyone!**
 
-- **If you want to debug & contribute a fix**: Clone upstream LARP `06c7b85`, apply `patches/larp-nomesh-compat.patch`, reproduce with `LARP_D3D12_DEBUG=1` + `LARP_D3D12_DRED=1`, iterate locally (with AI if helpful), export the updated patch (`git diff --binary 06c7b85..HEAD`), and open a **PR**.
+- **If you want to debug & contribute a fix**: Clone upstream LARP `038c34e`, apply `patches/larp-nomesh-compat.patch`, reproduce with `LARP_D3D12_DEBUG=1` + `LARP_D3D12_DRED=1`, iterate locally (with AI if helpful), export the updated patch (`git diff --binary 038c34e..HEAD`), and open a **PR**.
 - **If you just want to share a test result** (both working runs and crashes help!): Reply to the matching issue or open a new one with your GPU model, driver version, Windows version, release tag, how far you got, and a DRED + Debug Layer log (with personal paths removed):
   ```powershell
   $env:LARP_D3D12_DEBUG = '1'
@@ -115,7 +115,7 @@ larp-nomesh-patch/
   ├── examples/
   │     └── Launch-LARP-NoMesh.ps1           # Ready-to-run Windows PowerShell launcher
   └── patches/
-        ├── larp-nomesh-compat.patch         # Active unified patch (upstream LARP 06c7b85)
+        ├── larp-nomesh-compat.patch         # Active unified patch (upstream LARP 038c34e)
         └── legacy/
               └── darner-nomesh-compat.patch # Archived legacy Darner patch (c8258f9)
 ```
@@ -129,14 +129,14 @@ larp-nomesh-patch/
 
 | Patch File | Upstream Repository | Exact Base Commit | Status |
 | --- | --- | --- | --- |
-| `patches/larp-nomesh-compat.patch` | `https://git.gtahub.st/gamingwithhomie69/larp.git` | `06c7b8573e2062678a3f8ee3e463ee9abffc2d48` | **Active** |
+| `patches/larp-nomesh-compat.patch` | `https://git.gtahub.st/gamingwithhomie69/larp.git` | `038c34ec15f6b2d7be508ca55ac2107bce38ffdd` | **Active** |
 | `patches/legacy/darner-nomesh-compat.patch` | `https://git.gtahub.st/TrustNo1/Darner.git` | `c8258f95569c10fe75b5bfb785d3865b5deeefd9` | Legacy |
 
 ```powershell
 # 1. Clone upstream LARP at the exact base commit
 git clone https://git.gtahub.st/gamingwithhomie69/larp.git larp-src
 Set-Location larp-src
-git checkout 06c7b8573e2062678a3f8ee3e463ee9abffc2d48
+git checkout 038c34ec15f6b2d7be508ca55ac2107bce38ffdd
 
 # 2. Apply our patch (run from this repo's directory)
 .\apply.ps1 -RepoDir "D:\path\to\larp-src" -Target larp
