@@ -88,23 +88,21 @@ $env:LARP_SKIP_SHADOW_MESH = 'far'
 | --- | --- | --- |
 | **NVIDIA Volta (`sm_70`)** | Tesla V100, Titan V | **Tested & Verified** (`LARP_D3D12_DEBUG=1` + live gameplay) |
 | **NVIDIA Pascal (`sm_61`)** | GTX 1060 / 1070 / 1080 / 1080 Ti | Supported (compute mesh emu + no-barycentrics + UAV guard) |
-| **AMD RDNA 1 (`gfx1010`)** | RX 5600 XT / 5700 / 5700 XT | **Experimental — known crashes on RX 5700 XT; testers wanted** |
+| **AMD RDNA 1 (`gfx1010`)** | RX 5600 XT / 5700 / 5700 XT | **Experimental — known crashes on RX 5700 XT; local fixes & PRs welcome** |
 
-### AMD RDNA 1: Community Testers Wanted
+### AMD RDNA 1 (and Other Untested GPUs): Fix Locally & PRs Welcome
 
-I don't have an AMD GPU to test locally. All GPU crash reports in this repository so far are from RX 5700 XT users: a black screen at startup ([#2](https://github.com/cgz12345/larp-nomesh-patch/issues/2)), a GPU hang after entering the world ([#3](https://github.com/cgz12345/larp-nomesh-patch/issues/3)), or a crash at the first cutscene ([#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)). Stable gameplay on RDNA 1 has not been verified. The reports don't establish whether the RX 5600 XT or RX 5700 are affected.
+I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. All GPU crash reports in this repository so far are from RX 5700 XT users: a black screen at startup ([#2](https://github.com/cgz12345/larp-nomesh-patch/issues/2)), a GPU hang after entering the world ([#3](https://github.com/cgz12345/larp-nomesh-patch/issues/3)), or a crash at the first cutscene ([#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)). Stable gameplay on RDNA 1 has not been verified yet, and it is unknown whether the RX 5600 XT or RX 5700 are affected.
 
-If you have an RX 5600 XT, RX 5700, or RX 5700 XT, please try the [**latest release**](https://github.com/cgz12345/larp-nomesh-patch/releases/latest) (or use an AI coding assistant to help debug locally!). **Successful runs are just as useful as crash reports.** Reply to the matching issue, or open a new one if your results don't match. Include:
+Because remote blind-debugging without the hardware is slow, **if you own an RDNA 1 (or Pascal) GPU, the fastest path is to test and debug it directly on your own machine (an AI coding assistant makes this much easier) and open a Pull Request so we can merge your fix for everyone!**
 
-- Exact GPU model, AMD driver version, Windows version, and release tag.
-- How far you got (menu, first cutscene, or in-game), how long it ran, and any graphics options or overrides you changed.
-- If it crashed, the error code and `play.log` or console output. A DRED + Debug Layer log is especially helpful:
+- **If you want to debug & contribute a fix**: Clone upstream LARP `06c7b85`, apply `patches/larp-nomesh-compat.patch`, reproduce with `LARP_D3D12_DEBUG=1` + `LARP_D3D12_DRED=1`, iterate locally (with AI if helpful), export the updated patch (`git diff --binary 06c7b85..HEAD`), and open a **PR**.
+- **If you just want to share a test result** (both working runs and crashes help!): Reply to the matching issue or open a new one with your GPU model, driver version, Windows version, release tag, how far you got, and a DRED + Debug Layer log (with personal paths removed):
   ```powershell
   $env:LARP_D3D12_DEBUG = '1'
   $env:LARP_D3D12_DRED = '1'
   .\larp.exe run --execute --console series-s "D:\path\to\game_scarlett_master.exe"
   ```
-  Remove personal paths/info from logs before posting.
 
 ---
 
