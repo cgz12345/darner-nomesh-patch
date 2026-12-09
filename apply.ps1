@@ -8,8 +8,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$patchName = if ($Target -eq 'larp') { 'larp-nomesh-compat.patch' } else { 'darner-nomesh-compat.patch' }
-$patch = Join-Path $PSScriptRoot "patches\$patchName"
+$patchRel = if ($Target -eq 'larp') { 'patches\larp-nomesh-compat.patch' } else { 'patches\legacy\darner-nomesh-compat.patch' }
+$patch = Join-Path $PSScriptRoot $patchRel
 
 if (-not (Test-Path $patch)) {
     throw "Patch file not found: $patch"
@@ -22,11 +22,11 @@ Push-Location $RepoDir
 try {
     if ($CheckOnly) {
         git apply --check $patch
-        Write-Host "Patch ($patchName) applies cleanly to $RepoDir" -ForegroundColor Green
+        Write-Host "Patch ($patchRel) applies cleanly to $RepoDir" -ForegroundColor Green
     } else {
         git apply --check $patch
         git apply $patch
-        Write-Host "Successfully applied $patchName to $RepoDir" -ForegroundColor Green
+        Write-Host "Successfully applied $patchRel to $RepoDir" -ForegroundColor Green
     }
 } finally {
     Pop-Location
