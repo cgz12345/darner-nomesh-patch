@@ -1,0 +1,33 @@
+name: Launch / Setup Assistance
+description: Need help extracting, configuring, or launching the pre-built release.
+title: "[Help] <Short summary>"
+labels: ["question"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the **Quick Start (3 Steps)** in the README first. You can also paste the README's AI prompt into an AI assistant (Claude, ChatGPT, Cursor, etc.) for step-by-step help on your PC!
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU Model
+      placeholder: "e.g. GTX 1080 / Tesla V100 / RX 5700 XT"
+    validations:
+      required: true
+  - type: dropdown
+    id: method
+    attributes:
+      label: Setup Method
+      options:
+        - Pre-built Release zip (Launch-LARP-NoMesh.ps1)
+        - Dropped larp.exe into an existing LARP folder
+        - Built from source using apply.ps1
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Exact Command & Error Output
+      placeholder: "Paste the exact command you ran and the error message shown in PowerShell."
+    validations:
+      required: true

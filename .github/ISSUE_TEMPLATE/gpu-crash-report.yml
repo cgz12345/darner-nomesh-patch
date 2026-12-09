@@ -1,0 +1,46 @@
+name: GPU Crash / Rendering Bug Report
+description: Report a crash, GPU hang, or rendering issue (e.g. RDNA 1 / Pascal / Volta).
+title: "[Bug] <GPU Model>: <Short summary>"
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security Reminder**: Never run obfuscated PowerShell one-liners (`iex (irm ...)`) posted by random accounts in issue comments — those are automated malware bots!
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU Model & VRAM
+      placeholder: "e.g. AMD RX 5700 XT 8GB / NVIDIA GTX 1080 Ti 11GB / Tesla V100 16GB"
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: GPU Driver & Windows Version
+      placeholder: "e.g. AMD Adrenalin 24.x / NVIDIA 566.x, Windows 11 23H2"
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: Release Version / Commit
+      placeholder: "e.g. v0.2.3 (pre-built zip) or custom build from patch"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What Happened & How Far Did It Get?
+      placeholder: "Menu, loading screen, first cutscene, or in-world gameplay? Any changed settings/env vars?"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (DRED + D3D12 Debug Layer)
+      description: |
+        For GPU hangs (`0x887A0005` / `0x887A0006`), please attach a log captured with:
+        `$env:LARP_D3D12_DEBUG='1'; $env:LARP_D3D12_DRED='1'; .\larp.exe run --execute --console series-s "path\to\game_scarlett_master.exe"`
+        (Remove personal paths/info before uploading.)
+      placeholder: "Drag and drop play.log / dred_log.txt here, or paste the error output."
