@@ -1870,6 +1870,7 @@ mod tests {
                 &D3D12_ROOT_SIGNATURE_DESC {
                     NumParameters: 1,
                     pParameters: gfx_param.as_ptr(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
                     ..Default::default()
                 },
                 D3D_ROOT_SIGNATURE_VERSION_1_0,
@@ -1956,8 +1957,32 @@ mod tests {
         let dsv_cpu = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
         unsafe { h.device.CreateDepthStencilView(&dsv_tex, None, dsv_cpu) };
 
-        let args_uav = h.uav_buffer_now(4096).expect("args_uav");
-        let args_va = unsafe { args_uav.GetGPUVirtualAddress() };
+        use crate::hostmem::Pool;
+        let (args, args_data) = h.upload_buffer(Pool::Upload, 8).expect("args");
+        let args_va = unsafe { args.GetGPUVirtualAddress() };
+        unsafe {
+            std::ptr::copy_nonoverlapping([2u32, 3].as_ptr().cast::<u8>(), args_data, 8);
+        }
+        let group_bytes = emu.group_bytes();
+        let mut words = vec![0u32; (5 * group_bytes / 4) as usize];
+        for group in words.chunks_exact_mut((group_bytes / 4) as usize) {
+            group[..64].fill(0x8000_0000);
+            group[0] = 1 << 10 | 2 << 20;
+            group[63] = group[0];
+            for (i, pos) in [[-0.5f32, -0.5, 0.5, 1.0], [0.5, -0.5, 0.5, 1.0], [0.0, 0.5, 0.5, 1.0]].iter().enumerate() {
+                for (j, value) in pos.iter().enumerate() {
+                    group[64 + i * 4 + j] = value.to_bits();
+                }
+            }
+        }
+        let output_bytes = words.len() as u64 * 4;
+        let (output, output_data) = h.upload_buffer(Pool::Upload, output_bytes).expect("output");
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), output_data, output_bytes as usize);
+        }
+        let compact = compact_enabled();
+        let read_stride = if compact { COMPACT_IB_OFFSET + 5 * 2 * 3 * 4 } else { 32 };
+        let readback = h.read_back_buffer(Pool::ReadBack, 128 * read_stride).expect("readback");
 
         let alloc: ID3D12CommandAllocator = unsafe {
             h.device
@@ -1986,114 +2011,101 @@ mod tests {
             list.OMSetRenderTargets(0, None, false, Some(&dsv_cpu));
         }
 
-        let mut out_mask = 0u64;
-        let mut ind_mask = 0u64;
-        let mut map_mask = 0u64;
-        uav_barrier_all(&list);
         for i in 0..128u32 {
-            let slot = bufs.slot((i as usize) % RING);
-            let bit = 1u64 << slot.index;
-            let single_fast = (i % 4) != 0;
-            let ind_before = if (ind_mask & bit) != 0 {
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
-            } else {
-                ind_mask |= bit;
-                D3D12_RESOURCE_STATE_COMMON
-            };
-            let out_before = if (out_mask & bit) != 0 {
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            } else {
-                out_mask |= bit;
-                D3D12_RESOURCE_STATE_COMMON
-            };
-            if single_fast {
-                transitions(
-                    &list,
-                    &[
-                        (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                        (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    ],
-                );
-                let c: [u32; 4] = [64, 64, 0, 0];
+            let slot = bufs.slot(i as usize % RING);
+            let direct = i % 4 == 0;
+            let groups = if direct { 5 } else { 2 };
+            transition(&list, &slot.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            unsafe { list.CopyBufferRegion(&slot.output, 0, &output, 0, output_bytes) };
+            transition(&list, &slot.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if compact {
+                assert!(compact_fits(bufs.compact_bytes, groups, emu.max_primitives));
+                transitions(&list, &[
+                    (&slot.indirect, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&slot.compact, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ]);
+                let prep = [5u32, emu.max_primitives, 0, if direct { groups } else { 0 }];
                 unsafe {
-                    list.SetComputeRootSignature(&bufs.prep_fast_root);
-                    list.SetPipelineState(&bufs.prep_fast_pso);
-                    list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                    list.SetComputeRootSignature(&bufs.prep_compact_root);
+                    list.SetPipelineState(&bufs.prep_compact_pso);
+                    list.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
                     list.SetComputeRootShaderResourceView(1, args_va);
                     list.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+                    list.SetComputeRootUnorderedAccessView(3, slot.compact_va);
                     list.Dispatch(1, 1, 1);
                 }
-                transition(
-                    &list,
-                    &slot.indirect,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
-                );
-            } else {
-                let map_before = if (map_mask & bit) != 0 {
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-                } else {
-                    map_mask |= bit;
-                    D3D12_RESOURCE_STATE_COMMON
-                };
-                transitions(
-                    &list,
-                    &[
-                        (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                        (&slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                        (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                    ],
-                );
-                let c: [u32; 8] = [2, 4, 64, 64, 0, 0, 0, 0];
+                transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+                uav_barrier_all(&list);
+                let c = [emu.max_primitives, group_bytes, ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32, 0];
                 unsafe {
-                    list.SetComputeRootSignature(&bufs.prep_root);
-                    list.SetPipelineState(&bufs.prep_pso);
-                    list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
-                    list.SetComputeRootShaderResourceView(1, args_va);
-                    list.SetComputeRootShaderResourceView(2, args_va);
-                    list.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
-                    list.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
-                    list.Dispatch(1, 1, 1);
+                    list.SetComputeRootSignature(&bufs.compact_root);
+                    list.SetPipelineState(&bufs.compact_pso);
+                    list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                    list.SetComputeRootShaderResourceView(1, slot.output_va);
+                    list.SetComputeRootUnorderedAccessView(2, slot.compact_va);
+                    if direct {
+                        list.Dispatch((groups * emu.max_primitives).div_ceil(128), 1, 1);
+                    } else {
+                        list.ExecuteIndirect(&bufs.dispatch_sig, 1, &slot.indirect, INDIRECT_COMPACT_DISPATCH_OFFSET, None, 0);
+                    }
                 }
-                transitions(
-                    &list,
-                    &[
-                        (&slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
-                        (&slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    ],
-                );
+                transition(&list, &slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMPACT_READ_STATE);
+            } else {
+                transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                unsafe {
+                    if direct {
+                        transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                        let c = [2u32, 4, 5, emu.max_primitives, 0, 0, 0, 0];
+                        list.SetComputeRootSignature(&bufs.prep_root);
+                        list.SetPipelineState(&bufs.prep_pso);
+                        list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
+                        list.SetComputeRootShaderResourceView(1, args_va);
+                        list.SetComputeRootShaderResourceView(2, args_va);
+                        list.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
+                        list.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
+                        list.Dispatch(1, 1, 1);
+                        transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+                    } else {
+                        let c = [5u32, emu.max_primitives, 0, 0];
+                        list.SetComputeRootSignature(&bufs.prep_fast_root);
+                        list.SetPipelineState(&bufs.prep_fast_pso);
+                        list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                        list.SetComputeRootShaderResourceView(1, args_va);
+                        list.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+                        list.Dispatch(1, 1, 1);
+                    }
+                }
+                transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
             }
-            transition(
-                &list,
-                &slot.output,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            );
             unsafe {
                 list.SetGraphicsRootSignature(&gfx_root);
                 list.SetPipelineState(&gfx_pso);
                 list.SetGraphicsRootShaderResourceView(0, slot.output_va);
-                list.IASetPrimitiveTopology(
-                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
-                );
-                list.ExecuteIndirect(&bufs.draw_sig, 1, &slot.indirect, INDIRECT_DRAW_OFFSET, None, 0);
+                list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                if compact {
+                    let ibv = D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: slot.compact_va + COMPACT_IB_OFFSET,
+                        SizeInBytes: (bufs.compact_bytes - COMPACT_IB_OFFSET) as u32,
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                    };
+                    list.IASetIndexBuffer(Some(&ibv));
+                    list.ExecuteIndirect(&bufs.draw_indexed_sig, 1, &slot.compact, 0, None, 0);
+                } else {
+                    list.ExecuteIndirect(&bufs.draw_sig, 1, &slot.indirect, INDIRECT_DRAW_OFFSET, None, 0);
+                }
             }
+            if compact {
+                transition(&list, &slot.compact, COMPACT_READ_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride, &slot.compact, 0, read_stride) };
+                transition(&list, &slot.compact, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+            } else {
+                transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride, &slot.indirect, 0, 32) };
+                transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            }
+            transition(&list, &slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
         }
-        let mut eb = Vec::new();
-        for i in 0..RING {
-            let bit = 1u64 << i;
-            let slot = bufs.slot(i);
-            if (out_mask & bit) != 0 {
-                eb.push((&slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON));
-            }
-            if (ind_mask & bit) != 0 {
-                eb.push((&slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON));
-            }
-            if (map_mask & bit) != 0 {
-                eb.push((&slot.slot_map, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON));
-            }
-        }
-        transitions(&list, &eb);
         unsafe { list.Close().expect("v100 list.Close failed") };
 
         let queue: ID3D12CommandQueue = unsafe {
@@ -2110,12 +2122,36 @@ mod tests {
         unsafe {
             queue.ExecuteCommandLists(&[Some(cmd)]);
             queue.Signal(&fence, 1).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while fence.GetCompletedValue() < 1 {
+                h.device.GetDeviceRemovedReason().expect("mesh E2E device removed");
+                assert!(std::time::Instant::now() < deadline, "mesh E2E GPU timeout");
                 std::thread::yield_now();
             }
+            h.device.GetDeviceRemovedReason().expect("mesh E2E device removed");
         }
-        h.log_messages();
-        eprintln!("LARP V100 E2E mesh_emu D3D12 debug test (128 mixed draws + unpack_vs PSO): PASSED!");
+        assert!(h.log_messages().is_none(), "mesh E2E D3D12 debug error");
+        let mut data = std::ptr::null_mut();
+        unsafe { readback.Map(0, None, Some(&mut data)).expect("readback map") };
+        let results = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), (128 * read_stride / 4) as usize) };
+        for (i, result) in results.chunks_exact((read_stride / 4) as usize).enumerate() {
+            let groups = if i % 4 == 0 { 5u32 } else { 2 };
+            if compact {
+                assert_eq!(&result[..6], &[groups * 6, 1, 0, 0, 0, groups * emu.max_primitives]);
+                let mut actual = result[8..8 + (groups * 6) as usize].to_vec();
+                actual.sort_unstable();
+                let expected: Vec<u32> = (0..groups).flat_map(|g| {
+                    [g * 64, g * 64 + 63].into_iter().flat_map(|p| [p * 3, p * 3 + 1, p * 3 + 2])
+                }).collect();
+                assert_eq!(actual, expected, "compact indices for draw {i}");
+            } else {
+                assert_eq!(&result[..3], &[groups, 1, 1]);
+                assert_eq!(&result[4..8], &[groups * emu.max_primitives * 3, 1, 0, 0]);
+            }
+        }
+        unsafe { readback.Unmap(0, None) };
+        eprintln!("mesh E2E: 128 nonempty draws, indirect argument/readback assertions, compact={compact}: PASSED!");
+
     }
 }
 
