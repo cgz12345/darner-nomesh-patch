@@ -79,8 +79,22 @@ Validated with Windows SDK `10.0.26100.0\x64\dxil.dll`:
 
 ---
 
-## 6. Not Covered in This Pass
+## 6. Follow-up Verification on Commit `e8b11c9` (Real Non-Empty & Compact Indirect Draw GPU Readback E2E)
 
-- **Phone display (day/night/indoors)** & **visual A/B screenshots**: not inspected in this pass.
-- **Same-scene `v0.3.3` baseline manual playtest** & **in-world `LARP_D3D12_DEBUG=1` + `LARP_MESH_EMU_VALIDATE_VS=1` full run**: not run in this pass (automated unit/GBV E2E + startup debug checks all passed with 0 errors).
+- **Commit**: `e8b11c9` (`test(mesh): exercise real nonempty and compact indirect draws`)
+- **Environment**: Windows 11, **NVIDIA Tesla V100 16 GB**, `LARP_D3D12_DEBUG=1`, `LARP_D3D12_GBV=1`
+- **Code Modified Locally**: None
+
+| Test Command | Config | Result | Output / Duration |
+|---|---|---|---|
+| `cargo test --release -p larp-gpu --lib mesh_emu::tests -- --nocapture` | `DEBUG=1`, `GBV=1`, **`COMPACT=OFF`** (default) | ✅ **PASS** | `4 passed, 0 failed` (`3.29s`) — `mesh E2E: 128 nonempty draws, indirect argument/readback assertions, compact=false: PASSED!` |
+| `cargo test --release -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture` | `DEBUG=1`, `GBV=1`, **`LARP_MESH_EMU_COMPACT=1`** | ✅ **PASS** | `1 passed, 0 failed` (`0.65s`) — `mesh E2E: 128 nonempty draws, indirect argument/readback assertions, compact=true: PASSED!` |
+
+---
+
+## 7. Not Covered in This Pass (No Interactive In-Game Run Requested)
+
+- **Same-scene `v0.3.3` vs `e8b11c9` A/B FPS / 1% Low / VRAM / GPU time**: skipped in this pass (user opted not to run interactive gameplay; automated headless launch cannot advance past GTA VI's "Press A / Enter" screen without modifying `gameinput.rs`).
+- **In-game phone display (day/night/indoors)** & **visual regression checks**: skipped in this pass.
+- **`LARP_WCHEAP_MIRROR=1` in-world A/B test** (`shadow.rs:3093` 17-warning count & perf delta): skipped in this pass (requires entering the 3D world).
 - **Physical AMD RDNA 1 (`RX 5600 XT` / `RX 5700 XT`, `gfx1010`)**: requires physical RDNA 1 hardware / community testing (not available on this V100 host).
