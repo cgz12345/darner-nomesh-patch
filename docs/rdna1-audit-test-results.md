@@ -58,17 +58,29 @@ Validated with Windows SDK `10.0.26100.0\x64\dxil.dll`:
 
 - Launched `fe96bba` with a completely isolated shader/pipeline cache (`cache_audit` & `cache_audit_val`) and default parameters (`LARP_UPSCALER=off`, `LARP_FRAME_GENERATION=off`, `LARP_D3D12_DEBUG=1`, `LARP_D3D12_DRED=1`, `LARP_MESH_EMU_VALIDATE_VS=1`).
 - **Startup D3D12 Debug Layer errors (`severity=0` / `severity=1`)**: **0**
-- **`LARP_MESH_EMU_VALIDATE_VS=1`**: Confirmed active via `dxil.dll` (`mesh emulation: unpack VS DXIL validation passed=1 failed=0` on startup mesh pipeline; remaining in-world mesh pipelines require advancing past the title screen).
+- **`LARP_MESH_EMU_VALIDATE_VS=1`**: Confirmed active via `dxil.dll` (`mesh emulation: unpack VS DXIL validation passed=1 failed=0` on startup mesh pipeline).
 
 ---
 
-## 5. Pending Interactive In-World Checks (Requires Manual Gameplay Input)
+## 5. Interactive In-World V100 Playtest (`fe96bba`, Default Parameters, Isolated Cache)
 
-Because automated headless/background `keybd_event` cannot advance past the GTA VI "Press A / Enter" title screen without modifying `gameinput.rs`, the following interactive in-world checks on V100 are ready for a manual 2–5 minute playtest using the warmed isolated caches (`cache_base` vs `cache_audit`):
+- **Log**: `manual_audit_fe96bba_20261210-005253.log` (total runtime **7m 34s**, clean user exit)
+- **Settings**: Series S, native **1920×1080 TAA** (`LARP_UPSCALER=off`, `LARP_FRAME_GENERATION=off`), `LARP_SKIP_SHADOW_MESH=far`, all audit diagnostic switches **OFF** (default config)
+- **Mesh Emu Buffer Allocation**: `output_mb=8 compact_kb=64 ring=64 max_group_cap=4096 compact=false` (confirms the ~124 MiB compact buffer reduction when `COMPACT` is off)
 
-- [ ] **In-world FPS, GPU/CPU frame time, 1% lows, VRAM** (`v0.3.3` baseline vs `fe96bba` default, native 1080p TAA, FSR & FG off)
-- [ ] **In-world `LARP_D3D12_DEBUG=1` + `LARP_MESH_EMU_VALIDATE_VS=1`** full `unpack_vs` validation tally across all in-world mesh pipelines & `shadow.rs:3093` stale-read count
-- [ ] **Long-run GPU stability** (V100 extended session)
-- [ ] **Phone display check**: bright daytime (noon), night/dusk, and indoors (evaluating native interpolation preservation)
-- [ ] **Visual regression check**: texture flicker, character lighting, LOD lights disappearing, shadow anomalies
-- [ ] **Physical AMD RDNA 1 (`RX 5600 XT` / `RX 5700 XT`) testing**: still requires community/physical `gfx1010` hardware (unavailable on this V100 host)
+| Metric | Observed Value (`fe96bba` Default on V100) |
+|---|---|
+| **GPU Stability / Crashes** | ✅ **0 crashes / 0 `0x887A0006` device removals** over 7m 34s session |
+| **Heavy 3D Scene (~5,900 draws/frame)** | **18.9–19.0 FPS** (`52.5–53.0 ms/frame`, CPU prep `3.3–4.1 ms`, GPU `96–98%` busy) |
+| **Sustained 3D World (~2,150 draws/frame)** | **26.2–27.1 FPS** (`36.8–38.1 ms/frame`, CPU prep `2.1–2.9 ms`, GPU `93–96%` busy) |
+| **Peak Dedicated VRAM** | **6,847 MB** / 15,376 MB budget (shared: `920 MB`) |
+| **Dropped Draws (missing pipeline)** | `0` per frame (steady state) |
+| **Memory / Aliasing Warnings** | `shadow.rs:3093` = `17` (rate-limited at world load), `memory.rs:316` = `0`, `unmapped` = `0` |
+
+---
+
+## 6. Not Covered in This Pass
+
+- **Phone display (day/night/indoors)** & **visual A/B screenshots**: not inspected in this pass.
+- **Same-scene `v0.3.3` baseline manual playtest** & **in-world `LARP_D3D12_DEBUG=1` + `LARP_MESH_EMU_VALIDATE_VS=1` full run**: not run in this pass (automated unit/GBV E2E + startup debug checks all passed with 0 errors).
+- **Physical AMD RDNA 1 (`RX 5600 XT` / `RX 5700 XT`, `gfx1010`)**: requires physical RDNA 1 hardware / community testing (not available on this V100 host).
