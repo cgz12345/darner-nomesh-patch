@@ -3833,6 +3833,184 @@ index 9a021f8..74334df 100644
          defer_write_on(list, address, what, bytes);
          return;
      }
+diff --git a/crates/larp-gpu/src/memory.rs b/crates/larp-gpu/src/memory.rs
+index 6c04ecd..4da3d90 100644
+--- a/crates/larp-gpu/src/memory.rs
++++ b/crates/larp-gpu/src/memory.rs
+@@ -79,6 +79,7 @@ struct Memory {
+     free: Vec<CopyNumber>,
+     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
+     handed: u64,
++    refresh_epoch: u64,
+     /// Per host view heap (by address): the first slot of its run, the
+     /// hand-out whose view each slot shows (0: the null view), and
+     /// `handed` when the run was last brought up to date.
+@@ -150,7 +151,7 @@ static ORPHANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
+ /// given back, so a shader that still reaches one notes a fault and the
+ /// page gets the copy that answers for the memory now.
+ fn orphaned(holders: usize, used: u64, now: u64) -> bool {
+-    holders == 1 && used + IDLE_FRAMES <= now
++    holders == 1 && idle(used, now)
+ }
+ 
+ /// Whether [`Memory::orphans`] runs: `LARP_MEMORY_ORPHANS=1`, off unless
+@@ -274,6 +275,7 @@ impl Memory {
+             by_shadow: HashMap::new(),
+             free: Vec::new(),
+             handed: 0,
++            refresh_epoch: 0,
+             heaps: HashMap::new(),
+             frame: u64::MAX,
+             now: crate::frame::current(),
+@@ -293,7 +295,9 @@ impl Memory {
+         let n = self.copy_number(page);
+         if n != 0 {
+             if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
+-                c_used(c, self.now);
++                if mark_named(&c.used, self.now) {
++                    self.refresh_epoch += 1;
++                }
+             }
+             return Ok(());
+         }
+@@ -311,10 +315,7 @@ impl Memory {
+         // The copy a root view at that address would get; a buffer that
+         // ends inside the page is passed over for what holds all of it.
+         let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
+-        let Some(shadow) = crate::shadow::find(start, 1)
+-            .filter(whole)
+-            .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
+-        else {
++        let Some(shadow) = crate::shadow::find(start, PAGE).filter(whole) else {
+             return Err("no copy holds the page");
+         };
+         // SAFETY: a live buffer.
+@@ -345,6 +346,7 @@ impl Memory {
+                     return Err("no number left for another copy");
+                 };
+                 self.handed += 1;
++                self.refresh_epoch += 1;
+                 self.by_shadow.insert(
+                     key,
+                     CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
+@@ -392,7 +394,9 @@ impl Memory {
+             }
+         }
+         if let Some(Some(c)) = self.copies.get(n) {
+-            c_used(c, self.now);
++            if mark_named(&c.used, self.now) {
++                self.refresh_epoch += 1;
++            }
+         }
+         Ok(())
+     }
+@@ -450,7 +454,7 @@ impl Memory {
+             .iter()
+             .enumerate()
+             .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
+-            .filter(|(_, c)| c.used.get() + IDLE_FRAMES <= self.now)
++            .filter(|(_, c)| idle(c.used.get(), self.now))
+             .min_by_key(|(_, c)| c.used.get())
+             .map(|(n, _)| n)?;
+         self.give_back(n);
+@@ -504,6 +508,7 @@ impl Memory {
+             // show the null view from their next look on (`ready`): a slot
+             // keeps the buffer it views.
+             self.handed += 1;
++            self.refresh_epoch += 1;
+             ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
+             ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
+         }
+@@ -550,9 +555,25 @@ impl Memory {
+     }
+ }
+ 
+-/// Notes copy `c` named in frame `now`.
+-fn c_used(c: &Numbered, now: u64) {
+-    c.used.set(c.used.get().max(now));
++fn mark_named(used: &std::cell::Cell<u64>, now: u64) -> bool {
++    let before = used.get();
++    used.set(before.max(now));
++    idle(before, now)
++}
++
++fn idle(used: u64, now: u64) -> bool {
++    now.saturating_sub(used) >= IDLE_FRAMES
++}
++
++fn refresh_idle() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("LARP_MEMORY_REFRESH_IDLE").is_some_and(|v| v == "1");
++        if on {
++            tracing::warn!("title memory by address: experimental refresh of idle copies active");
++        }
++        on
++    })
+ }
+ 
+ fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
+@@ -752,7 +773,7 @@ pub(crate) fn ready(
+     // it has not brought up to date, or not declared written, would be read
+     // as it stands and its stores never looked for. Keyed by hand-out (a
+     // number given back and handed out again is another copy), and looked
+-    // over only when numbers were handed out since the list last looked.
++    // over when a new number is handed out or an idle copy is named again.
+     // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
+     // textures' and the others'.
+     //
+@@ -768,8 +789,9 @@ pub(crate) fn ready(
+     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
+     let looks = [(0, 2, true), (1, 3, writes)];
+     let now = m.now;
++    let refresh_all = refresh_idle();
+     for (epoch, each, wanted) in looks {
+-        if !wanted || !list.first_use(key(epoch, m.handed)) {
++        if !wanted || !list.first_use(key(epoch, m.refresh_epoch)) {
+             continue;
+         }
+         let count = |w: usize, bytes: u64| {
+@@ -780,16 +802,16 @@ pub(crate) fn ready(
+             WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         }
+         for c in m.copies.iter().flatten() {
+-            if !list.first_use(key(each, c.id)) {
+-                continue;
+-            }
+             let (start, len) = c.span();
+-            if c.used.get() + IDLE_FRAMES <= now {
++            if !refresh_all && idle(c.used.get(), now) {
+                 if each == 2 {
+                     count(W_IDLE, len);
+                 }
+                 continue;
+             }
++            if !list.first_use(key(each, c.id)) {
++                continue;
++            }
+             if each == 2 {
+                 count(W_REFRESHED, len);
+                 c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+@@ -815,6 +837,19 @@ pub(crate) fn ready(
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn naming_an_idle_copy_reopens_the_refresh_epoch_once() {
++        let used = std::cell::Cell::new(100);
++        assert!(!mark_named(&used, 107));
++        assert!(mark_named(&used, 115));
++        assert_eq!(used.get(), 115);
++        assert!(!mark_named(&used, 115));
++        assert!(!mark_named(&used, 114));
++        assert_eq!(used.get(), 115);
++        assert!(mark_named(&used, 123));
++        assert!(!idle(u64::MAX - 1, u64::MAX));
++    }
++
+     /// A numbered copy another holder still has (the table that hands it
+     /// out, a list that reads it) keeps its number however long ago it was
+     /// named: its pages stay as shaders reach them.
 diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
 new file mode 100644
 index 0000000..7b8aacb
@@ -6632,6 +6810,80 @@ index 21821a5..7b811bc 100644
              let tiles = (e.chunk / TILE) as u32;
              unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
              back.push(k.tiles);
+diff --git a/crates/larp-gpu/src/wcheap.rs b/crates/larp-gpu/src/wcheap.rs
+index 4cd1423..56b8f8b 100644
+--- a/crates/larp-gpu/src/wcheap.rs
++++ b/crates/larp-gpu/src/wcheap.rs
+@@ -206,6 +206,25 @@ enum Left {
+ #[cfg(feature = "diagnostics")]
+ const LEFTS: usize = 3;
+ 
++fn mirror_mode_for(value: Option<&str>) -> u8 {
++    match value.map(str::trim) {
++        Some("1") => 1,
++        Some("all") => 2,
++        _ => 0,
++    }
++}
++
++fn mirror_mode() -> u8 {
++    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| {
++        let mode = mirror_mode_for(std::env::var("LARP_WCHEAP_MIRROR").ok().as_deref());
++        if mode != 0 {
++            tracing::warn!(mode, "write-combined heap: experimental mirrored-buffer fallback active");
++        }
++        mode
++    })
++}
++
+ /// The layer registers a buffer resource over `[start, start + len)`
+ /// (`crate::shadow::register`): if it is the buffer the title is creating
+ /// on this thread and the take's rule holds, the range is the GPU's from
+@@ -218,12 +237,14 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
+     if c.registered.is_some() {
+         return Registered::Mirrored;
+     }
++    let mirror = mirror_mode();
+     // A readback object (`crate::copyback::readbacks`), in either heap: the
+     // readback mark and a GPU-write bind, memory the creation allocated.
+     // The GPU's from now on; title memory gets what the lists declare
+     // written, copied back behind their submissions. Its title bytes go up
+     // once when its copy is made.
+-    if c.allocates
++    if mirror != 2
++        && c.allocates
+         && c.bind & 0x80 != 0
+         && (c.mem_flags >> 3) & 2 != 0
+         && c.mem_flags & 0x1F80 != 0x980
+@@ -239,7 +260,8 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
+             return Registered::Taken(true);
+         }
+     }
+-    let candidate = c.allocates
++    let candidate = mirror == 0
++        && c.allocates
+         && take_bind(class_bind(&c))
+         && c.mem_flags & 3 <= 1
+         && c.mem_flags & 0x1F80 != 0x980
+@@ -1563,3 +1585,17 @@ pub(crate) mod check {
+         );
+     }
+ }
++
++#[cfg(test)]
++mod mirror_mode_tests {
++    use super::mirror_mode_for;
++
++    #[test]
++    fn write_combined_heap_mirror_modes_are_explicit() {
++        assert_eq!(mirror_mode_for(None), 0);
++        assert_eq!(mirror_mode_for(Some("0")), 0);
++        assert_eq!(mirror_mode_for(Some("1")), 1);
++        assert_eq!(mirror_mode_for(Some(" all ")), 2);
++        assert_eq!(mirror_mode_for(Some("invalid")), 0);
++    }
++}
 diff --git a/crates/larp-gpu/tests/check-d3d12ma-gnu.sh b/crates/larp-gpu/tests/check-d3d12ma-gnu.sh
 old mode 100755
 new mode 100644

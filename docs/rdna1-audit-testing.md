@@ -50,3 +50,24 @@ The existing corpus results do not validate generated unpack VS or gfx1010 drive
 ## Verification performed in the cloud
 
 Source diff review and patch round-trip against a clean checkout of upstream `038c34ec15f6b2d7be508ca55ac2107bce38ffdd`. This environment lacks the Rust/MSVC toolchain and a D3D12 GPU; Rust compilation and GPU execution are pending local verification.
+
+
+## Follow-up: #12 GTX 1070 and #14 RX 5700 XT
+
+The December 9 attachments for [#12](https://github.com/cgz12345/larp-nomesh-patch/issues/12#issuecomment-7556804525) and [#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14) both end with 0x887A0006, DRED disabled. The GTX 1070 was running for approximately 64 minutes including startup, at about 14 FPS shortly before failure; the RX 5700 XT failed approximately 123 seconds after process startup. Both use 8 MiB x 64 mesh output slots, no compact path. Their stream budgets were 3500 and 2460 MB, respectively.
+
+The logs record reads in `shadow.rs:3093` crossing GPU-owned (taken) buffers: 26 reported messages on GTX and 17 on AMD, not total occurrences (the report is rate limited). The GTX report additionally contains 19 explicit window-reach messages from `memory.rs:316`, plus unmapped-page warnings, while both logs contain GPU-owned-window overlap. These common upstream paths deserve independent investigation; overlap by itself can be harmless if the shader never dereferences that part of the window. Neither the same HRESULT nor the presence of common mesh hashes in outstanding submissions proves the same root cause.
+
+### Additional code changes
+
+- Address-directory mapping asks for a full 64 KiB page directly instead of creating a potentially unusable narrow or unsized shadow first.
+- An idle numbered copy reactivated later in the same command list now advances a separate refresh epoch; copies skipped while idle are no longer marked as already refreshed/declared written. This fixes the missed refresh when no new descriptor number was handed out.
+- The write-combined heap can optionally use the existing mirrored-buffer route instead of persistently taking GPU-write buffers. This is an A/B isolation switch, not an established fix for copy aliasing. It leaves native alias-pool ownership intact.
+
+| Variable | Effect |
+|---|---|
+| `LARP_WCHEAP_MIRROR=1` | Ordinary WC-heap GPU-write buffers fall back to the existing mirrored path, while specialized readback objects remain unchanged. |
+| `LARP_WCHEAP_MIRROR=all` | Also disables specialized taken readback objects; use only as a second, more invasive diagnostic run. |
+| `LARP_MEMORY_REFRESH_IDLE=1` | Refresh and declare writes for all numbered copies a list can reach rather than skip idle copies; may add enormous refresh/copy-back overhead. Diagnostic only. |
+
+Run `cargo test -p larp-gpu --lib naming_an_idle_copy_reopens_the_refresh_epoch_once` and `cargo test -p larp-gpu --lib write_combined_heap_mirror_modes_are_explicit` in addition to the earlier suite. Compare default vs one switch at a time on the V100, GTX 1070 and RDNA1, in particular DRED, window-reach/stale-read counts, unmapped-page warnings, visual correctness, crash time and memory/FPS. Do not infer resolution from suppressed warnings alone. The raw-address directory still cannot faithfully represent a page containing multiple independently owned sub-page buffers; a general solution would need a GPU-visible sub-page mapping design and synchronization. No game assets or logs are included.

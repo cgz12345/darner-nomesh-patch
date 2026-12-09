@@ -79,6 +79,7 @@ struct Memory {
     free: Vec<CopyNumber>,
     /// Numbers handed out so far: each hand-out's id (`Numbered::id`).
     handed: u64,
+    refresh_epoch: u64,
     /// Per host view heap (by address): the first slot of its run, the
     /// hand-out whose view each slot shows (0: the null view), and
     /// `handed` when the run was last brought up to date.
@@ -150,7 +151,7 @@ static ORPHANS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
 /// given back, so a shader that still reaches one notes a fault and the
 /// page gets the copy that answers for the memory now.
 fn orphaned(holders: usize, used: u64, now: u64) -> bool {
-    holders == 1 && used + IDLE_FRAMES <= now
+    holders == 1 && idle(used, now)
 }
 
 /// Whether [`Memory::orphans`] runs: `LARP_MEMORY_ORPHANS=1`, off unless
@@ -274,6 +275,7 @@ impl Memory {
             by_shadow: HashMap::new(),
             free: Vec::new(),
             handed: 0,
+            refresh_epoch: 0,
             heaps: HashMap::new(),
             frame: u64::MAX,
             now: crate::frame::current(),
@@ -293,7 +295,9 @@ impl Memory {
         let n = self.copy_number(page);
         if n != 0 {
             if let Some(Some(c)) = self.copies.get(usize::from(n) - 1) {
-                c_used(c, self.now);
+                if mark_named(&c.used, self.now) {
+                    self.refresh_epoch += 1;
+                }
             }
             return Ok(());
         }
@@ -311,10 +315,7 @@ impl Memory {
         // The copy a root view at that address would get; a buffer that
         // ends inside the page is passed over for what holds all of it.
         let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
-        let Some(shadow) = crate::shadow::find(start, 1)
-            .filter(whole)
-            .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
-        else {
+        let Some(shadow) = crate::shadow::find(start, PAGE).filter(whole) else {
             return Err("no copy holds the page");
         };
         // SAFETY: a live buffer.
@@ -345,6 +346,7 @@ impl Memory {
                     return Err("no number left for another copy");
                 };
                 self.handed += 1;
+                self.refresh_epoch += 1;
                 self.by_shadow.insert(
                     key,
                     CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
@@ -392,7 +394,9 @@ impl Memory {
             }
         }
         if let Some(Some(c)) = self.copies.get(n) {
-            c_used(c, self.now);
+            if mark_named(&c.used, self.now) {
+                self.refresh_epoch += 1;
+            }
         }
         Ok(())
     }
@@ -450,7 +454,7 @@ impl Memory {
             .iter()
             .enumerate()
             .filter_map(|(n, c)| c.as_ref().map(|c| (n, c)))
-            .filter(|(_, c)| c.used.get() + IDLE_FRAMES <= self.now)
+            .filter(|(_, c)| idle(c.used.get(), self.now))
             .min_by_key(|(_, c)| c.used.get())
             .map(|(n, _)| n)?;
         self.give_back(n);
@@ -504,6 +508,7 @@ impl Memory {
             // show the null view from their next look on (`ready`): a slot
             // keeps the buffer it views.
             self.handed += 1;
+            self.refresh_epoch += 1;
             ORPHANS[0].fetch_add(gone.len() as u64, std::sync::atomic::Ordering::Relaxed);
             ORPHANS[1].fetch_add(gone.iter().map(|s| s.span().1).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
         }
@@ -550,9 +555,25 @@ impl Memory {
     }
 }
 
-/// Notes copy `c` named in frame `now`.
-fn c_used(c: &Numbered, now: u64) {
-    c.used.set(c.used.get().max(now));
+fn mark_named(used: &std::cell::Cell<u64>, now: u64) -> bool {
+    let before = used.get();
+    used.set(before.max(now));
+    idle(before, now)
+}
+
+fn idle(used: u64, now: u64) -> bool {
+    now.saturating_sub(used) >= IDLE_FRAMES
+}
+
+fn refresh_idle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_MEMORY_REFRESH_IDLE").is_some_and(|v| v == "1");
+        if on {
+            tracing::warn!("title memory by address: experimental refresh of idle copies active");
+        }
+        on
+    })
 }
 
 fn memory() -> std::sync::MutexGuard<'static, Option<Memory>> {
@@ -752,7 +773,7 @@ pub(crate) fn ready(
     // it has not brought up to date, or not declared written, would be read
     // as it stands and its stores never looked for. Keyed by hand-out (a
     // number given back and handed out again is another copy), and looked
-    // over only when numbers were handed out since the list last looked.
+    // over when a new number is handed out or an idle copy is named again.
     // Keys: bits 63 and 62 set, then the kind in bits 61..59, apart from
     // textures' and the others'.
     //
@@ -768,8 +789,9 @@ pub(crate) fn ready(
     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
     let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
+    let refresh_all = refresh_idle();
     for (epoch, each, wanted) in looks {
-        if !wanted || !list.first_use(key(epoch, m.handed)) {
+        if !wanted || !list.first_use(key(epoch, m.refresh_epoch)) {
             continue;
         }
         let count = |w: usize, bytes: u64| {
@@ -780,14 +802,14 @@ pub(crate) fn ready(
             WHOLE[W_LISTS].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         for c in m.copies.iter().flatten() {
-            if !list.first_use(key(each, c.id)) {
-                continue;
-            }
             let (start, len) = c.span();
-            if c.used.get() + IDLE_FRAMES <= now {
+            if !refresh_all && idle(c.used.get(), now) {
                 if each == 2 {
                     count(W_IDLE, len);
                 }
+                continue;
+            }
+            if !list.first_use(key(each, c.id)) {
                 continue;
             }
             if each == 2 {
@@ -814,6 +836,19 @@ pub(crate) fn ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn naming_an_idle_copy_reopens_the_refresh_epoch_once() {
+        let used = std::cell::Cell::new(100);
+        assert!(!mark_named(&used, 107));
+        assert!(mark_named(&used, 115));
+        assert_eq!(used.get(), 115);
+        assert!(!mark_named(&used, 115));
+        assert!(!mark_named(&used, 114));
+        assert_eq!(used.get(), 115);
+        assert!(mark_named(&used, 123));
+        assert!(!idle(u64::MAX - 1, u64::MAX));
+    }
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was

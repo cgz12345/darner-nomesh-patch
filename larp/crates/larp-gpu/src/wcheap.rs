@@ -206,6 +206,25 @@ enum Left {
 #[cfg(feature = "diagnostics")]
 const LEFTS: usize = 3;
 
+fn mirror_mode_for(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("all") => 2,
+        _ => 0,
+    }
+}
+
+fn mirror_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = mirror_mode_for(std::env::var("LARP_WCHEAP_MIRROR").ok().as_deref());
+        if mode != 0 {
+            tracing::warn!(mode, "write-combined heap: experimental mirrored-buffer fallback active");
+        }
+        mode
+    })
+}
+
 /// The layer registers a buffer resource over `[start, start + len)`
 /// (`crate::shadow::register`): if it is the buffer the title is creating
 /// on this thread and the take's rule holds, the range is the GPU's from
@@ -218,12 +237,14 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     if c.registered.is_some() {
         return Registered::Mirrored;
     }
+    let mirror = mirror_mode();
     // A readback object (`crate::copyback::readbacks`), in either heap: the
     // readback mark and a GPU-write bind, memory the creation allocated.
     // The GPU's from now on; title memory gets what the lists declare
     // written, copied back behind their submissions. Its title bytes go up
     // once when its copy is made.
-    if c.allocates
+    if mirror != 2
+        && c.allocates
         && c.bind & 0x80 != 0
         && (c.mem_flags >> 3) & 2 != 0
         && c.mem_flags & 0x1F80 != 0x980
@@ -239,7 +260,8 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
             return Registered::Taken(true);
         }
     }
-    let candidate = c.allocates
+    let candidate = mirror == 0
+        && c.allocates
         && take_bind(class_bind(&c))
         && c.mem_flags & 3 <= 1
         && c.mem_flags & 0x1F80 != 0x980
@@ -1561,5 +1583,19 @@ pub(crate) mod check {
             CHANGED.load(Relaxed),
             UNREADABLE.load(Relaxed),
         );
+    }
+}
+
+#[cfg(test)]
+mod mirror_mode_tests {
+    use super::mirror_mode_for;
+
+    #[test]
+    fn write_combined_heap_mirror_modes_are_explicit() {
+        assert_eq!(mirror_mode_for(None), 0);
+        assert_eq!(mirror_mode_for(Some("0")), 0);
+        assert_eq!(mirror_mode_for(Some("1")), 1);
+        assert_eq!(mirror_mode_for(Some(" all ")), 2);
+        assert_eq!(mirror_mode_for(Some("invalid")), 0);
     }
 }
