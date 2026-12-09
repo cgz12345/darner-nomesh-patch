@@ -1522,7 +1522,7 @@ index 545b1ee..4c42851 100644
  /// is in a shader-visible heap.
  fn mirror(handle: u64, by: host::By) {
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index 872bf04..7b67178 100644
+index 872bf04..14ba211 100644
 --- a/crates/larp-gpu/src/draw.rs
 +++ b/crates/larp-gpu/src/draw.rs
 @@ -400,6 +400,9 @@ pub(crate) struct State {
@@ -2165,7 +2165,7 @@ index 872bf04..7b67178 100644
          #[cfg(feature = "diagnostics")]
          self.trace("mesh", x, 0);
          let ran = self.prepare_for(list, false, true)
-@@ -5089,6 +5346,719 @@ impl State {
+@@ -5089,6 +5346,722 @@ impl State {
          }
      }
  
@@ -2524,6 +2524,7 @@ index 872bf04..7b67178 100644
 +                    gfx_srv_param: emu.gfx_srv_param,
 +                    gfx_bindings,
 +                    pre_om: Vec::new(),
++                    dred_label: crate::host::dred_on().then(|| p.name.clone()),
 +                });
 +            } else {
 +                let mut base = 0u32;
@@ -2550,6 +2551,7 @@ index 872bf04..7b67178 100644
 +                        gfx_srv_param: emu.gfx_srv_param,
 +                        gfx_bindings: gfx_bindings.clone(),
 +                        pre_om: Vec::new(),
++                        dred_label: crate::host::dred_on().then(|| p.name.clone()),
 +                    });
 +                    base += count;
 +                }
@@ -2713,6 +2715,7 @@ index 872bf04..7b67178 100644
 +                gfx_srv_param: emu.gfx_srv_param,
 +                gfx_bindings,
 +                pre_om: Vec::new(),
++                dred_label: crate::host::dred_on().then(|| p.name.clone()),
 +            });
 +            crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
 +            DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -2885,7 +2888,7 @@ index 872bf04..7b67178 100644
      fn roots_ref(&self, compute: bool) -> &Vec<Root> {
          if compute {
              &self.compute
-@@ -6471,6 +7441,8 @@ impl State {
+@@ -6471,6 +7444,8 @@ impl State {
          }
      }
  
@@ -2894,7 +2897,7 @@ index 872bf04..7b67178 100644
      /// A title draw on `list`, recorded on the host if `ran`: the title's
      /// occlusion queries open there note it (`crate::query::drawn`), with
      /// the host pipeline's depth, stencil and blend state and the targets
-@@ -6770,6 +7742,8 @@ impl State {
+@@ -6770,6 +7745,8 @@ impl State {
              dropped(self.pipeline);
          }
      }
@@ -2903,7 +2906,7 @@ index 872bf04..7b67178 100644
  }
  
  impl State {
-@@ -6857,6 +7831,19 @@ impl State {
+@@ -6857,6 +7834,19 @@ impl State {
              },
              None => None,
          };
@@ -2923,7 +2926,7 @@ index 872bf04..7b67178 100644
          let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
              .then(|| host_signature(kind, stride))
              .flatten()
-@@ -6994,6 +7981,14 @@ impl State {
+@@ -6994,6 +7984,14 @@ impl State {
          self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
          if kind == DISPATCH {
              DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -3693,10 +3696,10 @@ index 9a021f8..74334df 100644
      }
 diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..6071010
+index 0000000..d0e2ffd
 --- /dev/null
 +++ b/crates/larp-gpu/src/mesh_emu.rs
-@@ -0,0 +1,1907 @@
+@@ -0,0 +1,1980 @@
 +﻿//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`larp_shader::emit::MeshEmu`).
 +//!
@@ -4011,6 +4014,19 @@ index 0000000..6071010
 +    pub(crate) gfx_srv_param: u32,
 +    pub(crate) gfx_bindings: GfxBindings,
 +    pub(crate) pre_om: Vec<OmChange>,
++    /// Pipeline name recorded only when `LARP_D3D12_DRED=1` (`None` during normal play).
++    pub(crate) dred_label: Option<String>,
++}
++
++#[inline]
++fn note_dred(list: &crate::host::HostList, what: impl FnOnce() -> String) {
++    if !crate::host::dred_on() {
++        return;
++    }
++    #[cfg(not(feature = "diagnostics"))]
++    list.note_program(what);
++    #[cfg(feature = "diagnostics")]
++    list.note_op(what);
 +}
 +
 +/// Returns whether 3-phase emulated mesh batching is enabled (default: on).
@@ -4161,6 +4177,15 @@ index 0000000..6071010
 +                    continue;
 +                }
 +                let slot = bufs.slot(item.slot_index);
++                note_dred(list, || {
++                    format!(
++                        "mesh_emu prep_fast slot={} args={:#x}+{} {}",
++                        item.slot_index,
++                        item.args_base,
++                        item.args_off,
++                        item.dred_label.as_deref().unwrap_or("")
++                    )
++                });
 +                let fast_consts: [u32; 4] = [item.cap, item.max_primitives, item.args_off, 0];
 +                l.SetComputeRoot32BitConstants(0, 4, fast_consts.as_ptr().cast(), 0);
 +                l.SetComputeRootShaderResourceView(1, item.args_base);
@@ -4235,8 +4260,26 @@ index 0000000..6071010
 +                l.SetComputeRootShaderResourceView(map_param, bufs.dummy_srv_va);
 +            }
 +            if item.direct_groups != 0 {
++                note_dred(list, || {
++                    format!(
++                        "mesh_emu cs direct slot={} out={:#x} g={} {}",
++                        item.slot_index,
++                        slot.output_va,
++                        item.direct_groups,
++                        item.dred_label.as_deref().unwrap_or("")
++                    )
++                });
 +                l.Dispatch(item.direct_groups, 1, 1);
 +            } else {
++                note_dred(list, || {
++                    format!(
++                        "mesh_emu cs indirect slot={} out={:#x} ind={:#x} {}",
++                        item.slot_index,
++                        slot.output_va,
++                        slot.indirect_va,
++                        item.dred_label.as_deref().unwrap_or("")
++                    )
++                });
 +                l.ExecuteIndirect(
 +                    &bufs.dispatch_sig,
 +                    1,
@@ -4359,6 +4402,15 @@ index 0000000..6071010
 +            }
 +            l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, slot.output_va);
 +            if use_compact {
++                note_dred(list, || {
++                    format!(
++                        "mesh_emu draw compact slot={} out={:#x} comp={:#x} {}",
++                        item.slot_index,
++                        slot.output_va,
++                        slot.compact_va,
++                        item.dred_label.as_deref().unwrap_or("")
++                    )
++                });
 +                let ibv = D3D12_INDEX_BUFFER_VIEW {
 +                    BufferLocation: slot.compact_va + COMPACT_IB_OFFSET,
 +                    SizeInBytes: ib_bytes,
@@ -4374,8 +4426,25 @@ index 0000000..6071010
 +                    0,
 +                );
 +            } else if item.direct_groups != 0 {
++                note_dred(list, || {
++                    format!(
++                        "mesh_emu draw direct slot={} out={:#x} {}",
++                        item.slot_index,
++                        slot.output_va,
++                        item.dred_label.as_deref().unwrap_or("")
++                    )
++                });
 +                l.DrawInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0);
 +            } else {
++                note_dred(list, || {
++                    format!(
++                        "mesh_emu draw indirect slot={} out={:#x} ind={:#x} {}",
++                        item.slot_index,
++                        slot.output_va,
++                        slot.indirect_va,
++                        item.dred_label.as_deref().unwrap_or("")
++                    )
++                });
 +                l.ExecuteIndirect(
 +                    &bufs.draw_sig,
 +                    1,
@@ -4786,12 +4855,19 @@ index 0000000..6071010
 +    let draw_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?;
 +    let draw_indexed_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)?;
 +
++    let out_va_min = slots.iter().map(|s| s.output_va).min().unwrap_or(0);
++    let out_va_max = slots
++        .iter()
++        .map(|s| s.output_va.saturating_add(output_bytes))
++        .max()
++        .unwrap_or(0);
 +    tracing::info!(
 +        output_mb = output_bytes >> 20,
 +        compact_kb = compact_size >> 10,
 +        ring = RING,
 +        max_group_cap = MAX_GROUP_CAP,
 +        compact = compact_enabled(),
++        out_va_range = format_args!("{out_va_min:#x}..{out_va_max:#x}"),
 +        "mesh emulation runtime buffers ready"
 +    );
 +
