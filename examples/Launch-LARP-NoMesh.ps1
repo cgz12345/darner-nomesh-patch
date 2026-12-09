@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Ready-to-run interactive launcher for LARP No-Mesh Edition (Volta / Pascal / RDNA 1).
     - Double-click `Play-LARP-NoMesh.cmd` (or run this script directly): on first run,
@@ -24,6 +24,7 @@ param(
     [string]$ShadowMode = '',
     [ValidateSet('auto', 'xbox', 'ps', 'keys')]
     [string]$Prompts = '',
+    [string]$Resolution = '',
     [int]$StreamBudget = 0,
     [switch]$DebugDred,
     [switch]$Reconfigure
@@ -112,10 +113,12 @@ if (-not $resolvedGame) {
 
     if ($StreamBudget -le 0) {
         Write-Host ""
-        Write-Host "Do you have a 6 GB VRAM GPU (e.g. RX 5600 XT / GTX 1060 6 GB)?" -ForegroundColor Yellow
-        Write-Host "  Enabling --stream-budget 3000 prevents infinite loading screens on 6 GB cards."
-        $vChoice = (Read-Host "Enable 6 GB VRAM budget (--stream-budget 3000)? (y/N)").Trim().ToLowerInvariant()
-        if ($vChoice -eq 'y' -or $vChoice -eq 'yes') {
+        Write-Host "Optional VRAM streaming budget (MB) — prevents infinite loading on 6 GB cards:" -ForegroundColor Yellow
+        Write-Host "  Enter 3000 for 6 GB GPUs (RX 5600 XT / GTX 1060 6 GB), or any custom MB (e.g. 4500), or press Enter for auto."
+        $vChoice = (Read-Host "Stream budget MB [Enter = auto]").Trim()
+        if ($vChoice -match '^\d+$' -and [int]$vChoice -gt 0) {
+            $StreamBudget = [int]$vChoice
+        } elseif ($vChoice -eq 'y' -or $vChoice -eq 'yes') {
             $StreamBudget = 3000
         }
     }
@@ -125,6 +128,7 @@ if (-not $resolvedGame) {
     $cfgObj = [ordered]@{
         gameExe      = $resolvedGame
         shadowMode   = $ShadowMode
+        resolution   = $Resolution
         streamBudget = $StreamBudget
         prompts      = $Prompts
         console      = $Console
@@ -132,11 +136,12 @@ if (-not $resolvedGame) {
     $cfgObj | ConvertTo-Json | Set-Content -Path $configPath -Encoding UTF8
     Write-Host ""
     Write-Host "Saved settings to: $configPath" -ForegroundColor Green
-    Write-Host "(Delete that file or run with -Reconfigure anytime to change settings.)" -ForegroundColor Gray
+    Write-Host "(You can edit resolution/streamBudget anytime in that JSON file, or run with -Reconfigure.)" -ForegroundColor Gray
     Write-Host ""
 } else {
     if (-not $ShadowMode) { $ShadowMode = if ($saved -and $saved.shadowMode) { [string]$saved.shadowMode } else { 'far' } }
     if (-not $Prompts)    { $Prompts    = if ($saved -and $saved.prompts)    { [string]$saved.prompts }    else { 'auto' } }
+    if (-not $Resolution -and $saved -and $saved.resolution) { $Resolution = [string]$saved.resolution }
     if ($StreamBudget -le 0 -and $saved -and $saved.streamBudget) { $StreamBudget = [int]$saved.streamBudget }
 }
 
@@ -161,6 +166,7 @@ $fsrDir = Join-Path $larpDir 'fidelityfx'
 if (Test-Path $fsrDir) { $env:LARP_FSR_PATH = $fsrDir }
 
 if ($Adapter) { $env:LARP_ADAPTER = $Adapter }
+if ($Resolution) { $env:LARP_RESOLUTION = $Resolution }
 $env:LARP_MESH_EMULATION = '1'
 $env:LARP_NO_BARYCENTRICS = '1'
 $env:LARP_ALLOW_NO_RT = '1'
@@ -192,20 +198,33 @@ if ($StreamBudget -gt 0) {
 }
 $argList += $resolvedGame
 
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$logPrefix = if ($DebugDred) { 'dred' } else { 'larp' }
+$logFile = Join-Path $logsDir "$logPrefix-$stamp.log"
+
 Write-Host "============================================================" -ForegroundColor Cyan
 Write-Host "  Launching LARP No-Mesh Edition" -ForegroundColor Cyan
 Write-Host "  Game    : $resolvedGame"
 Write-Host "  Saves   : $dataDir"
 Write-Host "  Cache   : $cacheDir"
+Write-Host "  Log     : $logFile"
 Write-Host "  Shadows : $ShadowMode | Console: $Console | StreamBudget: $(if ($StreamBudget -gt 0) { "$StreamBudget MB" } else { 'auto' })"
 Write-Host "  Keys    : F10=Settings, F9=FPS Overlay, F7=First-Person"
 Write-Host "============================================================" -ForegroundColor Cyan
 
-if ($DebugDred) {
-    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-    $logFile = Join-Path $logsDir "dred-$stamp.log"
-    Write-Host "[DEBUG/DRED] Saving diagnostic log to: $logFile" -ForegroundColor Yellow
-    & $LarpExe @argList 2>&1 | Tee-Object -FilePath $logFile
-} else {
-    & $LarpExe @argList
+# Always record stderr/stdout to logs\ so crashes never leave an empty logs folder (#13)
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+& $LarpExe @argList 2>&1 | Tee-Object -FilePath $logFile
+$exitCode = $LASTEXITCODE
+$ErrorActionPreference = $prevEap
+
+if ($exitCode -ne 0) {
+    Write-Host ""
+    Write-Host "[!] larp.exe exited with code $exitCode" -ForegroundColor Red
+    Write-Host "    Full log saved to: $logFile" -ForegroundColor Yellow
+    if (-not $DebugDred) {
+        Write-Host "    To capture a GPU crash DRED log, run: .\Play-LARP-NoMesh.cmd -DebugDred" -ForegroundColor Yellow
+    }
+    exit $exitCode
 }

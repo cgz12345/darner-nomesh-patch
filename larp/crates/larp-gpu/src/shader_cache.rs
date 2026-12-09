@@ -72,13 +72,16 @@ fn build() -> &'static [u8; 32] {
         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
         hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
         // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
+        // for them then), emulation/AMD workarounds, and the switches whose
+        // default differs under Wine (`LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`).
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
             if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
             u8::from(larp_shader::emit::no_barycentrics()),
             u8::from(larp_shader::emit::heap_first_lane_enabled()),
             u8::from(larp_shader::emit::sites::missed()),
+            u8::from(larp_shader::emit::loop_exit()),
+            u8::from(larp_shader::emit::join_edges()),
         ]);
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).

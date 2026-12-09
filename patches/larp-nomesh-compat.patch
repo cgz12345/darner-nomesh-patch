@@ -6311,7 +6311,7 @@ index b7991cd..368dff9 100644
      let _zone = larp_tracy::zone!("ray tracing: set-up");
      let host = host()?;
 diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
-index 5d1d424..06abd69 100644
+index 5d1d424..e322ced 100644
 --- a/crates/larp-gpu/src/shader_cache.rs
 +++ b/crates/larp-gpu/src/shader_cache.rs
 @@ -18,7 +18,7 @@ use std::sync::OnceLock;
@@ -6323,22 +6323,27 @@ index 5d1d424..06abd69 100644
  use larp_shader::resource::RootIndexedView;
  use larp_shader::{HwStage, RootType};
  
-@@ -73,7 +73,13 @@ fn build() -> &'static [u8; 32] {
+@@ -72,8 +72,17 @@ fn build() -> &'static [u8; 32] {
+         hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
          hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
          // And whether the host runs waves of 32 (wave64 programs are made
-         // for them then): known once the host is made, as it is now.
+-        // for them then): known once the host is made, as it is now.
 -        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
++        // for them then), emulation/AMD workarounds, and the switches whose
++        // default differs under Wine (`LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`).
 +        hash.update(&[
 +            u8::from(larp_shader::emit::host_uses_wave32()),
 +            if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
 +            u8::from(larp_shader::emit::no_barycentrics()),
 +            u8::from(larp_shader::emit::heap_first_lane_enabled()),
 +            u8::from(larp_shader::emit::sites::missed()),
++            u8::from(larp_shader::emit::loop_exit()),
++            u8::from(larp_shader::emit::join_edges()),
 +        ]);
          // And whether the host is NVIDIA's, whose graphics stages read user
          // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
          hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-@@ -88,6 +94,14 @@ fn build() -> &'static [u8; 32] {
+@@ -88,6 +97,14 @@ fn build() -> &'static [u8; 32] {
              }
              hash.update(&[0]);
          }
@@ -6353,7 +6358,7 @@ index 5d1d424..06abd69 100644
          // And which clean-up passes ran over the translated code.
          hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
          *hash.finalize().as_bytes()
-@@ -318,6 +332,42 @@ fn encode(s: &HostShader) -> Vec<u8> {
+@@ -318,6 +335,42 @@ fn encode(s: &HostShader) -> Vec<u8> {
          word(&mut out, u32::from(slot));
          word(&mut out, entry);
      }
@@ -6396,7 +6401,7 @@ index 5d1d424..06abd69 100644
      out
  }
  
-@@ -403,6 +453,59 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+@@ -403,6 +456,59 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
      for _ in 0..n {
          slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
      }
@@ -6456,7 +6461,7 @@ index 5d1d424..06abd69 100644
      r.0.is_empty().then_some(HostShader {
          stage,
          dxil,
-@@ -418,6 +521,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+@@ -418,6 +524,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
          lds_meetings,
          constant_reads,
          slot_views,
@@ -6529,6 +6534,142 @@ index 1d222b2..38c93ec 100644
          (0x76, menu::FIRST_PERSON),
          (0x26, menu::UP),
          (0x28, menu::DOWN),
+diff --git a/crates/larp-shader/src/emit/bitcode.rs b/crates/larp-shader/src/emit/bitcode.rs
+index 8e3fc0f..bb0f37f 100644
+--- a/crates/larp-shader/src/emit/bitcode.rs
++++ b/crates/larp-shader/src/emit/bitcode.rs
+@@ -725,6 +725,81 @@ impl Module {
+         live
+     }
+ 
++    /// The blocks block `b` branches to.
++    fn successors(&self, b: usize) -> Succs {
++        successors(self.blocks[b].term)
++    }
++
++    /// `LARP_JOIN_EDGES` (on by default on Windows, `super::join_edges`): a block with no phi
++    /// and no instruction that only jumps on (the lowering gives every forward edge into a
++    /// join a block of its own, for what it computes on that edge, and most stay empty) is
++    /// left out: the block before it goes straight on and the target's phis name that block.
++    /// A loop whose exits all lead to one join then has one exit block, as DXC's code has, not
++    /// one empty block per exit, which the AMD compiler joined behind per-lane flags. Not
++    /// where the block before already reaches the target (its two sides would be one block
++    /// with two values), nor for the entry. Exact: no instruction moves. A block left out
++    /// keeps no way in, so [`Self::write`] (blocks reached from the entry) leaves it out.
++    /// Ported from cool_fox 1e316adbe.
++    pub fn skip_empty_edges(&mut self) {
++        let n = self.blocks.len();
++        let reached = {
++            let mut seen = vec![false; n];
++            let mut stack = Vec::new();
++            if n > 0 {
++                seen[0] = true;
++                stack.push(0usize);
++            }
++            while let Some(b) = stack.pop() {
++                for &s in self.successors(b).iter() {
++                    if !seen[s] {
++                        seen[s] = true;
++                        stack.push(s);
++                    }
++                }
++            }
++            seen
++        };
++        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
++        for b in (0..n).filter(|&b| reached[b]) {
++            for &s in self.successors(b).iter() {
++                preds[s].push(b);
++            }
++        }
++        for t in 1..n {
++            if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
++                continue;
++            }
++            let Some(Term::Br(target)) = self.blocks[t].term else {
++                continue;
++            };
++            let [p] = preds[t][..] else { continue };
++            if target == t || p == t || self.successors(p).contains(&target) {
++                continue;
++            }
++            let to = |x: usize| if x == t { target } else { x };
++            self.blocks[p].term = match self.blocks[p].term {
++                Some(Term::Br(x)) => Some(Term::Br(to(x))),
++                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
++                other => other,
++            };
++            for &id in &self.blocks[target].phis {
++                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
++                    for (_, from) in incoming.iter_mut() {
++                        if *from == t {
++                            *from = p;
++                        }
++                    }
++                }
++            }
++            // (no way in: not written)
++            preds[t].clear();
++            if let Some(k) = preds[target].iter().position(|&q| q == t) {
++                preds[target][k] = p;
++            }
++            self.blocks[t].term = Some(Term::Ret);
++        }
++    }
++
+     /// Gives every loop one latch ([`Self::split_shared_latches`],
+     /// [`Self::unify_latches`]) and changes nothing else: no value is
+     /// rerouted or left undefined. dxil-spirv's structurizer (vkd3d-proton
+@@ -1540,4 +1615,49 @@ mod tests {
+         let bytes = m.write();
+         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+     }
++
++    #[test]
++    fn empty_edge_blocks_are_left_out() {
++        let mut m = Module::default();
++        let i32t = m.int(32);
++        let void = m.void();
++        let fty = m.func_ty(i32t, vec![i32t, i32t]);
++        let f = m.function("dx.op.synthetic", fty, Some(Attr::ReadNone), false);
++        let main_ty = m.func_ty(void, vec![]);
++        m.function("main", main_ty, None, true);
++        let (b0, e1, b2, e2, j, e3, k) = (
++            m.new_block(),
++            m.new_block(),
++            m.new_block(),
++            m.new_block(),
++            m.new_block(),
++            m.new_block(),
++            m.new_block(),
++        );
++        let (zero, one) = (m.i32(0), m.i32(1));
++        let c = m.cmp(b0, pred::EQ, zero, one);
++        m.terminate(b0, Term::CondBr(c, e1, b2));
++        m.terminate(e1, Term::Br(j));
++        let x = m.call(b2, f, vec![zero, one]);
++        m.terminate(b2, Term::Br(e2));
++        m.terminate(e2, Term::Br(j));
++        let p = m.phi(j, i32t);
++        m.set_phi(p, vec![(zero, e1), (x, e2)]);
++        // j also reaches k directly: its edge block on the other side stays
++        m.terminate(j, Term::CondBr(c, e3, k));
++        m.terminate(e3, Term::Br(k));
++        let q = m.phi(k, i32t);
++        m.set_phi(q, vec![(p, e3), (one, j)]);
++        let _ = m.call(k, f, vec![q, p]);
++        m.terminate(k, Term::Ret);
++        m.skip_empty_edges();
++        assert!(matches!(m.blocks[b0].term, Some(Term::CondBr(_, t, f)) if t == j && f == b2));
++        assert!(matches!(m.blocks[b2].term, Some(Term::Br(t)) if t == j));
++        let V::Inst(pi) = p else { unreachable!() };
++        let Op::Phi(inc) = &m.insts[pi as usize].op else { panic!() };
++        assert_eq!(inc.iter().map(|&(_, b)| b).collect::<Vec<_>>(), [b0, b2]);
++        assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
++        assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
++        let _ = m.write();
++    }
+ }
 diff --git a/crates/larp-shader/src/emit/buffer_tests.rs b/crates/larp-shader/src/emit/buffer_tests.rs
 index 2c50051..03755f9 100644
 --- a/crates/larp-shader/src/emit/buffer_tests.rs
@@ -6553,7 +6694,7 @@ index b56d83a..e94760b 100644
      }
  }
 diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
-index 9f2d797..597272b 100644
+index 9f2d797..b326157 100644
 --- a/crates/larp-shader/src/emit/lower.rs
 +++ b/crates/larp-shader/src/emit/lower.rs
 @@ -84,6 +84,8 @@ pub(crate) struct Lowered {
@@ -6613,7 +6754,18 @@ index 9f2d797..597272b 100644
      bad: &'a HashMap<Value, Why>,
      lane_fail: HashMap<Value, Why>,
      vals: HashMap<Value, Val>,
-@@ -2286,6 +2326,19 @@ thread_local! {
+@@ -685,6 +725,10 @@ struct Lower<'a> {
+     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
+     /// IR block, and its incoming (value, DXIL block) pairs.
+     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
++    /// `LARP_LOOP_EXIT` ([`super::loop_exit`]): latches (IR blocks that only jump back to a
++    /// counted header) whose one predecessor counted the iteration and folded the limit into
++    /// its own exit branch ([`Self::folded_latch`]), with the count they carry back.
++    latch_next: HashMap<usize, V>,
+     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
+     abort: Option<usize>,
+     /// What is overridden for this one program ([`super::by_hash`]).
+@@ -2286,6 +2330,19 @@ thread_local! {
      pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
  }
  
@@ -6633,7 +6785,7 @@ index 9f2d797..597272b 100644
  /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
  static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
  
-@@ -2330,6 +2383,39 @@ fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
+@@ -2330,6 +2387,39 @@ fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
      nvidia && stage != HwStage::Cs
  }
  
@@ -6673,7 +6825,7 @@ index 9f2d797..597272b 100644
  /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
  /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
  pub fn set_host_max_wave(lanes: u32) {
-@@ -2480,6 +2566,10 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
+@@ -2480,6 +2570,10 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
      r
  }
  
@@ -6684,7 +6836,39 @@ index 9f2d797..597272b 100644
  /// Whether an instruction of this name samples with implicit derivatives, which the console
  /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
  fn implicit_derivatives(name: &str) -> bool {
-@@ -2757,6 +2847,9 @@ impl<'a> Lower<'a> {
+@@ -2525,7 +2619,30 @@ pub fn host_uses_wave32() -> bool {
+     if let Some(wave32) = TEST_HOST_WAVE32.get() {
+         return wave32;
+     }
+-    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
++    FORCED_WAVE32.get() || HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 32
++}
++
++thread_local! {
++    /// See [`with_forced_wave32`].
++    static FORCED_WAVE32: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++
++/// Whether the host runs waves of 64 lanes as its widest, and so (AMD RDNA) waves of 32
++/// too: a program may then also be translated with the forms for 32 lanes
++/// ([`with_forced_wave32`]).
++pub(super) fn host_runs_wave64() -> bool {
++    HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed) == 64
++}
++
++/// Runs `f` (one program's translation) with the forms for a host of 32-lane waves, on a
++/// host whose widest waves are 64 lanes: for a program that does not translate for 64
++/// lanes. What it makes declares its wave size (`WaveSize(32)`, or 64 where it still needs
++/// them), which such a host takes either way.
++pub(super) fn with_forced_wave32<R>(f: impl FnOnce() -> R) -> R {
++    let was = FORCED_WAVE32.replace(true);
++    let r = f();
++    FORCED_WAVE32.set(was);
++    r
+ }
+ 
+ pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
+@@ -2757,6 +2874,9 @@ impl<'a> Lower<'a> {
          let p = x.p;
          let mut s = Shader::new(x.native.stage == HwStage::Ps);
          s.inputs = x.inputs.clone();
@@ -6694,7 +6878,40 @@ index 9f2d797..597272b 100644
          s.outputs = x.outputs.clone();
          let quad_mask = s.pixel && QUAD_MASK.get();
          if quad_mask && !s.inputs.iter().any(|e| e.kind == 3) {
-@@ -2969,15 +3062,49 @@ impl<'a> Lower<'a> {
+@@ -2780,6 +2900,32 @@ impl<'a> Lower<'a> {
+         }
+         s.ordered_views = super::by_hash::current_lowering().ordered_views;
+         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
++        let writes_uavs = insts().any(|i| {
++            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
++                && (i.name().contains("store") || i.name().contains("atomic"))
++        });
++        // A compute program whose threads hand each other data through memory across its group
++        // barriers (writes and reads of views, `s_barrier`): mark its UAVs globally coherent.
++        // The console runs a group on one CU (shared vector cache); an AMD RDNA host runs it
++        // on a WGP (two CUs with separate caches), where a read after the barrier can observe
++        // stale bytes rewritten by the other CU (tearing NPC/Jason mouths in `0aa7934094794dbf`,
++        // #1119). Defaults on for AMD GPUs (`LARP_COHERENT_VIEWS=0` disables, `1` forces on).
++        let coherent_on = match std::env::var("LARP_COHERENT_VIEWS").ok().as_deref().map(str::trim) {
++            Some("1") => true,
++            Some("0") => false,
++            _ => host_is_amd(),
++        };
++        if matches!(x.native.stage, HwStage::Cs)
++            && writes_uavs
++            && insts().any(|i| i.name() == "s_barrier")
++            && insts().any(|i| {
++                matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
++                    && i.name().contains("load")
++            })
++            && coherent_on
++        {
++            s.coherent_views = true;
++        }
+         let mut console_lanes = false;
+         // LDS accesses get a group barrier each (a console wave split in two host waves)
+         let mut split_lds = false;
+@@ -2969,15 +3115,49 @@ impl<'a> Lower<'a> {
              }
          }
          let mut no_barrier = HashSet::new();
@@ -6750,7 +6967,15 @@ index 9f2d797..597272b 100644
              // Barriers order the lanes' LDS accesses; the console's
              // allocation request needs them too, but the host does not. One
              // lane sends that request, and what it dominates (the path for
-@@ -3152,6 +3279,7 @@ impl<'a> Lower<'a> {
+@@ -3127,6 +3307,7 @@ impl<'a> Lower<'a> {
+             section_out: HashSet::new(),
+             code_table: None,
+             counters: HashMap::new(),
++            latch_next: HashMap::new(),
+             abort: None,
+             rules: super::by_hash::current(),
+             meets: Vec::new(),
+@@ -3152,6 +3333,7 @@ impl<'a> Lower<'a> {
              ray_queries: HashMap::new(),
              user_zero: None,
              user_zero_loading: false,
@@ -6758,7 +6983,31 @@ index 9f2d797..597272b 100644
          }
      }
  
-@@ -3765,6 +3893,9 @@ impl<'a> Lower<'a> {
+@@ -3641,6 +3823,23 @@ impl<'a> Lower<'a> {
+         Ok(if high { r_hi } else { r_lo })
+     }
+ 
++    /// A store through the typed UAV handle `h` that writes nothing (to the last index there
++    /// is, past every view: the host drops it), so the handle counts as written as well as
++    /// read. dxil-spirv declares a heap UAV handle only read as a view of its own marked
++    /// NonWritable, and Mesa then takes its loads as free to reorder and cache: RADV leaves
++    /// them in the CU's cache across a group barrier, and they miss what the group's waves on
++    /// the WGP's other CU wrote through the handles that store (`Shader::coherent_views`).
++    fn written_too(&mut self, c: usize, h: V, float: bool) {
++        let iu = self.s.m.undef(self.s.t.i32);
++        let past = self.s.m.i32(u32::MAX);
++        let zero = self.s.m.i32(0);
++        let zero = if float { self.as_float(zero) } else { zero };
++        let mask = self.s.m.i8(0xF);
++        let void = self.s.t.void;
++        let name = if float { "bufferStore.f32" } else { "bufferStore.i32" };
++        self.s.op(c, name, Attr::NoUnwind, void, 69, &[h, past, iu, zero, zero, zero, zero, mask]);
++    }
++
+     /// The sum of two 16-bit floats (the low halves of `a` and `b`) as the console's
+     /// `v_add_f16` gives it: added in f32 and rounded to 16 bits as MODE says there
+     /// ([`Self::f16_narrow`]).
+@@ -3765,6 +3964,9 @@ impl<'a> Lower<'a> {
          }
          self.cur = self.s.entry;
          self.find_sections();
@@ -6768,7 +7017,7 @@ index 9f2d797..597272b 100644
          self.inputs()?;
          if self.s.pixel && QUAD_MASK.get() {
              let position = self.s.inputs.iter().position(|e| e.kind == 3).expect("declared in `Lower::new`");
-@@ -3775,6 +3906,11 @@ impl<'a> Lower<'a> {
+@@ -3775,6 +3977,11 @@ impl<'a> Lower<'a> {
          if let Some(mesh) = self.s.mesh {
              self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
              self.block[order[0]] = Some(self.cur);
@@ -6780,7 +7029,7 @@ index 9f2d797..597272b 100644
          }
          for &b in &order {
              self.cur = self.block[b].expect("reachable");
-@@ -3880,6 +4016,34 @@ impl<'a> Lower<'a> {
+@@ -3880,6 +4087,34 @@ impl<'a> Lower<'a> {
              .collect();
          #[cfg(test)]
          let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
@@ -6815,7 +7064,7 @@ index 9f2d797..597272b 100644
          let dxil = {
              let _zone = larp_tracy::zone!("shader: write DXIL");
              self.s.finish()
-@@ -3890,6 +4054,7 @@ impl<'a> Lower<'a> {
+@@ -3890,6 +4125,7 @@ impl<'a> Lower<'a> {
              #[cfg(test)]
              user_rows,
              wave_size,
@@ -6823,7 +7072,7 @@ index 9f2d797..597272b 100644
              cmp_samplers,
              root_cbvs,
              root_srvs,
-@@ -3982,6 +4147,57 @@ impl<'a> Lower<'a> {
+@@ -3982,6 +4218,57 @@ impl<'a> Lower<'a> {
              }
              Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
              Input::MeshGroup => {
@@ -6881,7 +7130,7 @@ index 9f2d797..597272b 100644
                  let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
                      unreachable!()
                  };
-@@ -4185,6 +4401,9 @@ impl<'a> Lower<'a> {
+@@ -4185,6 +4472,9 @@ impl<'a> Lower<'a> {
      /// shortcut: triangles only; on lines and points the console's i and j
      /// are not checked against the host's weights.
      fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
@@ -6891,7 +7140,7 @@ index 9f2d797..597272b 100644
          let Some(mode) = interp_mode(kind) else {
              return Val::Missing("pull-model barycentrics");
          };
-@@ -6400,7 +6619,7 @@ impl<'a> Lower<'a> {
+@@ -6400,7 +6690,7 @@ impl<'a> Lower<'a> {
      /// the console's wave size (lanes are thread ids in group order there).
      /// Pixel lanes match only within a quad.
      fn cross_lane(&mut self, quad: bool) -> Result<(), Why> {
@@ -6900,7 +7149,7 @@ index 9f2d797..597272b 100644
              // shortcut: no wave size for mesh shaders in SM 6.6, so host
              // lanes cannot follow the console's; emulate through group-shared
              // memory if mesh programs turn out to need these.
-@@ -6486,6 +6705,116 @@ impl<'a> Lower<'a> {
+@@ -6486,6 +6776,116 @@ impl<'a> Lower<'a> {
          })
      }
  
@@ -7017,7 +7266,7 @@ index 9f2d797..597272b 100644
      /// Mesh: the counts and the primitives no lane exports. The console's
      /// counts come from one lane's allocation request, which DXIL cannot
      /// express (one call, dominating every output write).
-@@ -6583,7 +6912,7 @@ impl<'a> Lower<'a> {
+@@ -6583,7 +6983,7 @@ impl<'a> Lower<'a> {
      }
  
      fn lane_index(&mut self) -> V {
@@ -7026,7 +7275,7 @@ index 9f2d797..597272b 100644
              // The console's lane: mesh code reads no other lanes, so host
              // waves need not match the console's.
              let f = self.mesh_thread();
-@@ -7073,7 +7402,7 @@ impl<'a> Lower<'a> {
+@@ -7073,7 +7473,7 @@ impl<'a> Lower<'a> {
              let quad = quad_swizzle(offset);
              // Mesh: host quads are threads 4n..4n+3 of a 1D group, as the
              // console's, so quad-local swizzles read through quad operations.
@@ -7035,7 +7284,7 @@ index 9f2d797..597272b 100644
              if !mesh_quad {
                  self.cross_lane(quad)?;
              }
-@@ -10333,7 +10662,7 @@ impl<'a> Lower<'a> {
+@@ -10333,7 +10733,7 @@ impl<'a> Lower<'a> {
          let x = self.i32_of(inst.read(Reg::V(reg)).ok_or("a DPP operand")?)?;
          // Quad permutations and DPP8 stay in groups the pixel layout shares.
          let quad = matches!(dpp, Dpp::Row { ctrl: 0..=0xFF, .. });
@@ -7044,7 +7293,7 @@ index 9f2d797..597272b 100644
          if !mesh_quad {
              self.cross_lane(quad)?;
          }
-@@ -12465,7 +12794,7 @@ impl<'a> Lower<'a> {
+@@ -12465,7 +12865,7 @@ impl<'a> Lower<'a> {
                          return Err("v_mbcnt of a mask that is no ballot (console lane layout)");
                      }
                      self.s.flags |= flags::WAVE_OPS;
@@ -7053,7 +7302,7 @@ index 9f2d797..597272b 100644
                      self.cross_lane(false)?;
                  }
                  let mut lane = self.console_lane();
-@@ -12919,8 +13248,10 @@ impl<'a> Lower<'a> {
+@@ -12919,8 +13319,10 @@ impl<'a> Lower<'a> {
          let (id, col) = self
              .find_input(row, ch)
              .ok_or("an input the signature lacks")?;
@@ -7064,7 +7313,7 @@ index 9f2d797..597272b 100644
              Eval::Weights { .. } => 1,
          };
          let e = &mut self.s.inputs[id];
-@@ -12953,6 +13284,12 @@ impl<'a> Lower<'a> {
+@@ -12953,6 +13355,12 @@ impl<'a> Lower<'a> {
      /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
      /// of a constant input element's channel, as a float.
      fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
@@ -7077,7 +7326,7 @@ index 9f2d797..597272b 100644
          let e = &mut self.s.inputs[id];
          e.usage |= 1 << col;
          let int = e.comp != 9;
-@@ -13492,7 +13829,7 @@ impl<'a> Lower<'a> {
+@@ -13492,7 +13900,7 @@ impl<'a> Lower<'a> {
                  // of the coordinates the host's sampler takes (a cube's direction, not the array
                  // layer). A bias scales both gradients by 2^bias: the level they select is the
                  // one the bias moves to, and their ratio (anisotropy) is kept.
@@ -7086,7 +7335,36 @@ index 9f2d797..597272b 100644
                      self.cross_lane(false)?;
                      let bias = if op == 61 { Some(read_bias(self)?) } else { None };
                      let mut lanes: [Vec<V>; 3] = Default::default();
-@@ -14521,7 +14858,7 @@ impl<'a> Lower<'a> {
+@@ -14432,17 +14840,25 @@ impl<'a> Lower<'a> {
+                 let h = self.handle(site, src, false, (10 | u, kind))?;
+                 let i32t = self.s.t.i32;
+                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+-                self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu])
++                let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
++                if uav && self.s.coherent_views {
++                    self.written_too(c, h, false);
++                }
++                r
+             } else {
+                 let h = self.handle(site, src, false, (10 | u, 0x409))?;
+-                self.s.op(
++                let r = self.s.op(
+                     c,
+                     "bufferLoad.f32",
+                     Attr::ReadOnly,
+                     self.s.t.res_ret,
+                     68,
+                     &[h, index, iu],
+-                )
++                );
++                if uav && self.s.coherent_views {
++                    self.written_too(c, h, true);
++                }
++                r
+             }
+         } else {
+             let mask = self.s.m.i8((1u8 << count) - 1);
+@@ -14521,7 +14937,7 @@ impl<'a> Lower<'a> {
              return Err("a compressed export");
          }
          let guard = self.guard(b, i)?;
@@ -7095,7 +7373,7 @@ index 9f2d797..597272b 100644
          let c = self.cur;
          if let Some(g) = guard
              && !mesh
-@@ -14545,6 +14882,9 @@ impl<'a> Lower<'a> {
+@@ -14545,6 +14961,9 @@ impl<'a> Lower<'a> {
                  .op(c, "discard", Attr::NoUnwind, self.s.t.void, 82, &[kill]);
          }
          if mesh && e.target == Target::Primitive {
@@ -7105,7 +7383,7 @@ index 9f2d797..597272b 100644
              return self.emit_indices(e, guard);
          }
          let param_row = |usage: Usage, row: u8| match usage {
-@@ -14557,10 +14897,11 @@ impl<'a> Lower<'a> {
+@@ -14557,10 +14976,11 @@ impl<'a> Lower<'a> {
          // outputs are elements of `prims`.
          let mut stores = Vec::new();
          let primitive = matches!(e.target, Target::PrimitiveParam { .. });
@@ -7121,7 +7399,7 @@ index 9f2d797..597272b 100644
          };
          let by_kind = |kind: u8| outputs.iter().position(|o| o.kind == kind);
          // 16-bit vertex outputs: the halves each dword carries, as (output
-@@ -14663,7 +15004,13 @@ impl<'a> Lower<'a> {
+@@ -14663,7 +15083,13 @@ impl<'a> Lower<'a> {
              }
          }
          fn elements<'l>(l: &'l mut Lower, primitive: bool) -> &'l mut Vec<SigElement> {
@@ -7136,7 +7414,7 @@ index 9f2d797..597272b 100644
                  &mut l.s.prims
              } else {
                  &mut l.s.outputs
-@@ -14675,6 +15022,9 @@ impl<'a> Lower<'a> {
+@@ -14675,6 +15101,9 @@ impl<'a> Lower<'a> {
          {
              return Err("a 16-bit output the stage data does not mark");
          }
@@ -7146,7 +7424,7 @@ index 9f2d797..597272b 100644
          // A mesh lane writes its own vertex or primitive, where it exports.
          let at = if mesh {
              let flat = self.mesh_thread();
-@@ -14813,6 +15163,180 @@ impl<'a> Lower<'a> {
+@@ -14813,6 +15242,180 @@ impl<'a> Lower<'a> {
          Ok(())
      }
  
@@ -7327,7 +7605,7 @@ index 9f2d797..597272b 100644
      /// The per-vertex arbitrary row no mesh output entry names but one
      /// (the 2020 compiler's zeroed entry).
      fn unnamed_row(&self) -> Option<u8> {
-@@ -14824,9 +15348,11 @@ impl<'a> Lower<'a> {
+@@ -14824,9 +15427,11 @@ impl<'a> Lower<'a> {
                  .iter()
                  .any(|o| o.param & 0x80 == 0 && o.usage != Usage::Other(0) && u32::from(o.row) == r)
          };
@@ -7342,7 +7620,137 @@ index 9f2d797..597272b 100644
              .iter()
              .filter(|o| o.kind == 0)
              .filter_map(|o| o.row)
-@@ -15019,7 +15545,7 @@ impl<'a> Lower<'a> {
+@@ -14844,6 +15449,13 @@ impl<'a> Lower<'a> {
+             .last()
+             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
+         let term = match self.x.st.exits[b] {
++            LaneExit::Jump(t) if self.latch_next.contains_key(&b) => {
++                // (`LARP_LOOP_EXIT`: counted and limited by the branch that led here)
++                let next = self.latch_next[&b];
++                let c = self.cur;
++                self.counters.get_mut(&t).expect("header").1.push((next, c));
++                Term::Br(self.block[t].expect("reachable"))
++            }
+             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
+                 let ok = self.count_iteration(t, pred::IULT);
+                 let abort = self.abort_block();
+@@ -14944,7 +15556,28 @@ impl<'a> Lower<'a> {
+                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
+                 // (No `xor` of a compare: a loop exit testing one hung the
+                 // AMD driver.)
+-                let cond = if back(self, taken) {
++                // (`LARP_LOOP_EXIT`: a latch of its own behind this branch is counted here,
++                // and the limit leaves through the branch's other side, the loop's exit)
++                let cond = if let Some(h) = self.folded_latch(b, taken, not_taken) {
++                    let (ok, next) = self.count_ahead(h, pred::IULT);
++                    if super::loop_report() {
++                        let over = self.over_limit(next);
++                        let no = self.s.m.bool(false);
++                        let stop = self.s.m.select(self.cur, cond, over, no);
++                        self.report_limit(h, stop);
++                    }
++                    self.latch_next.insert(taken, next);
++                    self.s.m.bin(self.cur, Bin::And, cond, ok)
++                } else if let Some(h) = self.folded_latch(b, not_taken, taken) {
++                    let (stop, next) = self.count_ahead(h, pred::IUGE);
++                    if super::loop_report() {
++                        let no = self.s.m.bool(false);
++                        let stopped = self.s.m.select(self.cur, cond, no, stop);
++                        self.report_limit(h, stopped);
++                    }
++                    self.latch_next.insert(not_taken, next);
++                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
++                } else if back(self, taken) {
+                     let ok = self.count_iteration(taken, pred::IULT);
+                     self.s.m.bin(self.cur, Bin::And, cond, ok)
+                 } else if back(self, not_taken) {
+@@ -15002,10 +15635,85 @@ impl<'a> Lower<'a> {
+     /// critical-edge block): the count goes up; the result compares it with
+     /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
+     fn count_iteration(&mut self, to: usize, p: u8) -> V {
++        let (over, next) = self.count_ahead(to, p);
++        if super::loop_report() {
++            let stop = if p == pred::IUGE { over } else { self.over_limit(next) };
++            self.report_limit(to, stop);
++        }
++        self.counters
++            .get_mut(&to)
++            .expect("header")
++            .1
++            .push((next, self.cur));
++        over
++    }
++
++    /// `LARP_LOOP_EXIT` ([`super::loop_exit`]): the loop header `latch` jumps back to, when IR
++    /// block `latch` is a latch whose only predecessor is `from` (branching to it or to
++    /// `other`) and `other` lies outside the loop. `from` then counts the iteration and leaves
++    /// through `other` at the limit, as a branch straight back to a header does: the loop keeps
++    /// its one exit, where the latch's own count would add a second one, a return from the
++    /// program ([`Self::abort_block`]). That second exit (a return inside each loop) is what
++    /// made AMD's compiler keep the values of the whole program live through its loops
++    /// (CS_Gather_Classified_19 256 VGPRs and spills -> 144). Ported from cool_fox 6becc5fc2.
++    fn folded_latch(&self, from: usize, latch: usize, other: usize) -> Option<usize> {
++        // (Not where the other side is itself a back edge, "continue" of an outer loop: that
++        // edge must keep its own count, `count_iteration`, which the fold would skip.)
++        if !super::loop_exit() || latch == from || self.rpo[other] <= self.rpo[from] {
++            return None;
++        }
++        let LaneExit::Jump(h) = self.x.st.exits[latch] else { return None };
++        if !self.counters.contains_key(&h) || self.rpo[h] > self.rpo[latch] || h == latch {
++            return None;
++        }
++        let preds = |n: usize| self.x.p.blocks[n].preds.iter().copied().filter(|&q| self.block[q].is_some());
++        if preds(latch).any(|q| q != from) {
++            return None;
++        }
++        // the natural loop of the back edge latch -> h
++        let mut inside: HashSet<usize> = [h, latch].into_iter().collect();
++        let mut work = vec![latch];
++        // (`h` starts inside, so the walk never goes past it)
++        while let Some(n) = work.pop() {
++            for q in preds(n) {
++                if inside.insert(q) {
++                    work.push(q);
++                }
++            }
++        }
++        (!inside.contains(&other)).then_some(h)
++    }
++
++    /// The loop report ([`super::loop_report`]): the lanes where `stop` holds (stopped by the
++    /// limit of loop `to`) say which program and loop, in a block only they run. The code
++    /// after it goes on in the block after that block (`self.cur`).
++    fn report_limit(&mut self, to: usize, stop: V) {
++        let at = self.begin_guarded(Some(stop));
++        let offset = self.x.p.blocks[to].offset as u32;
++        self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
++        self.end_guarded(at, &[]);
++    }
++
++    /// Whether count `next` is at or above the iteration limit, in the current block.
++    fn over_limit(&mut self, next: V) -> V {
++        let limit = self.iteration_limit();
++        self.s.m.cmp(self.cur, pred::IUGE, next, limit)
++    }
++
++    /// The count of loop `to`'s next iteration and its comparison with the limit by `p`, made
++    /// in the current block; the caller hands the count to the header's phi.
++    fn count_ahead(&mut self, to: usize, p: u8) -> (V, V) {
+         let c = self.cur;
+         let (phi, _) = self.counters[&to];
+         let one = self.s.m.i32(1);
+         let next = self.s.m.bin(c, Bin::Add, phi, one);
++        let limit = self.iteration_limit();
++        let over = self.s.m.cmp(c, p, next, limit);
++        (over, next)
++    }
++
++    /// The iteration limit of this program's loops, as a constant.
++    fn iteration_limit(&mut self) -> V {
+         // Per stage unless the switch names one: a loop that never meets its
+         // exit (a count read from a buffer the host has not got yet, say)
+         // runs to the limit in every lane. A million iterations a pixel
+@@ -15019,28 +15727,11 @@ impl<'a> Lower<'a> {
          // stop reading data that is not there yet.)
          let limit = match super::loop_limit() {
              LOOP_LIMIT if self.s.pixel => 1 << 7,
@@ -7351,6 +7759,50 @@ index 9f2d797..597272b 100644
              LOOP_LIMIT => 1 << 12,
              named => named,
          };
+-        let limit = self.s.m.i32(limit);
+-        let over = self.s.m.cmp(c, p, next, limit);
+-        if super::loop_report() {
+-            // The loop report: the lanes the limit stops here say which
+-            // program and loop, in a block only they run. The back edge
+-            // then leaves from the block after it (`self.cur`).
+-            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, next, limit) };
+-            let at = self.begin_guarded(Some(stop));
+-            let offset = self.x.p.blocks[to].offset as u32;
+-            self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
+-            self.end_guarded(at, &[]);
+-        }
+-        self.counters
+-            .get_mut(&to)
+-            .expect("header")
+-            .1
+-            .push((next, self.cur));
+-        over
++        self.s.m.i32(limit)
+     }
+ 
+     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
+@@ -15083,7 +15774,9 @@ impl<'a> Lower<'a> {
+     /// a lane can take on its way there: each step back adds the branch a lane took on that
+     /// edge, and a contradiction (a lane that skipped an arm is not one that ran it) leaves
+     /// the edge dead. A back edge forgets the branches (the loop redefines their
+-    /// conditions); so does a loop's exit, taken at the iteration limit too. A branch the
++    /// conditions); so does a loop's exit, taken at the iteration limit too (also a forward
++    /// branch into a latch of its own that `LARP_LOOP_EXIT` counts, [`Self::folded_latch`]:
++    /// its other side, the loop's exit, takes the lanes the limit stops). A branch the
+     /// whole wave takes together (`wide`), and the way out a wave with no lane left takes
+     /// behind a branch a stripped form left out ([`Self::exit`]), say nothing of the lane's
+     /// own condition. Fewer conditions are weaker, so keeping only the last few stays sound.
+@@ -15132,6 +15825,10 @@ impl<'a> Lower<'a> {
+                     && self.rpo[not_taken] > self.rpo[q]
+                     && !st.wide.contains(&q)
+                     && !way
++                    // (`LARP_LOOP_EXIT`: a branch that counts its loop's latch also leaves
++                    // the loop at the limit, whatever its condition says)
++                    && !self.latch_next.contains_key(&taken)
++                    && !self.latch_next.contains_key(&not_taken)
+                 {
+                     k.clone_from(&known);
+                     k.push((when, taken == b));
 diff --git a/crates/larp-shader/src/emit/lower/perm.rs b/crates/larp-shader/src/emit/lower/perm.rs
 index 2354197..2ee51d3 100644
 --- a/crates/larp-shader/src/emit/lower/perm.rs
@@ -8020,7 +8472,7 @@ index 0000000..a390d59
 +    }
 +}
 diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
-index e2ce999..2a870ff 100644
+index e2ce999..8a3cc8c 100644
 --- a/crates/larp-shader/src/emit/mod.rs
 +++ b/crates/larp-shader/src/emit/mod.rs
 @@ -110,6 +110,7 @@ mod counted;
@@ -8090,7 +8542,7 @@ index e2ce999..2a870ff 100644
  /// The iteration count after which a translated loop is left, per lane and
  /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
  ///
-@@ -174,6 +214,27 @@ pub fn loop_report() -> bool {
+@@ -174,6 +214,64 @@ pub fn loop_report() -> bool {
      })
  }
  
@@ -8115,10 +8567,47 @@ index e2ce999..2a870ff 100644
 +    })
 +}
 +
++/// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
++/// `1` turns it on, `0` off, anything else (or unset) leaves the default.
++fn windows_switch(name: &str) -> bool {
++    match std::env::var(name).ok().as_deref().map(str::trim) {
++        Some("1") => true,
++        Some("0") => false,
++        _ => !on_wine(),
++    }
++}
++
++/// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
++/// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
++/// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
++/// already does, instead of returning from the program at the latch. That return inside each
++/// loop made AMD's compiler keep the values of the whole program live through its loops
++/// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
++/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
++/// Windows (measured on an RX 7900 XT), off under Wine (never measured under vkd3d-proton);
++/// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
++/// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
++pub fn loop_exit() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
++}
++
++/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
++/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
++/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
++/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
++/// Exact: no instruction moves. On by default on Windows (measured on an RX 7900 XT), off
++/// under Wine (never measured under vkd3d-proton); `0` / `1` say otherwise. Part of the
++/// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
++/// takes it). Ported from cool_fox 1e316adbe.
++pub fn join_edges() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
++}
  /// The clean-up passes that run over a translated program before it is
  /// written (`bitcode::opt`): a set of that module's pass bits. Every pass
  /// is exact, so the switch is for telling a translator fault from a
-@@ -291,6 +352,9 @@ pub struct HostShader {
+@@ -291,6 +389,9 @@ pub struct HostShader {
      /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
      /// raw handles of it, which take the dword either way, or none.
      pub slot_views: Vec<(u8, u32)>,
@@ -8128,7 +8617,29 @@ index e2ce999..2a870ff 100644
  }
  
  /// The entry of [`HostShader::slot_views`] that stands for every entry of
-@@ -391,6 +455,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
+@@ -327,6 +428,21 @@ pub struct UserData {
+ /// Translates the vertex, pixel, compute or mesh program of a console
+ /// shader container.
+ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
++    let first = translate_for_host(container);
++    // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
++    // that does not translate for 64 lanes is translated once more with the forms for 32
++    // lanes, the ones tested on NVIDIA. Every program that translates stays as it was.
++    if matches!(first, Err(ShaderError::Unsupported { .. })) && lower::host_runs_wave64() && !host_uses_wave32() {
++        if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
++            return Ok(shader);
++        }
++    }
++    first
++}
++
++/// [`translate`] with the forms of the host's wave size (or those [`lower::with_forced_wave32`]
++/// asks for).
++fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
+     let _zone = larp_tracy::zone!("shader: translate");
+     let c = Container::parse(container)?;
+     let native = translated_program(&c)?;
+@@ -391,6 +507,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
          constant_reads: Vec::new(),
          slot_views: Vec::new(),
          lds_meetings: [0; 2],
@@ -8136,7 +8647,7 @@ index e2ce999..2a870ff 100644
      })
  }
  
-@@ -423,15 +488,165 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
+@@ -423,15 +540,165 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
      sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
  }
  
@@ -8303,7 +8814,34 @@ index e2ce999..2a870ff 100644
      match translate_structured(c, native, p) {
          Err(e) if !structure::live_quad_sources(p).is_empty() => {
              FELL_BACK.with(|f| f.set(Some(e)));
-@@ -1078,6 +1293,7 @@ fn emit_program(
+@@ -561,6 +828,26 @@ fn emit_forms(
+         }
+     }
+     let original = emit_program(c, native, p, st, io, res);
++    // A console wave64 compute program on a host that runs the console's waves (64 lanes,
++    // AMD) refused where not every lane runs: once more without its early-outs, then
++    // without its skips, as the 32-lane forms below do. Only for programs that do not
++    // translate otherwise; every other program's translation stays as it was.
++    if !host_uses_wave32()
++        && native.stage == HwStage::Cs
++        && native.wave64
++        && matches!(&original, Err(ShaderError::Unsupported { what, .. }) if lower::needs_every_lane(what))
++    {
++        for form in [ir::without_early_outs(p), ir::without_skips(p, false), ir::without_skips(p, true)] {
++            let Some(p) = form else { continue };
++            let Ok(st) = structure::structure(&p) else { continue };
++            let Ok(io) = io::raise(&p, native) else { continue };
++            let Ok(res) = resource::track(&p, &native.layout, native.stage, Some(&st)) else { continue };
++            let again = emit_program(c, native, &p, &st, &io, &res);
++            if again.is_ok() {
++                return again.map(|(shader, _)| shader);
++            }
++        }
++    }
+     // A console wave64 compute program on a host of 32-lane waves that
+     // still needs 64 lanes, or whose cross-lane code sits where not every
+     // lane runs: once more with its early-outs left out
+@@ -1078,6 +1365,7 @@ fn emit_program(
          lds_meetings: l.lds_meetings,
          constant_reads: l.constant_reads,
          slot_views: l.slot_views,
@@ -8311,7 +8849,7 @@ index e2ce999..2a870ff 100644
      };
      Ok((shader, wave_size))
  }
-@@ -1224,3 +1440,208 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+@@ -1224,3 +1512,208 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
      }
      Ok(out)
  }
@@ -8596,7 +9134,7 @@ index a36fd30..73d422b 100644
      /// t (when the site gives it), the register's value at E read from `inst`.
      fn output(&mut self, inst: &Inst, reg: u8, meaning: Meaning, hit: V, t: Option<V>) -> Result<V, Why> {
 diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
-index fc5b2dd..dac851b 100644
+index fc5b2dd..5ba8d7e 100644
 --- a/crates/larp-shader/src/emit/shader.rs
 +++ b/crates/larp-shader/src/emit/shader.rs
 @@ -19,6 +19,9 @@ pub const SAMPLER_SPACE: u32 = 0;
@@ -8609,7 +9147,17 @@ index fc5b2dd..dac851b 100644
  
  /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
  /// reads buffers through descriptors it picks from the view heap at an
-@@ -339,6 +342,12 @@ pub(crate) struct Shader {
+@@ -330,6 +333,9 @@ pub(crate) struct Shader {
+     pub flags: u64,
+     /// Every UAV heap handle is rasterizer ordered (`by_hash::ORDERED_VIEWS`).
+     pub ordered_views: bool,
++    /// Every UAV globally coherent (`Lower`: a compute program that hands data between its
++    /// threads through memory across group barriers).
++    pub coherent_views: bool,
+     /// A compute shader with this thread-group size.
+     pub threads: Option<[u32; 3]>,
+     /// The wave size a compute shader requires (`WaveSize`).
+@@ -339,6 +345,12 @@ pub(crate) struct Shader {
      lds: Option<V>,
      main: V,
      pub entry: usize,
@@ -8622,7 +9170,14 @@ index fc5b2dd..dac851b 100644
  }
  
  impl Shader {
-@@ -425,6 +434,9 @@ impl Shader {
+@@ -419,12 +431,16 @@ impl Shader {
+             root_uavs: Vec::new(),
+             flags: 0,
+             ordered_views: false,
++            coherent_views: false,
+             threads: None,
+             wave_size: None,
+             lds_dwords: 0,
              lds: None,
              main,
              entry,
@@ -8632,7 +9187,7 @@ index fc5b2dd..dac851b 100644
          }
      }
  
-@@ -581,6 +593,70 @@ impl Shader {
+@@ -581,6 +597,70 @@ impl Shader {
          h
      }
  
@@ -8703,7 +9258,7 @@ index fc5b2dd..dac851b 100644
      /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
      pub fn root_srv_handle(&mut self, slot: u8) -> V {
          if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
-@@ -708,6 +784,42 @@ impl Shader {
+@@ -708,6 +788,42 @@ impl Shader {
          nonuniform: bool,
          props: (u32, u32),
      ) -> V {
@@ -8746,7 +9301,16 @@ index fc5b2dd..dac851b 100644
          // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
          let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
          // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-@@ -836,6 +948,9 @@ impl Shader {
+@@ -752,6 +868,8 @@ impl Shader {
+         } else {
+             props.0
+         };
++        // (bit 14: globally coherent)
++        let props0 = if self.coherent_views && props0 & 0x1000 != 0 { props0 | 0x4000 } else { props0 };
+         self.annotate(block, h, props0, props.1)
+     }
+ 
+@@ -836,6 +954,9 @@ impl Shader {
              || !self.root_cbvs.is_empty()
              || !self.root_srvs.is_empty()
              || !self.root_uavs.is_empty()
@@ -8756,7 +9320,7 @@ index fc5b2dd..dac851b 100644
          {
              let empty = self.m.md_str("");
              let mut cbvs = None;
-@@ -886,11 +1001,34 @@ impl Shader {
+@@ -886,11 +1007,34 @@ impl Shader {
                      dxil_kind: 13,
                  });
              }
@@ -8792,7 +9356,7 @@ index fc5b2dd..dac851b 100644
                  let ty = self
                      .m
                      .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
-@@ -928,10 +1066,31 @@ impl Shader {
+@@ -928,10 +1072,31 @@ impl Shader {
                          dxil_kind: shape,
                      });
                  }
@@ -8825,7 +9389,7 @@ index fc5b2dd..dac851b 100644
                  let ty = self
                      .m
                      .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
-@@ -965,6 +1124,29 @@ impl Shader {
+@@ -965,6 +1130,29 @@ impl Shader {
                          dxil_kind: 11,
                      });
                  }
@@ -8855,7 +9419,19 @@ index fc5b2dd..dac851b 100644
                  uavs = Some(self.m.md_node(list));
              }
              let mut samplers = None;
-@@ -1270,6 +1452,7 @@ impl Shader {
+@@ -1135,6 +1323,11 @@ impl Shader {
+         self.m.named_md("dx.shaderModel", vec![sm]);
+         self.m.named_md("dx.entryPoints", vec![entry]);
+ 
++        // (`LARP_JOIN_EDGES`: one exit block for a loop whose exits all lead
++        // to one join, as DXC writes them; before the latches are made one)
++        if super::join_edges() {
++            self.m.skip_empty_edges();
++        }
+         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
+         // the module as the lowering made it, once every loop has one latch.
+         self.m.single_latches();
+@@ -1270,6 +1463,7 @@ impl Shader {
  mod tests {
      use super::*;
      use crate::emit::bitcode::{Bin, Term};
@@ -8863,7 +9439,7 @@ index fc5b2dd..dac851b 100644
  
      fn slow_op(
          s: &mut Shader,
-@@ -1338,6 +1521,90 @@ mod tests {
+@@ -1338,6 +1532,90 @@ mod tests {
      fn shader_op_fast_path_matches_slow_path_bit_exact() {
          assert_eq!(build_shader(true), build_shader(false));
      }
@@ -9006,14 +9582,17 @@ index 03af746..f7e2351 100644
  
  /// D3D12 ray flags.
 diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
-index 49e4b20..87e7760 100644
+index 49e4b20..a2bbb7d 100644
 --- a/crates/larp-shader/src/lib.rs
 +++ b/crates/larp-shader/src/lib.rs
-@@ -91,8 +91,10 @@ pub fn sources() -> &'static [&'static str] {
+@@ -91,8 +91,13 @@ pub fn sources() -> &'static [&'static str] {
  /// The switches the translation of a shader reads (`LARP_...`): part of
  /// what a kept translation was made with.
  pub const SWITCHES: &[&str] = &[
++    "LARP_COHERENT_VIEWS",
 +    "LARP_HEAP_FIRST_LANE",
++    "LARP_JOIN_EDGES",
++    "LARP_LOOP_EXIT",
      "LARP_LOOP_REPORT",
      "LARP_MESH_EDGE_FLAGS",
 +    "LARP_RT_MISS",
@@ -9021,15 +9600,18 @@ index 49e4b20..87e7760 100644
      "LARP_SHADER_OPT",
  ];
 diff --git a/docs/environment-variables.md b/docs/environment-variables.md
-index 140c3da..48733b1 100644
+index 140c3da..0a2849b 100644
 --- a/docs/environment-variables.md
 +++ b/docs/environment-variables.md
-@@ -173,3 +173,5 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+@@ -173,3 +173,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
  | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
  | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/larp/pull/1279#issuecomment-7464163000) |
  | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
 +| `LARP_NO_LIVE_QUADS` | `0`, `all`, `<hash1>,<hash2>` | `all` on AMD cards, `0` elsewhere | Shader translation: a pixel shader whose discarded pixels would stay with their 2x2 quad until the end (about 3,400 of this title's pixel shaders) is translated with them leaving at the discard instead. On AMD cards under Windows the first form removed the device seconds after entering the world (`0x887A0006`, exit `-2005270523`; #353, #430): found and fixed by Dyll-Dot on an RX 6800 XT, confirmed on RX 6950 XT, RX 6600 and RX 9070 XT. Texture detail right at the edge of alpha-tested surfaces can differ slightly. `0` (or `off`, `false`, `no`) turns it off, `all` (or `1`, `on`, `true`, `yes`) turns it on for any card, a list of 16-digit shader hashes (`0x` before them allowed) limits it to those; `all` in a list takes every shader, and an entry that is no hash is named in the log and leaves the value as unset. Part of the shader cache key: changing it translates the shaders again and recompiles the pipelines of the pixel shaders it changes. |
 +| `LARP_HEAP_FIRST_LANE` | `0`, `1` | `1` on Windows AMD, `0` on NVIDIA / Wine | Shader translation: scalarizes non-constant, uniform pixel-shader descriptor heap indices via `WaveReadLaneFirst` before the view/sampler heap clamp. Fixes `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) view-heap page faults on Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636) without touching compute shaders (no green water/lights). Part of the shader cache key. |
++| `LARP_LOOP_EXIT` | `0`, `1` | `1` on Windows, `0` under Wine | Shader translation: a loop that reaches its iteration limit leaves through its own exit instead of returning from inside the loop. The AMD compiler kept the whole program's values live through such loops (for example 256 VGPRs with spills down to 144). A lane stopped by the limit then goes on after the loop (a pixel is no longer discarded there). Measured on an RX 7900 XT under Windows only, never under vkd3d-proton. Part of the shader cache key. |
++| `LARP_JOIN_EDGES` | `0`, `1` | `1` on Windows, `0` under Wine | Shader translation: empty edge blocks are left out, so a loop whose exits all lead to one place has one exit block as DXC writes it. Fewer registers on AMD (for example 144 to 72 VGPRs). Exact: no instruction moves. Measured on an RX 7900 XT under Windows only, never under vkd3d-proton. Part of the shader cache key. |
++| `LARP_COHERENT_VIEWS` | `0`, `1` | `1` on AMD, `0` elsewhere | Shader translation: marks UAV heap handles globally coherent in compute shaders that write UAVs, run `s_barrier`, and read UAVs. Fixes AMD RDNA WGP cross-CU L0 cache staleness (e.g. deformed NPC / Jason mouths in `0aa7934094794dbf`, #1119). Part of the shader cache key. |
 diff --git a/docs/troubleshooting-and-crashes.md b/docs/troubleshooting-and-crashes.md
 index 60ba4fe..3a48b5b 100644
 --- a/docs/troubleshooting-and-crashes.md
@@ -9042,3 +9624,59 @@ index 60ba4fe..3a48b5b 100644
  - **Which D3D12 runtime runs:** larp.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, larp uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LARP_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
  
  ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
+diff --git a/shaders/replace/136986812880cead.compute.hlsl b/shaders/replace/136986812880cead.compute.hlsl
+index bcd8278..9e4bbf2 100644
+--- a/shaders/replace/136986812880cead.compute.hlsl
++++ b/shaders/replace/136986812880cead.compute.hlsl
+@@ -279,6 +279,9 @@ void light(Cbv e, Buffer<float4> colours, uint i, float3 q, inout float3 s)
+     s = ns;
+ }
+ 
++// [WaveSize(32)]: host waves of 32 lanes on every card, as on NVIDIA, where this was made and tested
++// (an AMD card would otherwise be free to run it in waves of 64).
++[WaveSize(32)]
+ [numthreads(64, 1, 1)]
+ void main(uint3 gid : SV_GroupID, uint lane : SV_GroupIndex)
+ {
+diff --git a/shaders/replace/6871d6e4b3ac9a10.compute.hlsl b/shaders/replace/6871d6e4b3ac9a10.compute.hlsl
+index 50fa4d7..2175375 100644
+--- a/shaders/replace/6871d6e4b3ac9a10.compute.hlsl
++++ b/shaders/replace/6871d6e4b3ac9a10.compute.hlsl
+@@ -2604,6 +2604,9 @@ void run_copy(bool inc, uint lx, uint ly)
+     }
+ }
+ 
++// [WaveSize(32)]: host waves of 32 lanes on every card, as on NVIDIA, where this was made and tested
++// (an AMD card would otherwise be free to run it in waves of 64).
++[WaveSize(32)]
+ [numthreads(64, 1, 1)]
+ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
+ {
+diff --git a/shaders/replace/926c46bab3b86bd6.compute.hlsl b/shaders/replace/926c46bab3b86bd6.compute.hlsl
+index bfa9653..8d6039a 100644
+--- a/shaders/replace/926c46bab3b86bd6.compute.hlsl
++++ b/shaders/replace/926c46bab3b86bd6.compute.hlsl
+@@ -2272,6 +2272,9 @@ void run_copy(bool inc, uint lx, uint ly)
+     }
+ }
+ 
++// [WaveSize(32)]: host waves of 32 lanes on every card, as on NVIDIA, where this was made and tested
++// (an AMD card would otherwise be free to run it in waves of 64).
++[WaveSize(32)]
+ [numthreads(64, 1, 1)]
+ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
+ {
+diff --git a/shaders/replace/a10179ab7eda0dc3.compute.hlsl b/shaders/replace/a10179ab7eda0dc3.compute.hlsl
+index 116c345..39ae5ce 100644
+--- a/shaders/replace/a10179ab7eda0dc3.compute.hlsl
++++ b/shaders/replace/a10179ab7eda0dc3.compute.hlsl
+@@ -2595,6 +2595,9 @@ void run_copy(bool inc, uint lx, uint ly)
+     }
+ }
+ 
++// [WaveSize(32)]: host waves of 32 lanes on every card, as on NVIDIA, where this was made and tested
++// (an AMD card would otherwise be free to run it in waves of 64).
++[WaveSize(32)]
+ [numthreads(64, 1, 1)]
+ void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
+ {

@@ -188,6 +188,8 @@ cargo build --release -p larp
 | `LARP_MESH_EMU_MB` | `8` (per slot) | Intermediate buffer size **per ring slot** in MiB (`RING = 64` slots; unset = `8 MiB × 64 = 512 MiB` total). **Do NOT set `128` on 6–8 GB GPUs** (`128 × 64 = 8,192 MiB`!). |
 | `LARP_HEAP_FIRST_LANE` | `1` (Win AMD) / `0` (NVIDIA) | Scalarize uniform pixel-shader heap indices via `WaveReadLaneFirst` (fixes Windows `amdxc64.dll` view-heap page faults) |
 | `LARP_NO_LIVE_QUADS` | `all` (Win AMD) / `0` (NVIDIA) | Exit killed pixel-shader lanes at discard instead of keeping 2×2 quads live (`0`, `all`, or comma-separated 16-hex hashes) |
+| `LARP_LOOP_EXIT` / `LARP_JOIN_EDGES` | `1` (Windows) / `0` (Wine) | Loop exit & empty-edge merging for AMD register pressure (cuts VGPR spills from 256 → 72) |
+| `LARP_COHERENT_VIEWS` | `1` (AMD) / `0` (NVIDIA) | Globally coherent UAV handles across `s_barrier` on AMD RDNA WGP |
 | `LARP_SKIP_SHADOW_MESH` | `0` | `0`: full shadows; `far` / `keep=2`: keep near cascades 0–1, skip far 2+; `keep=1`: keep cascade 0 only; `1`: skip all square shadow mesh passes |
 | `LARP_AMBIENT_SPECULAR` | Unset | Smooth non-RT water reflection fallback after `CS_RayMiss`, e.g. `0.75,0.12` |
 | `LARP_AMBIENT_FLOOR` | `0.15` (non-RT) / `0` (RT) | Upper cap for scene-adaptive non-RT GI floor (`0` disables completely) |
