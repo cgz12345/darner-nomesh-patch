@@ -26,6 +26,19 @@ Please download the latest release zip from GitHub Releases, extract it cleanly,
 
 ---
 
+## Current Limitations & Realistic Expectations
+
+> **Experimental / Work-in-Progress**: This project is **not yet at a "fully playable / bug-free" state**. Please keep realistic expectations and wait for future updates if you want a polished playthrough.
+
+- **Known Rendering Issues**:
+  - **In-game phone screen is very dark in bright daylight** (auto-exposure crushes the backlit phone screen outdoors during the day; visible at night or in dark rooms — a common non-RT LARP limitation).
+  - **FSR 3.1 upscaling & frame generation artifacts at low native FPS**: At ~15–20 base FPS, FSR 3.1 can produce noticeable character-edge shimmering and rectangular ghosting trails behind moving vehicles (upstream LARP + FSR 3.1 limitation; disabling FSR for native TAA or pairing native TAA with external Lossless Scaling looks cleaner).
+  - **Non-RT lighting & reflections** still differ from hardware DXR in some scenes, and **AMD RDNA 1** long-session stability is still under active investigation.
+- **Hardware Performance Ceiling**:
+  - Older GPUs lacking hardware Mesh Shaders and DXR must pay extra compute-emulation and `wave64 → wave32` translation overhead. Typical native performance on Volta / Pascal / RDNA 1 is around **15–25 FPS**, so both visual fidelity and smoothness are inherently limited compared to modern RTX / RDNA 2+ cards.
+
+---
+
 ## Quick Start (For Players — No Compiling Required)
 
 You do **not** need Rust or Git to play. Just download the self-contained Windows release package:
