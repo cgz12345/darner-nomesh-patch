@@ -2888,16 +2888,25 @@ fn require_ray_queries(device: &ID3D12Device) {
     let wine = on_wine();
     let allow_no_rt = !std::env::var("LARP_ALLOW_NO_RT").is_ok_and(|v| v.trim() == "0");
     match ray_queries(tier, allow_no_rt) {
-        RayQueries::Supported => {}
-        RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
+        RayQueries::Supported => {
+            larp_shader::emit::sites::set_host_no_rt(false);
+        }
+        RayQueries::Partial => {
+            larp_shader::emit::sites::set_host_no_rt(true);
+            tracing::warn!("{}", ray_queries_partial(wine));
+        }
         RayQueries::Unknown => {
+            larp_shader::emit::sites::set_host_no_rt(true);
             tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
         }
-        RayQueries::AllowedWithout => tracing::warn!(
-            tier = %tier_text(tier.unwrap_or(0)),
-            "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off and its work is \
-             dropped; expect stalls or a crash in 3D scenes"
-        ),
+        RayQueries::AllowedWithout => {
+            larp_shader::emit::sites::set_host_no_rt(true);
+            tracing::warn!(
+                tier = %tier_text(tier.unwrap_or(0)),
+                rt_miss = larp_shader::emit::sites::missed(),
+                "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off; clean ray-query miss lowering active when rt_miss=true (LARP_RT_MISS=0 to disable)"
+            );
+        }
         RayQueries::Refused => {
             // The log is the process' stderr, so this one line reaches both.
             tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));

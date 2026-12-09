@@ -64,10 +64,45 @@ use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, Value};
 use crate::structure::{Atom, Bool, Bools, Structured};
 use crate::ShaderError;
 
+/// Whether the host GPU lacks DXR Tier 1.1 inline ray queries (set once at
+/// D3D12 device init by `larp-gpu::host::require_ray_queries`).
+static HOST_NO_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records whether the host device lacks DXR Tier 1.1 (`LARP_RT_MISS` auto default).
+pub fn set_host_no_rt(no_rt: bool) {
+    HOST_NO_RT.store(no_rt, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
 /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
 pub fn counted() -> bool {
-    cfg!(feature = "diagnostics")
+    cfg!(feature = "diagnostics") && !missed()
+}
+
+/// Pure decision function for `LARP_RT_MISS`:
+/// - Explicit `0`/`off`/`false`/`no` disables it.
+/// - Explicit `1`/`on`/`true`/`yes` enables it.
+/// - Unset/empty defaults to `host_no_rt` (on automatically for Volta / Pascal / RDNA 1
+///   cards below DXR Tier 1.1; off on RTX / RDNA 2+ cards).
+///
+/// Idea & clean-miss lowering credited to `cicicitroen/pascal-gtx10` (GPL-3.0-or-later):
+/// on cards below DXR Tier 1.1, pipelines emitting host `RayQuery` are refused by the
+/// driver (`0x80070057`) and their dispatches dropped, leaving uninitialized VRAM garbage
+/// (blue/white/rainbow specks on glossy surfaces, hair, skin, and dark scenes). Emitting
+/// clean misses lets those shaders compile and run the title's own miss fallbacks.
+pub fn missed_for(host_no_rt: bool, env_val: Option<&str>) -> bool {
+    match env_val.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
+        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => true,
+        _ => host_no_rt,
+    }
+}
+
+/// Whether ray-query sites are lowered as clean misses without host DXR Tier 1.1.
+/// One of [`crate::SWITCHES`].
+pub fn missed() -> bool {
+    let env = std::env::var("LARP_RT_MISS").ok();
+    missed_for(HOST_NO_RT.load(std::sync::atomic::Ordering::Relaxed), env.as_deref())
 }
 
 /// D3D12 ray flags.

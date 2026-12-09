@@ -78,6 +78,7 @@ fn build() -> &'static [u8; 32] {
             if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
             u8::from(larp_shader::emit::no_barycentrics()),
             u8::from(larp_shader::emit::heap_first_lane_enabled()),
+            u8::from(larp_shader::emit::sites::missed()),
         ]);
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).

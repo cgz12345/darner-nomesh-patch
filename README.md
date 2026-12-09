@@ -101,7 +101,7 @@ $env:LARP_SKIP_SHADOW_MESH = 'far'
 | Architecture | Example GPUs | Status |
 | --- | --- | --- |
 | **NVIDIA Volta (`sm_70`)** | Tesla V100, Titan V | **Tested & Verified** (`LARP_D3D12_DEBUG=1` + live gameplay) |
-| **NVIDIA Pascal (`sm_61`)** | GTX 1060 / 1070 / 1080 / 1080 Ti | Supported (compute mesh emu + no-barycentrics + UAV guard) |
+| **NVIDIA Pascal (`sm_61`)** | GTX 1060 / 1070 / 1080 / 1080 Ti | **Verified Working** (GTX 1070 8GB: 16 FPS native / 32 FPS FG [#8](https://github.com/cgz12345/larp-nomesh-patch/issues/8); GTX 1080: ~20 FPS with `far` shadows, 0/11 crashes) |
 | **AMD RDNA 1 (`gfx1010`)** | RX 5600 XT / 5700 / 5700 XT | **Experimental — known crashes on RX 5700 XT; local fixes & PRs welcome** |
 
 ### AMD RDNA 1 (and Other Untested GPUs): Fix Locally & PRs Welcome
@@ -182,6 +182,7 @@ cargo build --release -p larp
 | `LARP_MESH_EMULATION` | Auto | Force compute-based mesh shader emulation (`1`) |
 | `LARP_NO_BARYCENTRICS` | Auto | Disable `SV_Barycentrics` / `attributeAtVertex` emission (`1`) |
 | `LARP_ALLOW_NO_RT` | `0` | Allow running without hardware DXR Tier 1.1 (`1`) |
+| `LARP_RT_MISS` | Auto (`1` on non-DXR-1.1 GPUs) | Lower ray-query sites as clean misses without DXR Tier 1.1 (`0` to disable). Eliminates 61 `0x80070057` pipeline refusals and uninitialized VRAM blue/white/rainbow specks (credited to [`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10), GPL-3.0) |
 | `LARP_MESH_EMU_BATCH` | `1` | Enable 3-phase batched mesh emulation (`1` / `0`) |
 | `LARP_MESH_EMU_COMPACT` | `0` | Opt-in GPU stream compaction → `DrawIndexedInstanced` (`1`) |
 | `LARP_MESH_EMU_MB` | `8` (per slot) | Intermediate buffer size **per ring slot** in MiB (`RING = 64` slots; unset = `8 MiB × 64 = 512 MiB` total). **Do NOT set `128` on 6–8 GB GPUs** (`128 × 64 = 8,192 MiB`!). |
@@ -257,6 +258,10 @@ Measured across the first **40,000** square depth-only shadow mesh draws in-worl
 
 ---
 
-## License
+## License & Credits
 
 GPL-3.0-or-later (matching upstream LARP / Darner).
+
+- **Upstream**: [LARP](https://git.gtahub.st/gamingwithhomie69/larp) / Darner contributors.
+- **Windows AMD pixel-shader fixes (`LARP_HEAP_FIRST_LANE`, `LARP_NO_LIVE_QUADS`)**: ported from upstream `v1.3.0-amd-rc.2` (with RX 5600 XT root-cause isolation by `@1titcharito-ops` in [#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)).
+- **Non-DXR-1.1 clean ray-query miss lowering (`LARP_RT_MISS`) & unbuilt-BVH indoor skip list**: credited to [`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10) (GPL-3.0-or-later).

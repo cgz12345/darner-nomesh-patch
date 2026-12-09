@@ -1042,6 +1042,18 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    // `LARP_RT_MISS` (auto-enabled on cards below DXR Tier 1.1): a replacement that
+    // traces acceleration structures would be refused by the host (`0x80070057`) and
+    // its dispatches dropped, leaving uninitialized VRAM garbage (rainbow/blue/white
+    // specks). Use our translator's clean-miss lowering instead.
+    if larp_shader::emit::sites::missed() && (!file.views.is_empty() || file.heap) {
+        tracing::info!(
+            hash,
+            stage,
+            "shader replacement passed over: it traces structures, LARP_RT_MISS active (translator emits clean misses)"
+        );
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {

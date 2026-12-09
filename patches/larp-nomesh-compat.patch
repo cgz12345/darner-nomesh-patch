@@ -2942,7 +2942,7 @@ index c7c5025..3a3fd0e 100644
              DRAWN.fetch_add(1, Ordering::Relaxed);
          }
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 7cd771d..c009bc3 100644
+index 7cd771d..9bc6bef 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
 @@ -2679,16 +2679,17 @@ fn require_shader_caps(device: &ID3D12Device) {
@@ -2972,17 +2972,43 @@ index 7cd771d..c009bc3 100644
          }
      }
  }
-@@ -2885,7 +2886,8 @@ fn ray_queries_partial(wine: bool) -> String {
+@@ -2885,17 +2886,27 @@ fn ray_queries_partial(wine: bool) -> String {
  fn require_ray_queries(device: &ID3D12Device) {
      let tier = raytracing_tier(device);
      let wine = on_wine();
 -    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
+-        RayQueries::Supported => {}
+-        RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
 +    let allow_no_rt = !std::env::var("LARP_ALLOW_NO_RT").is_ok_and(|v| v.trim() == "0");
 +    match ray_queries(tier, allow_no_rt) {
-         RayQueries::Supported => {}
-         RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
++        RayQueries::Supported => {
++            larp_shader::emit::sites::set_host_no_rt(false);
++        }
++        RayQueries::Partial => {
++            larp_shader::emit::sites::set_host_no_rt(true);
++            tracing::warn!("{}", ray_queries_partial(wine));
++        }
          RayQueries::Unknown => {
-@@ -3211,9 +3213,29 @@ fn create() -> windows::core::Result<Host> {
++            larp_shader::emit::sites::set_host_no_rt(true);
+             tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
+         }
+-        RayQueries::AllowedWithout => tracing::warn!(
+-            tier = %tier_text(tier.unwrap_or(0)),
+-            "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off and its work is \
+-             dropped; expect stalls or a crash in 3D scenes"
+-        ),
++        RayQueries::AllowedWithout => {
++            larp_shader::emit::sites::set_host_no_rt(true);
++            tracing::warn!(
++                tier = %tier_text(tier.unwrap_or(0)),
++                rt_miss = larp_shader::emit::sites::missed(),
++                "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off; clean ray-query miss lowering active when rt_miss=true (LARP_RT_MISS=0 to disable)"
++            );
++        }
+         RayQueries::Refused => {
+             // The log is the process' stderr, so this one line reaches both.
+             tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
+@@ -3211,9 +3222,29 @@ fn create() -> windows::core::Result<Host> {
              .ok();
          // NVIDIA's graphics stages read user data at rows the driver cannot know
          // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
@@ -3015,7 +3041,7 @@ index 7cd771d..c009bc3 100644
          if native {
              set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
          }
-@@ -3512,6 +3534,11 @@ pub(crate) struct HostList {
+@@ -3512,6 +3543,11 @@ pub(crate) struct HostList {
      /// (`crate::barriers::Marks`).
      #[cfg(feature = "diagnostics")]
      barrier_marks: Mutex<crate::barriers::Marks>,
@@ -3027,7 +3053,7 @@ index 7cd771d..c009bc3 100644
  }
  
  /// An allocator and a closed list of their own (the card copies' lists,
-@@ -4886,6 +4913,18 @@ struct Deferred {
+@@ -4886,6 +4922,18 @@ struct Deferred {
      /// for (`crate::list`'s cut at such a write): its submission signals
      /// the host queue's fence right behind it ([`Host::submit`]).
      ends_at_write: bool,
@@ -3046,7 +3072,7 @@ index 7cd771d..c009bc3 100644
  }
  
  impl Deferred {
-@@ -4929,6 +4968,13 @@ impl Deferred {
+@@ -4929,6 +4977,13 @@ impl Deferred {
              #[cfg(feature = "diagnostics")]
              fed_reads,
              ends_at_write,
@@ -3060,7 +3086,7 @@ index 7cd771d..c009bc3 100644
          } = self;
          ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
          ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
-@@ -4956,6 +5002,13 @@ impl Deferred {
+@@ -4956,6 +5011,13 @@ impl Deferred {
          #[cfg(feature = "diagnostics")]
          fed_reads.reuse();
          *ends_at_write = false;
@@ -3074,7 +3100,7 @@ index 7cd771d..c009bc3 100644
      }
  }
  
-@@ -7747,8 +7800,37 @@ impl Host {
+@@ -7747,8 +7809,37 @@ impl Host {
          static MESH: OnceLock<bool> = OnceLock::new();
          *MESH.get_or_init(|| {
              let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
@@ -3114,7 +3140,7 @@ index 7cd771d..c009bc3 100644
          })
      }
  
-@@ -7807,6 +7889,43 @@ impl Host {
+@@ -7807,6 +7898,43 @@ impl Host {
          })
      }
  
@@ -3158,7 +3184,7 @@ index 7cd771d..c009bc3 100644
      /// A new list, open for recording on one of this thread's allocators.
      #[track_caller]
      pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-@@ -7949,6 +8068,8 @@ impl Host {
+@@ -7949,6 +8077,8 @@ impl Host {
                  stamps: OnceLock::new(),
                  #[cfg(feature = "diagnostics")]
                  barrier_marks: Mutex::default(),
@@ -3167,7 +3193,7 @@ index 7cd771d..c009bc3 100644
              })
          }
      }
-@@ -10478,18 +10599,18 @@ impl Host {
+@@ -10478,18 +10608,18 @@ impl Host {
      }
  
      fn send_tile_mappings(
@@ -3194,7 +3220,7 @@ index 7cd771d..c009bc3 100644
          send();
      }
  
-@@ -11916,6 +12037,10 @@ impl HostList {
+@@ -11916,6 +12046,10 @@ impl HostList {
      }
  
      pub(crate) fn close(&self) {
@@ -3205,7 +3231,7 @@ index 7cd771d..c009bc3 100644
          crate::query::close(self);
          self.card_budget_out();
          // The fills held for the close (`crate::fillclose`), on the thread
-@@ -11947,6 +12072,187 @@ impl HostList {
+@@ -11947,6 +12081,187 @@ impl HostList {
          self.closed_side(LEASE_LIST);
      }
  
@@ -3393,7 +3419,7 @@ index 7cd771d..c009bc3 100644
      /// Opens the list for recording on one of this thread's allocators,
      /// with nothing of its last recording kept. Only after the list's last
      /// submission finished (a host list is submitted again only after
-@@ -12016,9 +12322,18 @@ impl HostList {
+@@ -12016,9 +12331,18 @@ impl HostList {
      fn clear(&self) {
          self._alive.used();
          self.id.store(fresh_id(), Ordering::Relaxed);
@@ -3412,7 +3438,7 @@ index 7cd771d..c009bc3 100644
              for held in &self.held_lately {
                  held.store(0, Ordering::Relaxed);
              }
-@@ -15092,6 +15407,7 @@ impl Meter {
+@@ -15092,6 +15416,7 @@ impl Meter {
              crate::cardzones::report();
              crate::shadow::memory_line();
              crate::descriptor::fill_line();
@@ -3420,7 +3446,7 @@ index 7cd771d..c009bc3 100644
              if let Some(report) = ON_EVERY_REPORT.get() {
                  report();
              }
-@@ -18979,7 +19295,7 @@ mod lazy_touch_and_submit_tests {
+@@ -18979,7 +19304,7 @@ mod lazy_touch_and_submit_tests {
          );
          assert_eq!(
              operations(false),
@@ -3429,7 +3455,7 @@ index 7cd771d..c009bc3 100644
          );
      }
  
-@@ -19452,6 +19768,8 @@ pub(crate) mod pix_test_support {
+@@ -19452,6 +19777,8 @@ pub(crate) mod pix_test_support {
              pipelines: Mutex::default(),
              budget: OnceLock::new(),
              card_budget: OnceLock::new(),
@@ -6285,7 +6311,7 @@ index b7991cd..368dff9 100644
      let _zone = larp_tracy::zone!("ray tracing: set-up");
      let host = host()?;
 diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
-index 5d1d424..13934d5 100644
+index 5d1d424..06abd69 100644
 --- a/crates/larp-gpu/src/shader_cache.rs
 +++ b/crates/larp-gpu/src/shader_cache.rs
 @@ -18,7 +18,7 @@ use std::sync::OnceLock;
@@ -6297,7 +6323,7 @@ index 5d1d424..13934d5 100644
  use larp_shader::resource::RootIndexedView;
  use larp_shader::{HwStage, RootType};
  
-@@ -73,7 +73,12 @@ fn build() -> &'static [u8; 32] {
+@@ -73,7 +73,13 @@ fn build() -> &'static [u8; 32] {
          hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
          // And whether the host runs waves of 32 (wave64 programs are made
          // for them then): known once the host is made, as it is now.
@@ -6307,11 +6333,12 @@ index 5d1d424..13934d5 100644
 +            if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
 +            u8::from(larp_shader::emit::no_barycentrics()),
 +            u8::from(larp_shader::emit::heap_first_lane_enabled()),
++            u8::from(larp_shader::emit::sites::missed()),
 +        ]);
          // And whether the host is NVIDIA's, whose graphics stages read user
          // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
          hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-@@ -88,6 +93,14 @@ fn build() -> &'static [u8; 32] {
+@@ -88,6 +94,14 @@ fn build() -> &'static [u8; 32] {
              }
              hash.update(&[0]);
          }
@@ -6326,7 +6353,7 @@ index 5d1d424..13934d5 100644
          // And which clean-up passes ran over the translated code.
          hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
          *hash.finalize().as_bytes()
-@@ -318,6 +331,42 @@ fn encode(s: &HostShader) -> Vec<u8> {
+@@ -318,6 +332,42 @@ fn encode(s: &HostShader) -> Vec<u8> {
          word(&mut out, u32::from(slot));
          word(&mut out, entry);
      }
@@ -6369,7 +6396,7 @@ index 5d1d424..13934d5 100644
      out
  }
  
-@@ -403,6 +452,59 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+@@ -403,6 +453,59 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
      for _ in 0..n {
          slot_views.push((u8::try_from(r.word()?).ok()?, r.word()?));
      }
@@ -6429,7 +6456,7 @@ index 5d1d424..13934d5 100644
      r.0.is_empty().then_some(HostShader {
          stage,
          dxil,
-@@ -418,6 +520,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
+@@ -418,6 +521,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
          lds_meetings,
          constant_reads,
          slot_views,
@@ -6438,10 +6465,29 @@ index 5d1d424..13934d5 100644
  }
  
 diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
-index 618ed69..9c77426 100644
+index 618ed69..20ad1df 100644
 --- a/crates/larp-gpu/src/shader_replace.rs
 +++ b/crates/larp-gpu/src/shader_replace.rs
-@@ -1176,6 +1176,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
+@@ -1042,6 +1042,18 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static
+     } else {
+         o3_variant?
+     };
++    // `LARP_RT_MISS` (auto-enabled on cards below DXR Tier 1.1): a replacement that
++    // traces acceleration structures would be refused by the host (`0x80070057`) and
++    // its dispatches dropped, leaving uninitialized VRAM garbage (rainbow/blue/white
++    // specks). Use our translator's clean-miss lowering instead.
++    if larp_shader::emit::sites::missed() && (!file.views.is_empty() || file.heap) {
++        tracing::info!(
++            hash,
++            stage,
++            "shader replacement passed over: it traces structures, LARP_RT_MISS active (translator emits clean misses)"
++        );
++        return None;
++    }
+     let with = match with_views(host, &file.views) {
+         Ok(with) => with,
+         Err(why) => {
+@@ -1176,6 +1188,7 @@ pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> O
          lds_meetings: [0; 2],
          constant_reads: Vec::new(),
          slot_views: Vec::new(),
@@ -8474,6 +8520,81 @@ index e2ce999..2a870ff 100644
 +        }
 +    }
 +}
+diff --git a/crates/larp-shader/src/emit/rayquery.rs b/crates/larp-shader/src/emit/rayquery.rs
+index a36fd30..73d422b 100644
+--- a/crates/larp-shader/src/emit/rayquery.rs
++++ b/crates/larp-shader/src/emit/rayquery.rs
+@@ -71,6 +71,9 @@ impl<'a> Lower<'a> {
+     /// A synthetic instruction of [`sites`].
+     pub(super) fn synthetic(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic) -> Result<(), Why> {
+         let site = sites::site(s.site).ok_or("a ray-query site not in the table")?;
++        if sites::missed() && s.kind != Kind::Init {
++            return self.synthetic_missed(inst, b, i, s, site);
++        }
+         match s.kind {
+             Kind::Init => {
+                 let zero = self.s.m.i32(0);
+@@ -96,6 +99,60 @@ impl<'a> Lower<'a> {
+         }
+     }
+ 
++    /// [`Lower::synthetic`] with `LARP_RT_MISS` active ([`sites::missed`]): every query
++    /// misses cleanly with no acceleration structure bound and no DXR 1.1 `RayQuery` emitted
++    /// (credited to `cicicitroen/pascal-gtx10`, GPL-3.0-or-later).
++    fn synthetic_missed(&mut self, inst: &Inst, b: usize, i: usize, s: Synthetic, site: &sites::Site) -> Result<(), Why> {
++        let zero = self.s.m.i32(0);
++        let (mut regs, mut vals) = (Vec::new(), Vec::new());
++        let guard = match s.kind {
++            Kind::Init | Kind::Trace | Kind::Commit => return Ok(()),
++            Kind::Proceed => {
++                self.write_placed(inst, s.proceed(), zero, None);
++                return Ok(());
++            }
++            Kind::Query | Kind::Committed => {
++                let guard = self.guard(b, i)?;
++                for &(reg, meaning) in site.outputs {
++                    let v = match meaning {
++                        Meaning::Hit | Meaning::Instance | Meaning::Zero => zero,
++                        Meaning::CommittedTOrEntry | Meaning::HitKind | Meaning::BaryI | Meaning::BaryJ => {
++                            let v = inst.read(Reg::V(reg)).ok_or("an unread output register")?;
++                            self.i32_of(v)?
++                        }
++                        Meaning::T => return Err("an output a missed query cannot give"),
++                    };
++                    regs.push(Reg::V(reg));
++                    vals.push(v);
++                }
++                if s.kind == Kind::Committed {
++                    for reg in s.committed_fields() {
++                        regs.push(reg);
++                        vals.push(zero);
++                    }
++                }
++                guard
++            }
++            Kind::Candidate => {
++                let body = site.body.as_ref().ok_or("a candidate at a site without a body")?;
++                let guard = self.guard(b, i)?;
++                for &(reg, _) in body.candidates {
++                    regs.push(Reg::V(reg));
++                    vals.push(zero);
++                }
++                for reg in s.candidate_fields() {
++                    regs.push(reg);
++                    vals.push(zero);
++                }
++                guard
++            }
++        };
++        for (reg, v) in regs.into_iter().zip(vals) {
++            self.write_placed(inst, reg, v, guard);
++        }
++        Ok(())
++    }
++
+     /// The value of output `reg` with this meaning after the query: `hit` and the committed
+     /// t (when the site gives it), the register's value at E read from `inst`.
+     fn output(&mut self, inst: &Inst, reg: u8, meaning: Meaning, hit: V, t: Option<V>) -> Result<V, Why> {
 diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
 index fc5b2dd..dac851b 100644
 --- a/crates/larp-shader/src/emit/shader.rs
@@ -8833,18 +8954,72 @@ index fc5b2dd..dac851b 100644
  }
  
  #[cfg(test)]
+diff --git a/crates/larp-shader/src/emit/sites.rs b/crates/larp-shader/src/emit/sites.rs
+index 03af746..f7e2351 100644
+--- a/crates/larp-shader/src/emit/sites.rs
++++ b/crates/larp-shader/src/emit/sites.rs
+@@ -64,10 +64,45 @@ use crate::ir::{Block, EXEC, Exit, Inst, Program, Reg, Value};
+ use crate::structure::{Atom, Bool, Bools, Structured};
+ use crate::ShaderError;
+ 
++/// Whether the host GPU lacks DXR Tier 1.1 inline ray queries (set once at
++/// D3D12 device init by `larp-gpu::host::require_ray_queries`).
++static HOST_NO_RT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++/// Records whether the host device lacks DXR Tier 1.1 (`LARP_RT_MISS` auto default).
++pub fn set_host_no_rt(no_rt: bool) {
++    HOST_NO_RT.store(no_rt, std::sync::atomic::Ordering::Relaxed);
++}
++
+ /// Whether the sites with a candidate body count their lanes, candidates, commits and hits
+ /// and keep samples of the hits ([`SLOT_RT_COUNTS`]; diagnostics builds).
+ pub fn counted() -> bool {
+-    cfg!(feature = "diagnostics")
++    cfg!(feature = "diagnostics") && !missed()
++}
++
++/// Pure decision function for `LARP_RT_MISS`:
++/// - Explicit `0`/`off`/`false`/`no` disables it.
++/// - Explicit `1`/`on`/`true`/`yes` enables it.
++/// - Unset/empty defaults to `host_no_rt` (on automatically for Volta / Pascal / RDNA 1
++///   cards below DXR Tier 1.1; off on RTX / RDNA 2+ cards).
++///
++/// Idea & clean-miss lowering credited to `cicicitroen/pascal-gtx10` (GPL-3.0-or-later):
++/// on cards below DXR Tier 1.1, pipelines emitting host `RayQuery` are refused by the
++/// driver (`0x80070057`) and their dispatches dropped, leaving uninitialized VRAM garbage
++/// (blue/white/rainbow specks on glossy surfaces, hair, skin, and dark scenes). Emitting
++/// clean misses lets those shaders compile and run the title's own miss fallbacks.
++pub fn missed_for(host_no_rt: bool, env_val: Option<&str>) -> bool {
++    match env_val.map(str::trim) {
++        Some(v) if v.eq_ignore_ascii_case("0") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("no") => false,
++        Some(v) if v.eq_ignore_ascii_case("1") || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") => true,
++        _ => host_no_rt,
++    }
++}
++
++/// Whether ray-query sites are lowered as clean misses without host DXR Tier 1.1.
++/// One of [`crate::SWITCHES`].
++pub fn missed() -> bool {
++    let env = std::env::var("LARP_RT_MISS").ok();
++    missed_for(HOST_NO_RT.load(std::sync::atomic::Ordering::Relaxed), env.as_deref())
+ }
+ 
+ /// D3D12 ray flags.
 diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
-index 49e4b20..7d2f833 100644
+index 49e4b20..87e7760 100644
 --- a/crates/larp-shader/src/lib.rs
 +++ b/crates/larp-shader/src/lib.rs
-@@ -91,6 +91,7 @@ pub fn sources() -> &'static [&'static str] {
+@@ -91,8 +91,10 @@ pub fn sources() -> &'static [&'static str] {
  /// The switches the translation of a shader reads (`LARP_...`): part of
  /// what a kept translation was made with.
  pub const SWITCHES: &[&str] = &[
 +    "LARP_HEAP_FIRST_LANE",
      "LARP_LOOP_REPORT",
      "LARP_MESH_EDGE_FLAGS",
++    "LARP_RT_MISS",
      "LARP_SHADER_LOOP_LIMIT",
+     "LARP_SHADER_OPT",
+ ];
 diff --git a/docs/environment-variables.md b/docs/environment-variables.md
 index 140c3da..48733b1 100644
 --- a/docs/environment-variables.md
