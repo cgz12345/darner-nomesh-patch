@@ -89,25 +89,23 @@ use windows::core::Interface;
 use crate::host::HostList;
 
 // D3D12_BARRIER_SYNC bits.
-pub(crate) const SYNC_NONE: u32 = 0;
-pub(crate) const SYNC_ALL: u32 = 0x1;
+mod scope;
+pub(crate) use scope::{ACCESS_COMMON, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_NONE};
+use scope::{ACCESS_NO_ACCESS, texture_scope};
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
-pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
-const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
-pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
@@ -222,8 +220,6 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
-    // (ALL names every stage: no other bit goes with it. NONE goes with no
-    // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
@@ -244,15 +240,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         }
         _ => (layout, access, sync),
     };
-    // The enhanced-barrier spec requires NONE to pair with NO_ACCESS and
-    // ALL to stand alone. Widen malformed title scopes conservatively.
-    let sync = if sync & SYNC_ALL != 0 {
-        SYNC_ALL
-    } else if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
-        SYNC_ALL
-    } else {
-        sync
-    };
+    let (access, sync) = texture_scope(layout, access, sync);
     (layout, access, sync)
 }
 
@@ -339,8 +327,8 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let held = if layout == LAYOUT_UNDEFINED { ACCESS_NO_ACCESS } else { ACCESS_COMMON };
+    let (held, sync) = texture_scope(layout, held, SYNC_ALL);
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -1625,7 +1613,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sync_none_is_kept_only_with_no_access() {
+    fn texture_sides_do_not_depend_on_submission_boundaries() {
         let cases = [
             (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
             (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
@@ -1640,11 +1628,11 @@ mod tests {
 
         assert_eq!(
             side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
+            (LAYOUT_GENERIC_READ, ACCESS_COMMON, SYNC_ALL),
         );
         assert_eq!(
             side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_ALL),
         );
     }
 

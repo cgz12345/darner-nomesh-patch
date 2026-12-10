@@ -6,6 +6,9 @@ on:
     paths:
       - tests/d3d12-repro/**
       - .github/workflows/d3d12-barrier-scope.yml
+      - larp/crates/larp-gpu/src/barriers.rs
+      - larp/crates/larp-gpu/src/barriers/scope.rs
+      - patches/larp-nomesh-compat.patch
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,6 +21,15 @@ jobs:
       - name: Install matching DirectX Agility SDK
         shell: pwsh
         run: nuget install Microsoft.Direct3D.D3D12 -Version 1.620.2 -OutputDirectory packages -NonInteractive
+      - name: Test and compile actual production policy
+        shell: pwsh
+        run: |
+          rustc --edition=2024 --test larp/crates/larp-gpu/src/barriers/scope.rs -o barrier_policy_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\barrier_policy_tests.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --edition=2024 --crate-type cdylib tests/d3d12-repro/policy.rs -o barrier_policy.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Compile synthetic test
         shell: pwsh
         run: |
@@ -38,3 +50,24 @@ jobs:
             if ($LASTEXITCODE -ne 0) { $failed = $true }
           }
           if ($failed) { exit 1 }
+
+  larp:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Production barrier unit tests
+        working-directory: larp
+        shell: pwsh
+        run: cargo test --locked -p larp-gpu --lib barriers::
+      - name: Check unified patch against pinned upstream
+        shell: pwsh
+        run: |
+          git init upstream
+          git -C upstream remote add origin https://github.com/larpcity/larp.git
+          git -C upstream fetch --depth=1 origin 038c34ec15f6b2d7be508ca55ac2107bce38ffdd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C upstream checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C upstream apply --check ../patches/larp-nomesh-compat.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -4,6 +4,8 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <cstdio>
+#include <cstdint>
+#include <utility>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -20,6 +22,20 @@ static void check(HRESULT hr, const char* operation) {
         std::fprintf(stderr, "%s failed: 0x%08lx\n", operation, static_cast<unsigned long>(hr));
         throw std::runtime_error(operation);
     }
+}
+
+static void apply_policy(D3D12_TEXTURE_BARRIER& barrier, bool before) {
+    static HMODULE module = LoadLibraryW(L"barrier_policy.dll");
+    if (!module) throw std::runtime_error("load production barrier policy");
+    using Policy = std::uint64_t (*)(std::uint32_t, std::uint32_t, std::uint32_t);
+    static auto policy = reinterpret_cast<Policy>(GetProcAddress(module, "larp_texture_scope"));
+    if (!policy) throw std::runtime_error("resolve production barrier policy");
+    auto& layout = before ? barrier.LayoutBefore : barrier.LayoutAfter;
+    auto& access = before ? barrier.AccessBefore : barrier.AccessAfter;
+    auto& sync = before ? barrier.SyncBefore : barrier.SyncAfter;
+    const auto result = policy(std::uint32_t(layout), std::uint32_t(access), std::uint32_t(sync));
+    access = static_cast<D3D12_BARRIER_ACCESS>(result >> 32);
+    sync = static_cast<D3D12_BARRIER_SYNC>(result & 0xffffffffu);
 }
 
 static bool run(const char* name, bool separate, bool fixed, bool widen_only = false, bool before = false, bool common = false, bool same_list = false, bool alias = false) {
@@ -117,24 +133,25 @@ static bool run(const char* name, bool separate, bool fixed, bool widen_only = f
     barrier.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
     barrier.AccessAfter = fixed ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_NO_ACCESS;
     barrier.LayoutBefore = barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_DEST;
-    if (widen_only || common) {
+    if (widen_only) {
         barrier.SyncAfter = D3D12_BARRIER_SYNC_ALL;
-        barrier.AccessAfter = common ? D3D12_BARRIER_ACCESS_COMMON : D3D12_BARRIER_ACCESS_NO_ACCESS;
+        barrier.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
     }
     if (before) {
-        barrier.SyncBefore = (widen_only || common) ? D3D12_BARRIER_SYNC_ALL : D3D12_BARRIER_SYNC_NONE;
-        barrier.AccessBefore = common ? D3D12_BARRIER_ACCESS_COMMON : D3D12_BARRIER_ACCESS_NO_ACCESS;
+        barrier.SyncBefore = widen_only ? D3D12_BARRIER_SYNC_ALL : D3D12_BARRIER_SYNC_NONE;
+        barrier.AccessBefore = D3D12_BARRIER_ACCESS_NO_ACCESS;
         barrier.SyncAfter = D3D12_BARRIER_SYNC_COPY;
         barrier.AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST;
     }
     if (alias) {
         barrier.SyncBefore = D3D12_BARRIER_SYNC_COPY;
-        barrier.SyncAfter = common ? D3D12_BARRIER_SYNC_ALL : D3D12_BARRIER_SYNC_NONE;
+        barrier.SyncAfter = D3D12_BARRIER_SYNC_NONE;
         barrier.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
         barrier.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
         barrier.LayoutBefore = D3D12_BARRIER_LAYOUT_COPY_DEST;
         barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_UNDEFINED;
     }
+    if (common) apply_policy(barrier, before);
     barrier.pResource = texture.Get();
     barrier.Subresources.IndexOrFirstMipLevel = 0xffffffffu;
     D3D12_BARRIER_GROUP group{};
@@ -149,21 +166,24 @@ static bool run(const char* name, bool separate, bool fixed, bool widen_only = f
         std::swap(barrier.SyncBefore, barrier.SyncAfter);
         std::swap(barrier.AccessBefore, barrier.AccessAfter);
         barrier.Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
+        if (common) apply_policy(barrier, true);
         copy_list->Barrier(1, &group);
     }
     copy_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     for (auto& list : lists) {
         HRESULT closed = list->Close();
         if (FAILED(closed)) {
+            bool expected_rejection = false;
             for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
                 SIZE_T size = 0;
                 check(info->GetMessage(i, nullptr, &size), "GetMessage size");
                 std::vector<unsigned char> message_bytes(size);
                 auto* message = reinterpret_cast<D3D12_MESSAGE*>(message_bytes.data());
                 check(info->GetMessage(i, message, &size), "GetMessage");
+                if (unsigned(message->ID) == 1331) expected_rejection = true;
                 std::printf("[%s] close id=%u severity=%u %s\n", name, unsigned(message->ID), unsigned(message->Severity), message->pDescription);
             }
-            if (widen_only && !alias) {
+            if (widen_only && !alias && expected_rejection) {
                 std::printf("[%s] expected close rejection result=PASS\n", name);
                 return true;
             }
