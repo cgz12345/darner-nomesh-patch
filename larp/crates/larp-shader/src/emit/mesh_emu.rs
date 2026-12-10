@@ -91,6 +91,14 @@ impl MeshEmu {
     pub fn group_bytes(&self) -> u32 {
         self.prim_offset_bytes() + self.max_primitives * self.prim_stride_bytes()
     }
+
+    pub fn fast_group_bytes(&self) -> u32 {
+        compact_mesh_group_bytes(self.max_primitives, self.prim_dwords)
+    }
+}
+
+pub(super) fn compact_mesh_group_bytes(max_primitives: u32, prim_dwords: u32) -> u32 {
+    max_primitives * (1 + prim_dwords) * 4
 }
 
 #[derive(Clone, Copy)]
@@ -783,6 +791,10 @@ mod tests {
         let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).expect("index compute");
         let emu = cs.mesh_emu.as_ref().expect("mesh layout");
         assert_eq!((emu.max_vertices, emu.max_primitives), (3,1));
+        let minimal = lower::with_mesh_vertex_indexed(|| lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit))).expect("only hardware indices");
+        assert_eq!(minimal.mesh_emu.as_ref(), Some(emu));
+        assert_eq!(emu.fast_group_bytes(), 4);
+        assert!(!lower::mesh_fast_translation());
         for indexed in [false, true] {
             let plan = vertex_plan(emu, None).expect("plan");
             let vs = lower::with_mesh_vertex(plan, || {
@@ -869,5 +881,10 @@ mod tests {
         assert_eq!(emu.vertex_stride_bytes(), 16);
         assert_eq!(emu.prim_offset_bytes(), 256 + 64 * 16);
         assert_eq!(emu.group_bytes(), 256 + 64 * 16);
+        assert_eq!(emu.fast_group_bytes(), 256);
+        let mut with_primitives = emu.clone();
+        with_primitives.prim_dwords = 3;
+        assert_eq!(with_primitives.fast_group_bytes(), 1024);
+        assert_eq!(with_primitives.group_bytes(), 2048);
     }
 }

@@ -45,7 +45,7 @@ const SRVS: u32 = 6;
 const TABLES: u32 = 96;
 
 /// The constants' 32-bit values (`Constants` in the shader).
-const CONSTANTS: u32 = 16;
+const CONSTANTS: u32 = 20;
 
 /// The passes, by the shader's PASS number.
 const CLEAR: usize = 0;
@@ -104,6 +104,8 @@ struct Constants {
     near: f32,
     far: f32,
     pad: u32,
+    vsz: [u32; 2],
+    vsz_a: [u32; 2],
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
@@ -120,6 +122,7 @@ pub(crate) struct Frame<'a> {
     pub format: DXGI_FORMAT,
     /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
     pub render: [u32; 2],
+    pub vectors_size: [u32; 2],
     pub vectors_scale: [f32; 2],
     /// The two plane distances, in the title's order.
     pub planes: [f32; 2],
@@ -254,6 +257,8 @@ struct History {
     depth: Option<ID3D12Resource>,
     vectors: Option<ID3D12Resource>,
     render: [u32; 2],
+    vectors_size: [u32; 2],
+    depth_inverted: bool,
     vectors_scale: [f32; 2],
     valid: bool,
 }
@@ -337,6 +342,20 @@ fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
     }
 }
 
+fn render_motion_scale(scale: [f32; 2], render: [u32; 2], vectors: [u32; 2]) -> [f32; 2] {
+    [0, 1].map(|i| {
+        let v = if scale[i] == 0.0 { 1.0 } else { scale[i] };
+        v * (render[i] as f32 / vectors[i].max(1) as f32)
+    })
+}
+
+#[test]
+fn motion_scale_is_in_depth_grid_pixels() {
+    assert_eq!(render_motion_scale([1920.0, -1080.0], [960, 540], [1920, 1080]), [960.0, -540.0]);
+    assert_eq!(render_motion_scale([960.0, -540.0], [960, 540], [960, 540]), [960.0, -540.0]);
+    assert_eq!(render_motion_scale([0.0, 0.0], [960, 540], [960, 540]), [1.0, 1.0]);
+}
+
 impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
@@ -384,6 +403,8 @@ impl Context {
                 depth: None,
                 vectors: None,
                 render: [0, 0],
+                vectors_size: [0, 0],
+                depth_inverted: false,
                 vectors_scale: [0.0, 0.0],
                 valid: false,
             }),
@@ -393,7 +414,7 @@ impl Context {
 
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
     /// at even steps; Err: what failed.
-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
+    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame, retired: &mut Vec<ID3D12Resource>) -> Result<(), String> {
         let host = crate::host::host().ok_or("no host device")?;
         let device = &host.device;
         let shared = shared(device)?;
@@ -425,14 +446,17 @@ impl Context {
             })
         };
         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+            let new_depth = make_resource(&like(f.depth), HISTORY_REST, "the depth before")?;
+            let new_vectors = make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?;
+            retired.extend(history.depth.replace(new_depth));
+            retired.extend(history.vectors.replace(new_vectors));
             history.valid = false;
         }
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
             return Err("no copies of the frame before".to_owned());
         };
-        let show_b = !history.valid || f.reset;
+        let show_b = !history.valid || f.reset || history.render != f.render
+            || history.vectors_size != f.vectors_size || history.depth_inverted != f.depth_inverted;
         let mut flags = switches();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
@@ -443,13 +467,15 @@ impl Context {
         if show_b {
             flags |= F_SHOW_B;
         }
-        let a_render = if history.valid { history.render } else { f.render };
-        let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
+        let a_render = if show_b { f.render } else { history.render };
+        let a_vectors_size = if show_b { f.vectors_size } else { history.vectors_size };
+        let b_scale = render_motion_scale(f.vectors_scale, f.render, f.vectors_size);
+        let a_scale = if show_b { b_scale } else { history.vectors_scale };
         let base = Constants {
             rsz: [f.render[0].max(1), f.render[1].max(1)],
             rsz_a: [a_render[0].max(1), a_render[1].max(1)],
             osz: f.size,
-            vscale: f.vectors_scale,
+            vscale: b_scale,
             vscale_a: a_scale,
             t: 0.5,
             level: 0,
@@ -457,6 +483,8 @@ impl Context {
             near: f.planes[0],
             far: f.planes[1],
             pad: 0,
+            vsz: f.vectors_size,
+            vsz_a: a_vectors_size,
         };
 
         // The tables: one per generated frame, alike but for the output.
@@ -578,7 +606,9 @@ impl Context {
             copy(f.vectors, &vectors_a);
         }
         history.render = f.render;
-        history.vectors_scale = f.vectors_scale;
+        history.vectors_size = f.vectors_size;
+        history.depth_inverted = f.depth_inverted;
+        history.vectors_scale = b_scale;
         history.valid = true;
         Ok(())
     }

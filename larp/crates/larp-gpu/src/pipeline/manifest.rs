@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 15] = [
+const RUNTIME_ONLY: [&str; 23] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -64,6 +64,14 @@ const RUNTIME_ONLY: [&str; 15] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_BENCH_CSV",
+    "LARP_SESSION_WATCH",
+    "LARP_STALL_S",
+    "LARP_STACKS",
+    "LARP_STACKS_AT_KILL",
+    "LARP_TITLE_WATCHDOG",
+    "LARP_FOCUS_MASK_CLEAR",
+    "LARP_MESH_ROOT_DELTA",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -445,7 +453,9 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), the host float mode (`host_float_bits`), whether the host is NVIDIA, and every switch a translation reads
+/// (`host_uses_wave32`), the host's float lowering mode
+/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
+/// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
 /// whatever their prefix, so none is left to [`blob_env`]; the sources, that
@@ -648,7 +658,7 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
+        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())

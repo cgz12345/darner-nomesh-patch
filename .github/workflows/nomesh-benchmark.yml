@@ -1,0 +1,23 @@
+name: NoMesh benchmark system tests
+on:
+  push:
+    branches: [test, fsr-fg-fixes, ff7-fast-benchmark]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: python -m pip install pillow
+      - run: python tools/test-nomesh-bench.py
+      - run: python tools/test-nomesh-mvfg.py
+      - run: python tools/test-package-dittosr.py
+      - run: python tools/bench-nomesh-diff.py --reps 30
+      - run: |
+          rustc --edition 2024 tests/benchmark-capture.rs -o /tmp/benchmark-capture
+          /tmp/benchmark-capture disabled
+          d=$(mktemp -d)
+          LARP_BENCH_CSV="$d/frames.csv" /tmp/benchmark-capture enabled

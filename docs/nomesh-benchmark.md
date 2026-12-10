@@ -1,0 +1,113 @@
+# NoMesh performance and correctness benchmark
+
+The benchmark is opt-in. It records the real title present intervals and the actual fast-path and dropped-draw counters, not generated FPS. Local/shared DXGI usage is sampled about once per second; these are sampled peaks, not exact allocation high-water marks. The ordinary launch does not create CSV files. GPU timestamps use the existing fence-verified card profiler; profile separately because the instrumentation has overhead. No game binaries, screenshots or caches belong in the repository.
+
+## Reference hierarchy
+
+1. Run the existing production shader/geometry regressions (Windows WARP render fixture, production compaction readback, D3D12 debug layer, and switch matrix). They have deterministic references and catch geometry/culling/ordering errors; passing them does not prove all title shaders are correct.
+2. For a fixed real scene, record baseline and candidate native frame timings with identical resolution, settings, save, camera, driver, clock/power settings and warmed or cold cache state. Do at least two paired runs in ABBA sequence. Repeat on GTX 10 series, Volta and RDNA1 separately; do not combine hardware.
+3. Capture corresponding clean screenshots after the speed measurement, with matching camera, time of day, animation and UI state. Use a native known-good reference where available. An identical black/broken baseline does not prove correct rendering. Exact pixel comparison is appropriate for deterministic synthetic fixtures; for temporal game frames use explicit tolerances and visually review changes.
+4. Collect GPU phase timings in a separate profiling run.
+
+## Example (Windows PowerShell)
+
+From the repository root, install Python 3.10+ and Pillow: `python -m pip install pillow`. Copy `docs/nomesh-benchmark-scenario.example.json` and fill in the real hardware, driver, scene, settings and screenshot thresholds before testing. The `--build` identifier should be a commit SHA or binary SHA-256; keep settings identical. The example uses direct launch; add the actual game launch arguments, or invoke our launcher via PowerShell.
+
+```powershell
+python tools/nomesh-bench.py record --run bench/A1 --scenario scenario.json --build BASELINE_SHA --mode baseline --fast 0 --duration 60 -- C:\larp\larp.exe C:\game\title.exe
+```
+
+When the game has reached the fixed scene and shader cache/streaming has settled, from another terminal:
+
+```powershell
+python tools/nomesh-bench.py mark --run bench/A1
+```
+
+A mark uses the current capture clock and starts five seconds later. Return to the game before the start, keep the scene fixed for 60 seconds, then capture the named screenshots into `bench/A1/quality/` (`scene.png`, etc.) and close normally. The actual local and shared memory, dropped draws and candidate fast hits are measured inside that window. No multi-swap-chain measurements are silently combined; specify `--window` if necessary.
+
+Repeat with candidate B1, B2, baseline A2. Candidate can also be a different build with `--fast 0` when testing unrelated streaming optimizations.
+
+```powershell
+python tools/nomesh-bench.py compare --baseline bench/A1 bench/A2 --candidate bench/B1 bench/B2 --out bench/report.json
+```
+
+The report contains mean native FPS, 1% low (inverse mean of slowest 1% frame times), median/p95/p99/worst frame time, stutter counts, sampled GPU-local and shared usage, dropped draws per frame, fast draws, MAE/RMSE/PSNR and pixel error fractions. The default acceptance gates require at least 3% FPS improvement in every pair, at most 3% 1%-low regression, at most 128 MiB sampled memory increase, no additional dropped draws, no observed crash markers, real fast-path activity if enabled, and every named screenshot within its explicit thresholds. Use `--min-fps-improvement 0` for a correctness-only comparison. No performance claim follows from a passing Python unit test.
+
+Optional: use `roi: [x,y,width,height]` and `min_nonblack_fraction` for known-visible phone UI, shadows or other critical areas. To compare with an independent golden image, put `golden/<label>.png` next to the scenario JSON and supply its lowercase SHA-256 as `golden_sha256` in the label's criteria. Both baseline and candidate must meet the golden gate; this deliberately does not hide a broken baseline. Perf sessions do not automatically capture screenshots because GPU readback can distort timing.
+
+For separate phase profiling, add `--profile` to the record invocation and repeat the mark. Then:
+
+```powershell
+python tools/nomesh-bench.py profile --run bench/ProfileA bench/ProfileB --out bench/phases.json
+```
+
+This uses actual GPU timestamps by phase and averages only complete reporting intervals contained in the measured window, weighted by frame count. Graphics and compute queue times can overlap, so do not sum them to predict FPS. Profiling runs are rejected by the headline FPS comparison.
+
+## Local system tests
+
+```powershell
+python tools/test-nomesh-bench.py
+rustc --edition 2024 tests/benchmark-capture.rs -o benchmark-capture.exe
+$env:LARP_BENCH_CSV = Join-Path (Get-Location) 'test-frames.csv'
+.\benchmark-capture.exe enabled
+Remove-Item Env:LARP_BENCH_CSV
+```
+
+The mock capture verifies the actual production CSV writer and escaping, independent of Windows D3D12. The Python tests include negative cases: incomplete data, image mismatch, missing fast execution and missing geometry draws. Real GPU accuracy and speed require the Windows tests and fixed scene runs above.
+
+## FF7 candidate branch
+
+The `ff7-fast-benchmark` branch adds a compact index/per-primitive scratch layout for the fast path, minimizes hardware-indexed writes when shader interface and DXIL validation permit, preserves the original indirect capacity before selecting the fast variant, and combines direct transition calls without removing the required barriers. The unchanged general path remains the fallback. The fast mode is still explicit `LARP_MESH_FAST=1` and remains excluded on AMD/Wine.
+
+For an algorithm-to-algorithm comparison, use `--fast 1` on both the baseline (`fsr-fg-fixes`) and candidate builds. For compatibility-versus-fast comparison, use 0 against 1. Neither variant should become default before the corresponding GPU correctness and representative scene measurements pass. Apply `patches/larp-nomesh-ff7-fast-benchmark.patch` after all eight preceding patches.
+
+The subsequent `larp-nomesh-fast-indirect-experimental.patch` extends the gated fast path to multi-record and counted indirect draws, using the same group map in compute and vertex reconstruction; the E2E fixture now checks that map and every indexed argument field. The fast path still requires safe shader bindings and sufficient scratch capacity.
+
+### Additional build and scene regressions
+
+Discussion #28 (GTX 1070) is a command-list recording failure, not a confirmed GPU hang. The four words logged in `args` are the command signature descriptors (type plus up to three fields), not the GPU indirect arguments. Do not blacklist the uninitialized union fields. Test with `LARP_MESH_EMU_COMPACT=0` and then with 1, changing nothing else, and correlate the command-list ID with any indirect refusal. All refusals count in the benchmark.
+
+Issue #14: cycle FSR settings in the same scene, using the same change sequence in baseline and candidate. Record native frame intervals and the first, two-second, and ten-second post-change memory reports; do not interpret transient history reset or sampled memory growth alone as a leak.
+
+Issue #13: upstream larpcity/larp #3729, #2156 and #4603 report the Series S focus-mask corruption on native mesh-capable hardware as well. The shared-address textures may have different extents. Compare Series S at low render scale, Series S at native render scale, and Series X in the same focus scene, FG off. Also check the gun-store overlay and exterior exposure. Discard-to-zero is not a complete mask reconstruction; the proposed upstream raw-address resource-sharing patch must not be copied wholesale without validating object lifetimes, alias transitions and descriptors.
+
+### Focus, frame generation, and CPU overhead candidate
+
+Apply `patches/larp-nomesh-focus-mvfg-performance-experimental.patch` after the indirect diagnostics patch. `LARP_FOCUS_MASK_CLEAR=1` is a default-off diagnostic derived from upstream larpcity/larp #3729: only full-resource discards of single-sample, single-layer, single-mip 1920x1080 RGBA8 or RG8 textures transitioning to a read layout are eligible. A shared zero upload buffer is used instead of recreating or aliasing the title's resources. Check whether corruption disappears and whether outlines are lost; compare against the same scene with the switch off. This is not a repair of the actual focus mask.
+
+MVFG now distinguishes depth/render size from motion vector size, converts motion to the depth grid, and keeps replaced depth/vector history alive until the present fence completes. Test equal-size and unequal-size motion grids, both directions of scale changes, and driving/phone scenes with FG off and on. The portable test checks the actual Rust/HLSL constant layout and a CPU coordinate reference, not GPU output.
+
+The patch also excludes operational benchmark/watchdog/diagnostic flags from the pipeline manifest, integrates contributor itszzshotz's #25 diagnostic hot-path ideas, and reuses cleared mesh batch allocations. Compare native FPS, 1% low and memory using identical warmed caches and switches. On command-list close failure the log now includes mesh usage, flush count, batch mode and compact mode. None of these changes constitute a confirmed hardware fix for #28 until the D3D12 debug-layer and actual gameplay tests pass.
+
+### CPU write-back and per-root recording candidate
+
+Apply `patches/larp-nomesh-cpu-root-delta-experimental.patch` after the focus/MVFG patch. For AVX2-capable x86-64 CPUs, the first/last changed-byte search uses 32-byte equality masks and bit scans. Empty, short, and unsupported CPU paths retain the original scalar semantics. A first/last-byte check handles changes at page boundaries. Deferred Mesh draws sharing a root signature and PSO now rebind only changed root-argument blocks or views. The first draw and every root/PSO change still fully bind; output, base and map bindings remain explicit.
+
+Actual Rust-kernel microbenchmark (old functions retained as baseline):
+
+```
+python tools/bench-nomesh-diff.py
+```
+
+Independent C++ reference benchmark (GCC, x86-64, AVX2 CPU):
+
+```
+g++ -O3 -std=c++20 -march=x86-64 tests/nomesh-diff-reference.cpp -o nomesh-diff-reference
+./nomesh-diff-reference
+```
+
+Linux AMD EPYC 9V45, GCC 14, 64 KiB pages, 64 pages, 300 repetitions and median of nine alternating runs. Reference implementations matched on 1,069,152 correctness cases.
+
+| Reference workload | Baseline ns/page | Candidate ns/page | Speedup |
+|---|---:|---:|---:|
+| Equal | 1560.52 | 1474.86 | 1.058x |
+| Single change in middle | 1789.55 | 1624.47 | 1.102x |
+| Sparse changes | 1227.88 | 1032.84 | 1.189x |
+| Dense changes | 3.86 | 3.94 | 0.981x |
+| Changes at both edges | 3.94 | 3.84 | 1.027x |
+
+The C++ baseline models the existing Rust fixed-block equality and byte search; the candidate models the AVX2 masks and boundary checks. These are native CPU timings of the reference algorithm, not measurements of the compiled Rust code, D3D12 driver, or gameplay. Actual Rust microbenchmark, D3D12 debug-layer and hardware scene runs remain required. The root-binding regression models 128 draws, eight views, one changing view per draw and four full binds: 1,024 previous view-write calls versus 156 candidate calls (84.77% fewer) with identical recorded root-view state. This excludes constants and fixed mesh-specific bindings and is an operation-count comparison, not a frame-rate estimate.
+
+For whole-game comparison use baseline revision `a5a3ee1` and the revision containing this patch, identical fast mode, graphics settings, save, driver and warmed cache. Run A1/B1/B2/A2 and use the existing benchmark comparison and phase profiler. Do not change settings or switch fast path between A/B when testing this CPU optimization.
+
+The v0.6.1 release guard adds `LARP_MESH_ROOT_DELTA=1` as an explicit opt-in; the original whole-stage binding policy is the default until device A/B validation. Record both runs with the same fast-path setting and only vary this runtime flag. This flag does not invalidate shader caches.

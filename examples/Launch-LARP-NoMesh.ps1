@@ -28,6 +28,10 @@ param(
     [ValidateSet('windowed', 'borderless')]
     [string]$DisplayMode = '',
     [int]$StreamBudget = 0,
+    [ValidateRange(0, 1048576)]
+    [int]$CardBudget = 0,
+    [ValidateRange(-1, 60000)]
+    [int]$PipelineWaitMs = -1,
     [switch]$DebugDred,
     [switch]$Reconfigure
 )
@@ -183,6 +187,8 @@ $env:LARP_SKIP_SHADOW_MESH = $ShadowMode
 $env:LARP_PROMPTS = $Prompts
 if ([string]::IsNullOrWhiteSpace($env:LARP_DSP_REVERB)) { $env:LARP_DSP_REVERB = '0' }
 
+if ($PipelineWaitMs -ge 0) { $env:LARP_PIPELINE_WAIT_MS = [string]$PipelineWaitMs }
+
 if ($DebugDred) {
     $env:LARP_D3D12_DRED = '1'
     $env:LARP_D3D12_DEBUG = '1'
@@ -191,6 +197,9 @@ if ($DebugDred) {
 $argList = @('run', '--execute', '--console', $Console)
 if ($StreamBudget -gt 0) {
     $argList += @('--stream-budget', "$StreamBudget")
+}
+if ($CardBudget -gt 0) {
+    $argList += @('--card-budget', "$CardBudget")
 }
 $argList += $resolvedGame
 
@@ -205,6 +214,7 @@ Write-Host "  Saves   : $dataDir"
 Write-Host "  Cache   : $cacheDir"
 Write-Host "  Log     : $logFile"
 Write-Host "  Shadows : $ShadowMode | Console: $Console | StreamBudget: $(if ($StreamBudget -gt 0) { "$StreamBudget MB" } else { 'auto' })"
+Write-Host "  CardBudget: $(if ($CardBudget -gt 0) { "$CardBudget MB" } else { 'auto' }) | PipelineWait: $(if ($env:LARP_PIPELINE_WAIT_MS) { "$env:LARP_PIPELINE_WAIT_MS ms" } else { 'default' })"
 Write-Host "  Keys    : F10=Settings, F9=FPS Overlay, F7=First-Person; Alt+Enter=Fullscreen"
 Write-Host "============================================================" -ForegroundColor Cyan
 

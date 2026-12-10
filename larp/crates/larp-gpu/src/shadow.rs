@@ -802,7 +802,7 @@ const NOT_WATCHED: u8 = 2;
 const DIFF_CHUNK: usize = 32;
 
 /// Where `a` and `b` first differ within their common length.
-fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+fn first_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -814,7 +814,7 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
 }
 
 /// Where `a` and `b` last differ within their common length.
-fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+fn last_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
     let len = a.len().min(b.len());
     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
@@ -827,6 +827,101 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
         .zip(&b_chunks[chunk])
         .rposition(|(x, y)| x != y)
         .map(|i| chunk * DIFF_CHUNK + i)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn first_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    let n = a.len().min(b.len());
+    let mut i = 0;
+    while i + 32 <= n {
+        let mask = unsafe {
+            let x = _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>());
+            let y = _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>());
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32)
+        };
+        if mask != 0 {
+            return Some(i + mask.trailing_zeros() as usize);
+        }
+        i += 32;
+    }
+    a[i..n].iter().zip(&b[i..n]).position(|(x, y)| x != y).map(|at| i + at)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn last_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
+    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+    let mut i = a.len().min(b.len());
+    while i >= 32 {
+        i -= 32;
+        let mask = unsafe {
+            let x = _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>());
+            let y = _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>());
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32)
+        };
+        if mask != 0 {
+            return Some(i + (31 - mask.leading_zeros()) as usize);
+        }
+    }
+    a[..i].iter().zip(&b[..i]).rposition(|(x, y)| x != y)
+}
+
+fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    if a.first().zip(b.first()).is_some_and(|(x, y)| x != y) {
+        return Some(0);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { first_difference_avx2(a, b) };
+    }
+    first_difference_scalar(a, b)
+}
+
+fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+    let n = a.len().min(b.len());
+    if n != 0 && a[n - 1] != b[n - 1] {
+        return Some(n - 1);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if a.len().min(b.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { last_difference_avx2(a, b) };
+    }
+    last_difference_scalar(a, b)
+}
+
+#[test]
+fn difference_bounds_match_scalar() {
+    for n in [0, 1, 15, 31, 32, 33, 63, 64, 65, 127, 128, 257] {
+        for start in 0..32 {
+            let a = vec![0x5a; n + start + 3];
+            let mut b = a.clone();
+            assert_eq!(first_difference(&a[start..start+n], &b[start..]), None);
+            assert_eq!(last_difference(&a[start..start+n], &b[start..]), None);
+            for at in 0..n {
+                b[start + at] ^= 0xff;
+                let x = &a[start..start+n];
+                let y = &b[start..];
+                assert_eq!(first_difference(x, y), first_difference_scalar(x, y));
+                assert_eq!(last_difference(x, y), last_difference_scalar(x, y));
+                b[start + at] ^= 0xff;
+            }
+        }
+    }
+    let mut seed = 0x9e3779b97f4a7c15u64;
+    for n in [4096, 65536] {
+        let a = vec![0x5a; n];
+        let mut b = a.clone();
+        for _ in 0..256 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            b[seed as usize % n] ^= 1;
+            assert_eq!(first_difference(&a, &b), first_difference_scalar(&a, &b));
+            assert_eq!(last_difference(&a, &b), last_difference_scalar(&a, &b));
+        }
+    }
 }
 
 /// The unit shader writes are looked for and put back in.
@@ -1713,7 +1808,7 @@ pub(crate) fn memory_line() {
     let waiting = crate::host::retired_waiting();
     tracing::info!(
         "memory: process {} MB private and resident; host copies of title memory {} alive {} MB; placed textures kept \
-         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}",
+         {}; snapshot buffers kept {} MB; submissions started and not finished {}; objects waiting for one to finish {}{}",
         crate::host::private_resident() >> 20,
         LIVE[0].load(Ordering::Relaxed),
         LIVE[1].load(Ordering::Relaxed) >> 20,
@@ -1721,6 +1816,7 @@ pub(crate) fn memory_line() {
         kept >> 20,
         started.saturating_sub(finished),
         waiting,
+        crate::host::commit_fields(crate::host::private_bytes(), crate::host::system_commit()),
     );
     tracing::info!(
         "  windows of title memory outside buffers {} alive {} MB ({} MB mapped in the card's memory), {} of them {} MB \
@@ -3775,27 +3871,27 @@ pub(crate) fn readback_written(start: u64) -> bool {
     true
 }
 
-/// The taken buffer at `start` is released (`crate::wcheap`): out of the
-/// table with its copy, which the lists that hold it keep alive. Returns
-/// whether one was there.
-pub(crate) fn let_go_taken(start: u64) -> bool {
-    let gone: Vec<Option<Arc<Shadow>>> = {
+/// Removes the taken copy and tells the heap pass which addresses can be mirrored
+/// again. The ownership range can outlive the shadow table entry.
+pub(crate) fn let_go_taken(start: u64, released_end: Option<usize>) {
+    let gone = {
         let mut map = buffers_mut();
         let keys: Vec<(u64, usize)> =
             map.range((start, 0)..=(start, usize::MAX)).filter(|(_, e)| e.taken).map(|(k, _)| *k).collect();
-        keys.into_iter()
-            .filter_map(|k| map.remove(&k))
-            .map(|e| {
-                crate::descriptor::stage::changed(start, e.end);
-                e.shadow
-            })
-            .collect()
+        let mut end = released_end.map_or(start, |end| end as u64);
+        let mut gone = Vec::new();
+        for key in keys {
+            if let Some(entry) = map.remove(&key) {
+                end = end.max(entry.end);
+                gone.extend(entry.shadow);
+            }
+        }
+        crate::descriptor::stage::changed(start, end);
+        gone
     };
-    let any = !gone.is_empty();
-    for shadow in gone.into_iter().flatten() {
+    for shadow in gone {
         crate::host::retire(shadow);
     }
-    any
 }
 
 /// Why a taken buffer's or a buffer object's bytes go up from title
@@ -4061,6 +4157,20 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 #[track_caller]
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
+}
+
+/// Returns true if `[address, address + len.max(1))` is covered by a
+/// streaming piece or a registered buffer in `BUFFERS`, without creating or
+/// touching any loose 4 MiB window.
+pub(crate) fn has_registered(address: u64, len: u64) -> bool {
+    let Some(end) = address.checked_add(len.max(1)) else {
+        return false;
+    };
+    if crate::pieces::holds(address, len) {
+        return true;
+    }
+    let map = buffers();
+    holding_span(&map, address, end).is_some()
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
@@ -5218,7 +5328,7 @@ mod window_reach_tests {
         // An unsized ask below the buffer reads on into it; one above does not.
         assert!(reaches_taken(taken - 0x40, taken - 0x3f, window_end, true));
         assert!(!reaches_taken(view, view + 1, window_end, true));
-        assert!(untake(taken as usize));
+        assert!(untake(taken as usize).is_some());
     }
 
     /// A sized ask through a window made before a buffer in it was taken,
@@ -5235,7 +5345,7 @@ mod window_reach_tests {
         assert!(reaches_taken(ask, ask + 0x200, window_end, false));
         // One that ends below the buffer does not.
         assert!(!reaches_taken(ask, ask + 0x100, window_end, false));
-        assert!(untake(taken as usize));
+        assert!(untake(taken as usize).is_some());
     }
 }
 

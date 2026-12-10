@@ -43,12 +43,12 @@ files = {
     ],
     "host.rs": ["join_ranges", "join_copy_ranges", "joining_ranges_compacts_in_place_without_changing_coverage", "automatic_shader_modes", "automatic_shader_modes_respect_hardware_and_explicit_forcing"],
     "mesh_emu.rs": [
-        "batch_enabled_for", "compact_enabled_for", "queue_enabled_for", "batch_limit_for",
-        "fast_enabled_for", "mesh_output_size_for", "safe_indirect_count", "fast_index_capacity",
+        "batch_enabled_for", "compact_enabled_for", "root_delta_enabled_for", "queue_enabled_for", "batch_limit_for",
+        "fast_enabled_for", "mesh_output_size_for", "changed_view", "delta_view_bindings_match_exact_replay", "safe_indirect_count", "fast_index_capacity",
         "compact_fits", "mesh_memory_limit", "mesh_ring_size", "mesh_pool_bytes",
         "mesh_pool_allowed", "bounded_group_cap", "mesh_switch_matrix",
         "mesh_indirect_count_and_compact_capacity_are_bounded", "mesh_pool_scales_slots_not_geometry_capacity",
-        "fast_indirect_never_reduces_original_group_capacity", "mesh_group_cap_never_exceeds_allocation",
+        "fast_indirect_never_reduces_original_group_capacity", "indirect_fast_cap", "indirect_fast_cap_preserves_coverage", "mesh_group_cap_never_exceeds_allocation",
     ],
     "wcdemand.rs": ["live_covers", "in_place_write_requires_one_whole_live_allocation"],
     "pager.rs": ["stream_budget_starved", "refused", "starvation_requires_a_full_period_and_budget_refusals",
@@ -94,6 +94,16 @@ parts.extend(extract("host.rs", name) for name in [
     "pair_dred_markers", "fault_in", "in_flight",
     "dred_markers_never_attribute_a_truncated_history_to_another_shader",
 ])
+parts.append(extract("draw.rs", "IndexView", "struct"))
+parts.extend(extract("draw.rs", name) for name in ["valid_index_view", "index_view_uses_legal_format_and_alignment"])
+parts.extend(extract("list.rs", name) for name in ["indirect_address", "indirect_address_rejects_invalid_ranges"])
+parts.append(extract("barriers/scope.rs", "LAYOUT_UNDEFINED", "const"))
+for name in ["LAYOUT_GENERIC_READ", "LAYOUT_SHADER_RESOURCE", "LAYOUT_DIRECT_GENERIC_READ", "LAYOUT_RENDER_TARGET", "ALL_SUBRESOURCES", "WHOLE"]:
+    parts.append(extract("barriers.rs", name, "const"))
+parts.extend(extract("barriers.rs", name) for name in ["focus_mask_candidate", "focus_mask_clear_is_narrow"])
+parts.extend(extract("mvfg.rs", name) for name in ["render_motion_scale", "motion_scale_is_in_depth_grid_pixels"])
+parts.append(extract("shadow.rs", "DIFF_CHUNK", "const"))
+parts.extend(extract("shadow.rs", name) for name in ["first_difference_scalar", "last_difference_scalar", "first_difference_avx2", "last_difference_avx2", "first_difference", "last_difference", "difference_bounds_match_scalar"])
 for file, names in files.items():
     parts.extend(extract(file, name) for name in names)
 save = "../../larp-hle/src/modules/xgamesave.rs"

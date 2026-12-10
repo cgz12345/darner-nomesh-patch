@@ -1,0 +1,297 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 0e067e3..b489fc2 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -5982,7 +5982,7 @@ impl State {
+             && Self::mesh_emu_batch_safe(&emu.cs_stage)
+             && p.stages.iter().all(Self::mesh_emu_batch_safe)
+         {
+-            let fast_cap = crate::mesh_emu::fast_index_capacity(bufs.compact_bytes, emu.info.max_primitives, cap);
++            let fast_cap = bufs.fast_group_cap(&emu.info);
+             if fast_cap != 0 {
+                 return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
+             }
+@@ -6177,8 +6177,10 @@ impl State {
+             }
+             let out_before = list.mesh_emu_take_output(slot.index);
+             let ib_before = list.mesh_emu_take_compact(slot.index);
+-            crate::mesh_emu::transition(l, &slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-            crate::mesh_emu::transition(l, &slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            crate::mesh_emu::transitions(l, &[
++                (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++            ]);
+             unsafe {
+                 l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                 l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+@@ -6188,10 +6190,13 @@ impl State {
+                 if let Some(param) = emu.cs_map_param {
+                     l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
+                 }
++                crate::cardzones::own(list, "mesh fast direct compute");
+                 l.Dispatch(count, 1, 1);
+             }
+-            crate::mesh_emu::transition(l, &slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+-            crate::mesh_emu::transition(l, &slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE);
++            crate::mesh_emu::transitions(l, &[
++                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
++            ]);
+             if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
+                 return false;
+             }
+@@ -6203,6 +6208,7 @@ impl State {
+                 l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
+                 l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                 if !crate::mesh_emu::skip_draw() {
++                    crate::cardzones::own(list, "mesh fast direct raster");
+                     if fast.indexed {
+                         l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                             BufferLocation: slot.compact_va,
+@@ -6389,9 +6395,9 @@ impl State {
+             && let Some(fast) = emu.fast.as_ref()
+             && Self::mesh_emu_batch_safe(&emu.cs_stage)
+             && p.stages.iter().all(Self::mesh_emu_batch_safe)
+-            && crate::mesh_emu::fast_index_capacity(bufs.compact_bytes, emu.info.max_primitives, cap) == cap
++            && let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info))
+         {
+-            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, cap);
++            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap);
+         }
+         let batching = crate::mesh_emu::batch_enabled();
+         let can_batch = single_fast
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index 86ac4e2..d3c1ea6 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -169,6 +169,11 @@ impl Buffers {
+         });
+         bounded_group_cap(self.output_bytes, group_bytes, limit)
+     }
++
++    pub(crate) fn fast_group_cap(&self, info: &larp_shader::emit::MeshEmu) -> u32 {
++        fast_index_capacity(self.compact_bytes, info.max_primitives, self.group_cap(info.fast_group_bytes()))
++    }
++
+ }
+ 
+ fn bounded_group_cap(output_bytes: u64, group_bytes: u32, limit: u32) -> u32 {
+@@ -431,6 +436,10 @@ pub(crate) fn safe_indirect_count(available: u64, stride: u32, max: u32, offset:
+         .min(1 + (last - offset) / stride) as u32
+ }
+ 
++pub(crate) fn indirect_fast_cap(baseline: u32, fast: u32) -> Option<u32> {
++    (baseline != 0 && fast >= baseline).then_some(fast)
++}
++
+ pub(crate) fn fast_index_capacity(bytes: u64, max_primitives: u32, cap: u32) -> u32 {
+     let stride = u64::from(max_primitives) * 12;
+     if stride == 0 {
+@@ -1951,6 +1960,15 @@ mod tests {
+         assert_eq!(fast_index_capacity(128 * 12 - 1, 1, 128), 127);
+     }
+ 
++    #[test]
++    fn indirect_fast_cap_preserves_coverage() {
++        assert_eq!(indirect_fast_cap(128, 127), None);
++        assert_eq!(indirect_fast_cap(128, 128), Some(128));
++        assert_eq!(indirect_fast_cap(128, 512), Some(512));
++        assert_eq!(indirect_fast_cap(0, 512), None);
++        assert_eq!(indirect_fast_cap(128, 0), None);
++    }
++
+     #[test]
+     fn mesh_group_cap_never_exceeds_allocation() {
+         assert_eq!(bounded_group_cap(4096, 0, 4096), 0);
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index cccc4d5..a0cd74d 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -1088,19 +1088,36 @@ impl HostPipeline {
+                     return None;
+                 }
+                 use larp_shader::emit::{self, validator::Validator};
+-                let mut cs = emit::translate_mesh_index_only(&ms_shader.container).ok()?;
+                 let (mut vs, indexed) = match emit::translate_mesh_vertex_indexed(&ms_shader.container, &emu_meta, ps_dxil) {
+                     Ok(vs) => (vs, true),
+                     Err(_) => (emit::translate_mesh_vertex(&ms_shader.container, &emu_meta, ps_dxil).ok()?, false),
+                 };
+-                if !mesh_fast_interface_matches(&ms_translated.host, &cs)
+-                    || !mesh_fast_interface_matches(&ms_translated.host, &vs)
+-                    || cs.mesh_emu.as_ref() != Some(&emu_meta)
+-                {
++                if !mesh_fast_interface_matches(&ms_translated.host, &vs) {
+                     return None;
+                 }
+                 let mut validator = Validator::load(Validator::default_path().as_deref()).ok()?;
+-                validator.validate(&mut cs.dxil).ok()?;
++                let compatible = |cs: &larp_shader::emit::HostShader| {
++                    mesh_fast_interface_matches(&ms_translated.host, cs)
++                        && cs.mesh_emu.as_ref() == Some(&emu_meta)
++                };
++                let minimal = if indexed {
++                    emit::translate_mesh_indices_indexed(&ms_shader.container).ok()
++                        .filter(compatible)
++                        .and_then(|mut cs| {
++                            validator.validate(&mut cs.dxil).ok()?;
++                            Some(cs)
++                        })
++                } else { None };
++                let indices_only = minimal.is_some();
++                let cs = match minimal {
++                    Some(cs) => cs,
++                    None => {
++                        let mut cs = emit::translate_mesh_index_only(&ms_shader.container).ok()?;
++                        if !compatible(&cs) { return None; }
++                        validator.validate(&mut cs.dxil).ok()?;
++                        cs
++                    }
++                };
+                 validator.validate(&mut vs.dxil).ok()?;
+                 let descriptor = |kind, register, visibility| D3D12_ROOT_PARAMETER1 {
+                     ParameterType: kind,
+@@ -1176,7 +1193,7 @@ impl HostPipeline {
+                 let gfx_pso = super::blobs::pipeline(&name, "mesh-fast-gfx", |cached| unsafe {
+                     host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
+                 }).ok()?;
+-                tracing::info!(shader = %ms_shader.hash, indexed, "mesh fast pipeline accepted");
++                tracing::info!(shader = %ms_shader.hash, indexed, indices_only, "mesh fast pipeline accepted");
+                 Some(FastMeshPipeline {
+                     cs_pso, cs_root, cs_ib_param, gfx_pso, gfx_root,
+                     gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed,
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index ed719a9..bc20d7a 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -7120,9 +7120,14 @@ impl<'a> Lower<'a> {
+         }
+         let index_bytes = max_primitives * 4;
+         let vertex_stride_bytes = vertex_dwords * 4;
+-        let prim_offset_bytes = index_bytes + max_vertices * vertex_stride_bytes;
++        let fast_layout = MESH_INDEX_ONLY.get() || self.vs.is_some();
++        let prim_offset_bytes = if fast_layout { index_bytes } else { index_bytes + max_vertices * vertex_stride_bytes };
+         let prim_stride_bytes = prim_dwords * 4;
+-        let group_bytes = prim_offset_bytes + max_primitives * prim_stride_bytes;
++        let group_bytes = if fast_layout {
++            super::mesh_emu::compact_mesh_group_bytes(max_primitives, prim_dwords)
++        } else {
++            prim_offset_bytes + max_primitives * prim_stride_bytes
++        };
+ 
+         if self.vs.is_some() {
+             let m = self.mesh_emu.as_mut().expect("mesh emu");
+@@ -7383,14 +7388,16 @@ impl<'a> Lower<'a> {
+         let mask1 = self.s.m.i8(1);
+         let align4 = self.s.m.i32(4);
+         let void = self.s.t.void;
+-        self.s.op(
+-            c,
+-            "rawBufferStore.i32",
+-            Attr::NoUnwind,
+-            void,
+-            140,
+-            &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
+-        );
++        if !MESH_VS_INDEXED.get() {
++            self.s.op(
++                c,
++                "rawBufferStore.i32",
++                Attr::NoUnwind,
++                void,
++                140,
++                &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
++            );
++        }
+         if MESH_INDEX_ONLY.get() {
+             let first = self.mesh_ib_first_vertex();
+             self.mesh_ib_store(flat, [first; 3]);
+@@ -15905,14 +15912,16 @@ impl<'a> Lower<'a> {
+         let mask1 = self.s.m.i8(1);
+         let align4 = self.s.m.i32(4);
+         let void = self.s.t.void;
+-        self.s.op(
+-            c,
+-            "rawBufferStore.i32",
+-            Attr::NoUnwind,
+-            void,
+-            140,
+-            &[uav, addr, undef, packed, undef, undef, undef, mask1, align4],
+-        );
++        if !MESH_VS_INDEXED.get() {
++            self.s.op(
++                c,
++                "rawBufferStore.i32",
++                Attr::NoUnwind,
++                void,
++                140,
++                &[uav, addr, undef, packed, undef, undef, undef, mask1, align4],
++            );
++        }
+         if MESH_INDEX_ONLY.get() {
+             let first = self.mesh_ib_first_vertex();
+             let c = self.cur;
+@@ -15936,7 +15945,7 @@ impl<'a> Lower<'a> {
+         if stores.is_empty() {
+             return Ok(());
+         }
+-        if (primitive && self.vs.is_some()) || (!primitive && MESH_INDEX_ONLY.get()) { return Ok(()); }
++        if (primitive && self.vs.is_some()) || (MESH_INDEX_ONLY.get() && (!primitive || MESH_VS_INDEXED.get())) { return Ok(()); }
+         let mut items: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(stores.len());
+         for &(id, col, value, half) in stores {
+             let x = self.i32_of(value)?;
+diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
+index 44a1929..c516a23 100644
+--- a/crates/larp-shader/src/emit/mesh_emu.rs
++++ b/crates/larp-shader/src/emit/mesh_emu.rs
+@@ -91,6 +91,14 @@ impl MeshEmu {
+     pub fn group_bytes(&self) -> u32 {
+         self.prim_offset_bytes() + self.max_primitives * self.prim_stride_bytes()
+     }
++
++    pub fn fast_group_bytes(&self) -> u32 {
++        compact_mesh_group_bytes(self.max_primitives, self.prim_dwords)
++    }
++}
++
++pub(super) fn compact_mesh_group_bytes(max_primitives: u32, prim_dwords: u32) -> u32 {
++    max_primitives * (1 + prim_dwords) * 4
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -783,6 +791,10 @@ mod tests {
+         let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).expect("index compute");
+         let emu = cs.mesh_emu.as_ref().expect("mesh layout");
+         assert_eq!((emu.max_vertices, emu.max_primitives), (3,1));
++        let minimal = lower::with_mesh_vertex_indexed(|| lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit))).expect("only hardware indices");
++        assert_eq!(minimal.mesh_emu.as_ref(), Some(emu));
++        assert_eq!(emu.fast_group_bytes(), 4);
++        assert!(!lower::mesh_fast_translation());
+         for indexed in [false, true] {
+             let plan = vertex_plan(emu, None).expect("plan");
+             let vs = lower::with_mesh_vertex(plan, || {
+@@ -869,5 +881,10 @@ mod tests {
+         assert_eq!(emu.vertex_stride_bytes(), 16);
+         assert_eq!(emu.prim_offset_bytes(), 256 + 64 * 16);
+         assert_eq!(emu.group_bytes(), 256 + 64 * 16);
++        assert_eq!(emu.fast_group_bytes(), 256);
++        let mut with_primitives = emu.clone();
++        with_primitives.prim_dwords = 3;
++        assert_eq!(with_primitives.fast_group_bytes(), 1024);
++        assert_eq!(with_primitives.group_bytes(), 2048);
+     }
+ }
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index cf7febe..cbad50b 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -435,6 +435,10 @@ pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderE
+     lower::with_mesh_index_only(|| translate(container))
+ }
+ 
++pub fn translate_mesh_indices_indexed(container: &[u8]) -> Result<HostShader, ShaderError> {
++    lower::with_mesh_vertex_indexed(|| lower::with_mesh_index_only(|| translate(container)))
++}
++
+ /// The mesh program of `container` as the `vs_6_6` of its emulated draw, in place of
+ /// [`unpack_vertex_shader`]: `SV_VertexID` names the group, primitive and corner as there; the
+ /// corner's vertex comes from the index word [`translate_mesh_index_only`]'s compute step

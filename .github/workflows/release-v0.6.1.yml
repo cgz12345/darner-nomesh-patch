@@ -1,0 +1,95 @@
+name: Verify and publish v0.6.1 prerelease
+on:
+  push:
+    branches: [test]
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: release-v0.6.1
+  cancel-in-progress: true
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: v0.6.1
+    steps:
+      - name: Refuse to publish twice
+        id: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'exists=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'exists=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Wait for matching Windows and benchmark gates
+        if: steps.release.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for workflow in d3d12-barrier-scope.yml build-test.yml nomesh-benchmark.yml; do
+            run=''
+            passed=false
+            for attempt in $(seq 1 660); do
+              run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?head_sha=$GITHUB_SHA&event=push&per_page=10" --jq '.workflow_runs[0].id // empty')
+              if [[ -n "$run" ]]; then
+                read -r sha status conclusion < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.head_sha,.status,(.conclusion // "pending")] | @tsv')
+                test "$sha" = "$GITHUB_SHA"
+                if [[ "$status" == completed ]]; then
+                  test "$conclusion" = success
+                  passed=true
+                  break
+                fi
+              fi
+              sleep 5
+            done
+            test "$passed" = true
+            if [[ "$workflow" == build-test.yml ]]; then
+              echo "BUILD_RUN=$run" >> "$GITHUB_ENV"
+            fi
+          done
+      - name: Download and verify the exact package
+        if: steps.release.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p incoming dist
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name larp-nomesh-test-win64 --dir incoming
+          (cd incoming && sha256sum -c SHA256SUMS.txt)
+          unzip -t incoming/larp-nomesh-test-win64.zip
+          test "$(unzip -p incoming/larp-nomesh-test-win64.zip BUILD-COMMIT.txt | tr -d '\r\n')" = "$GITHUB_SHA"
+          cp incoming/larp-nomesh-test-win64.zip "dist/larp-nomesh-$RELEASE_TAG-win64.zip"
+          (cd dist && sha256sum "larp-nomesh-$RELEASE_TAG-win64.zip" > SHA256SUMS.txt)
+      - name: Fast-forward main and create prerelease
+        if: steps.release.outputs.exists == 'false'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/test" --jq .object.sha)" = "$GITHUB_SHA"
+          test "$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .behind_by)" = 0
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/main" -f sha="$GITHUB_SHA" -F force=false --jq .object.sha
+          test "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+          cat > release-notes.md <<'NOTES'
+          ## v0.6.1 — Stability, upstream updates and performance experiments
+
+          **Prerelease:** v0.6.0 remains the stable release. Extract the complete ZIP into a clean folder and launch Play-LARP-NoMesh.cmd. AMD/NVIDIA feature detection is automatic; existing explicit overrides remain supported.
+
+          - Tracks upstream LARP v1.3.1-rc.3 plus the phone-wheel Ctrl input fix.
+          - Streaming pressure, smaller memory pools on low-VRAM GPUs, buffer ownership, and save recovery improvements.
+          - Bundles pinned DittoSR 0.7.1 in its own folder, with native 2x frame generation available as an explicit F10 choice. AMD FSR remains separate; DittoSR is not selected by default.
+          - FSR low-FPS edge/vehicle changes; MVFG handles separate depth and motion-vector grids and retires history textures with the presentation fence.
+          - Reduced CPU write-back work, diagnostic overhead and repeated mesh batch allocations; more informative indirect/command-list failure logs.
+          - Opt-in FF7-inspired index-only/recomputed vertex path (LARP_MESH_FAST=1, validated compatible NVIDIA shaders only), per-root binding updates (LARP_MESH_ROOT_DELTA=1) and focus mask diagnostic (LARP_FOCUS_MASK_CLEAR=1). These are off by default. The focus diagnostic does not reconstruct highlights.
+          - Repeatable A/B frame-time, 1% low, memory and screenshot-accuracy benchmark tools and source patch series are included.
+
+          Automated Windows build, source patch consistency, regression checks and package integrity are required to publish. Physical GPU performance, image fidelity, long-session stability, phone black screen, green focus overlay, collision crashes and #29 GTX 1080 Ti device removal remain unverified; please report full logs and exact settings. Keep frame generation off initially, leave experimental switches unset, and retain a working v0.6.0 folder and backed-up saves. Do not mix old shader replacement files with this executable. See the README for community compatibility reports (including RX 580 8GB and RX 5700 XT).
+          NOTES
+          printf '\nBuilt from commit `%s`.\n' "$GITHUB_SHA" >> release-notes.md
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "v0.6.1 — Stability and performance (prerelease)" --notes-file release-notes.md --prerelease --latest=false "dist/larp-nomesh-$RELEASE_TAG-win64.zip" dist/SHA256SUMS.txt
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease,isDraft,tagName,assets,url

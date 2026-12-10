@@ -1,0 +1,536 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index ff63669..e887e66 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -1007,6 +1007,117 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
+     unsafe { list7.Barrier(&groups[..count]) };
+ }
+ 
++fn focus_mask_candidate(layout: [u32; 2], flags: u32, sub: [u32; 6], width: u64, height: u32, format: i32, mips: u16, layers: u16, samples: u32) -> bool {
++    layout[0] == LAYOUT_UNDEFINED
++        && matches!(layout[1], LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ)
++        && flags == 1 && sub == WHOLE
++        && width == 1920 && height == 1080 && matches!(format, 28 | 49)
++        && mips == 1 && layers == 1 && samples == 1
++}
++
++#[test]
++fn focus_mask_clear_is_narrow() {
++    let layouts = [LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ];
++    assert!(focus_mask_candidate(layouts, 1, WHOLE, 1920, 1080, 28, 1, 1, 1));
++    assert!(focus_mask_candidate(layouts, 1, WHOLE, 1920, 1080, 49, 1, 1, 1));
++    assert!(!focus_mask_candidate(layouts, 0, WHOLE, 1920, 1080, 28, 1, 1, 1));
++    assert!(!focus_mask_candidate(layouts, 1, WHOLE, 1280, 720, 28, 1, 1, 1));
++    assert!(!focus_mask_candidate(layouts, 1, WHOLE, 1920, 1080, 28, 2, 1, 1));
++    assert!(!focus_mask_candidate(layouts, 1, WHOLE, 1920, 1080, 28, 1, 1, 4));
++    assert!(!focus_mask_candidate([LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ], 1, WHOLE, 1920, 1080, 28, 1, 1, 1));
++}
++
++fn focus_clear_on() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_FOCUS_MASK_CLEAR").as_deref() == Ok("1"))
++}
++
++fn focus_mask_indices(read: &Read) -> Vec<usize> {
++    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
++    if !focus_clear_on() {
++        return Vec::new();
++    }
++    read.textures.iter().enumerate().filter_map(|(i, t)| {
++        if t.layout[0] != LAYOUT_UNDEFINED || t.flags != 1 || t.sub != WHOLE
++            || !matches!(t.layout[1], LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ) {
++            return None;
++        }
++        if read.textures.iter().filter(|other| other.resource == t.resource).count() != 1 {
++            return None;
++        }
++        let texture = &read.copies[read.says[i].0].texture;
++        let d = unsafe { texture.GetDesc() };
++        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 {
++            return None;
++        }
++        focus_mask_candidate(t.layout, t.flags, t.sub, d.Width, d.Height, d.Format.0, d.MipLevels, d.DepthOrArraySize, d.SampleDesc.Count).then_some(i)
++    }).collect()
++}
++
++fn focus_zero_buffer() -> Option<std::sync::Arc<ID3D12Resource>> {
++    const SIZE: u64 = 1920 * 1080 * 4;
++    static BUFFER: std::sync::Mutex<Option<std::sync::Arc<ID3D12Resource>>> = std::sync::Mutex::new(None);
++    let mut buffer = BUFFER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    if let Some(b) = buffer.as_ref() {
++        return Some(b.clone());
++    }
++    let host = crate::host::host_if_initialized()?;
++    let (b, data) = host.upload_buffer(crate::hostmem::Pool::Copies, SIZE)?;
++    unsafe { std::ptr::write_bytes(data, 0, SIZE as usize) };
++    let b = std::sync::Arc::new(b);
++    *buffer = Some(b.clone());
++    Some(b)
++}
++
++fn record_focus_masks(list: &HostList, read: &Read, indices: &[usize], zero: &ID3D12Resource) {
++    use windows::Win32::Graphics::Direct3D12::{
++        D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
++        D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++    };
++    let mut first = read.textures.clone();
++    for &i in indices {
++        first[i].layout[1] = LAYOUT_COPY_DEST;
++        first[i].access[1] = ACCESS_COPY_DEST;
++        first[i].sync[1] = SYNC_COPY;
++    }
++    record(&list.list7, &read.kept, &first);
++    let mut after = Vec::with_capacity(indices.len());
++    for &i in indices {
++        let t = read.textures[i];
++        let texture = &read.copies[read.says[i].0].texture;
++        let d = unsafe { texture.GetDesc() };
++        let pitch = if d.Format.0 == 28 { 7680 } else { 3840 };
++        let from = D3D12_TEXTURE_COPY_LOCATION {
++            pResource: unsafe { std::mem::transmute_copy(zero) },
++            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                Offset: 0,
++                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: d.Format, Width: 1920, Height: 1080, Depth: 1, RowPitch: pitch },
++            } },
++        };
++        let to = D3D12_TEXTURE_COPY_LOCATION {
++            pResource: unsafe { std::mem::transmute_copy(texture) },
++            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
++            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
++        };
++        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
++        after.push(Texture {
++            sync: [SYNC_COPY, t.sync[1]],
++            access: [ACCESS_COPY_DEST, t.access[1]],
++            layout: [LAYOUT_COPY_DEST, t.layout[1]],
++            flags: 0,
++            ..t
++        });
++    }
++    record(&list.list7, &[], &after);
++    list.keep(zero);
++    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let n = COUNT.fetch_add(indices.len() as u64, std::sync::atomic::Ordering::Relaxed);
++    if n == 0 {
++        tracing::info!("focus mask: experimental discarded read masks cleared (LARP_FOCUS_MASK_CLEAR)");
++    }
++}
++
+ /// A title call `(count, groups)` on `list`: read, and recorded as one
+ /// `Barrier` call of its buffer entries as global barriers (those
+ /// ordering execute-indirect widened for the clamp's read,
+@@ -1040,8 +1151,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+         });
+         #[cfg(feature = "diagnostics")]
+         stated(list, read);
+-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
+-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
++        let mut zero_indices = focus_mask_indices(read);
++        let zero = if zero_indices.is_empty() { None } else { focus_zero_buffer() };
++        if zero.is_none() {
++            zero_indices.clear();
++        }
++        for (i, (texture, &(at, says))) in read.textures.iter().zip(&read.says).enumerate() {
++            list.stated(&read.copies[at], texture.sub, texture.layout[1], says || zero_indices.contains(&i));
+         }
+         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
+             list.twin_out(&read.copies[*at], twin, *sub);
+@@ -1052,7 +1168,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
+             }
+             #[cfg(feature = "diagnostics")]
+             crate::passes::by(stats::SITE_TITLE);
+-            record(&list.list7, &read.kept, &read.textures);
++            if let Some(zero) = zero.as_ref() {
++                record_focus_masks(list, read, &zero_indices, zero.as_ref());
++            } else {
++                record(&list.list7, &read.kept, &read.textures);
++            }
+             #[cfg(feature = "diagnostics")]
+             recorded(list, stats::SITE_TITLE);
+         }
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 48a37a6..9e4a9bc 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -2381,6 +2381,7 @@ pub(crate) fn present(
+     let mut car = p.car.take();
+     let mut car_old = None;
+     let mut car_table = None;
++    let mut mvfg_retired = Vec::new();
+     let ran = p.run(host, CARD_KEPT, |list, zones| {
+         if feature.is_none() {
+             made = Some(make_feature(list, wanted).map(Arc::new));
+@@ -2509,13 +2510,14 @@ pub(crate) fn present(
+                             outputs: &pictures.generated,
+                             size,
+                             format,
+-                            render: inputs.vectors_size,
++                            render: inputs.render,
++                            vectors_size: inputs.vectors_size,
+                             vectors_scale: inputs.vectors_scale,
+                             planes: inputs.planes,
+                             depth_inverted: inputs.depth_inverted,
+                             reset,
+                         };
+-                        failure = context.generate(list, &frame).err();
++                        failure = context.generate(list, &frame, &mut mvfg_retired).err();
+                     }
+                 }
+                 let to_show: Vec<_> = pictures
+@@ -2537,7 +2539,7 @@ pub(crate) fn present(
+     });
+     p.car = car;
+     // What the list names, until it has run.
+-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_old, car_table)));
++    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_old, car_table, mvfg_retired)));
+     match made {
+         Some(Some(new)) => {
+             if let Some(old) = p.feature.replace(new) {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 736945c..57dd999 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -12370,7 +12370,9 @@ impl HostList {
+         // SAFETY: our list.
+         if let Err(e) = unsafe { self.list.Close() } {
+             fail(format_args!(
+-                "a host command list did not close ({e}): a command recorded into it was invalid (list={})", self.id()
++                "a host command list did not close ({e}): a command recorded into it was invalid (list={}, mesh_used={}, mesh_flushes={}, mesh_batch={}, mesh_compact={})",
++                self.id(), self.mesh_emu_used.load(Ordering::Relaxed), self.mesh_emu_flush_gen(),
++                crate::mesh_emu::batch_enabled(), crate::mesh_emu::compact_enabled()
+             ));
+         }
+         self.closed_side(LEASE_LIST);
+@@ -12398,15 +12400,23 @@ impl HostList {
+         let bit = 1u64 << item.slot_index;
+         let mut d = self.deferred();
+         if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit() {
+-            let items = std::mem::take(&mut d.mesh_emu_batch);
+-            let tail = std::mem::take(&mut d.mesh_emu_om_tail);
++            let mut items = std::mem::take(&mut d.mesh_emu_batch);
++            let mut tail = std::mem::take(&mut d.mesh_emu_om_tail);
+             d.mesh_emu_batch_mask = 0;
+             drop(d);
+             if !items.is_empty() || !tail.is_empty() {
+                 crate::mesh_emu::flush_batch(self, &items, &tail);
+                 self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+             }
++            items.clear();
++            tail.clear();
+             d = self.deferred();
++            if d.mesh_emu_batch.is_empty() && d.mesh_emu_batch.capacity() < items.capacity() {
++                d.mesh_emu_batch = items;
++            }
++            if d.mesh_emu_om_tail.is_empty() && d.mesh_emu_om_tail.capacity() < tail.capacity() {
++                d.mesh_emu_om_tail = tail;
++            }
+         }
+         if !d.mesh_emu_om_tail.is_empty() {
+             item.pre_om = std::mem::take(&mut d.mesh_emu_om_tail);
+@@ -12431,7 +12441,7 @@ impl HostList {
+         if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
+             return;
+         }
+-        let (items, tail) = {
++        let (mut items, mut tail) = {
+             let mut d = self.deferred();
+             d.mesh_emu_batch_mask = 0;
+             (
+@@ -12439,11 +12449,19 @@ impl HostList {
+                 std::mem::take(&mut d.mesh_emu_om_tail),
+             )
+         };
+-        if items.is_empty() && tail.is_empty() {
+-            return;
++        if !items.is_empty() || !tail.is_empty() {
++            crate::mesh_emu::flush_batch(self, &items, &tail);
++            self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
++        }
++        items.clear();
++        tail.clear();
++        let mut d = self.deferred();
++        if d.mesh_emu_batch.is_empty() && d.mesh_emu_batch.capacity() < items.capacity() {
++            d.mesh_emu_batch = items;
++        }
++        if d.mesh_emu_om_tail.is_empty() && d.mesh_emu_om_tail.capacity() < tail.capacity() {
++            d.mesh_emu_om_tail = tail;
+         }
+-        crate::mesh_emu::flush_batch(self, &items, &tail);
+-        self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+     }
+ 
+     pub(crate) fn ambient_used(&self) {
+diff --git a/crates/larp-gpu/src/mvfg.hlsl b/crates/larp-gpu/src/mvfg.hlsl
+index ada3f1c..ad128e7 100644
+--- a/crates/larp-gpu/src/mvfg.hlsl
++++ b/crates/larp-gpu/src/mvfg.hlsl
+@@ -24,6 +24,8 @@ cbuffer Constants : register(b0)
+     float nearp;    // the near and far plane distances
+     float farp;
+     uint pad0;
++    uint2 vsz;
++    uint2 vszA;
+ };
+ 
+ // flags
+@@ -65,8 +67,15 @@ float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
+ }
+ float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
+ float rzA(int2 q) { return rz_of(depthA.Load(int3(clamp(q, int2(0, 0), int2(rszA) - 1), 0)).x); }
+-float2 mB(int2 q) { return mv_of(mvB, clamp(q, int2(0, 0), int2(rsz) - 1), vscale); }
+-float2 mA(int2 q) { return mv_of(mvA, clamp(q, int2(0, 0), int2(rszA) - 1), vscaleA); }
++int2 motion_coord(int2 q, uint2 r, uint2 v)
++{
++    const int2 p = clamp(q, int2(0, 0), int2(r) - 1);
++    if (all(r == v))
++        return p;
++    return clamp(int2((float2(p) + 0.5) * float2(v) / float2(r)), int2(0, 0), int2(v) - 1);
++}
++float2 mB(int2 q) { return mv_of(mvB, motion_coord(q, rsz, vsz), vscale); }
++float2 mA(int2 q) { return mv_of(mvA, motion_coord(q, rszA, vszA), vscaleA); }
+ 
+ #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
+ [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+diff --git a/crates/larp-gpu/src/mvfg.rs b/crates/larp-gpu/src/mvfg.rs
+index c88aafd..053c396 100644
+--- a/crates/larp-gpu/src/mvfg.rs
++++ b/crates/larp-gpu/src/mvfg.rs
+@@ -45,7 +45,7 @@ const SRVS: u32 = 6;
+ const TABLES: u32 = 96;
+ 
+ /// The constants' 32-bit values (`Constants` in the shader).
+-const CONSTANTS: u32 = 16;
++const CONSTANTS: u32 = 20;
+ 
+ /// The passes, by the shader's PASS number.
+ const CLEAR: usize = 0;
+@@ -104,6 +104,8 @@ struct Constants {
+     near: f32,
+     far: f32,
+     pad: u32,
++    vsz: [u32; 2],
++    vsz_a: [u32; 2],
+ }
+ const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
+ 
+@@ -120,6 +122,7 @@ pub(crate) struct Frame<'a> {
+     pub format: DXGI_FORMAT,
+     /// The part of the depth and motion vectors in use, and the vectors' scale to its pixels.
+     pub render: [u32; 2],
++    pub vectors_size: [u32; 2],
+     pub vectors_scale: [f32; 2],
+     /// The two plane distances, in the title's order.
+     pub planes: [f32; 2],
+@@ -254,6 +257,8 @@ struct History {
+     depth: Option<ID3D12Resource>,
+     vectors: Option<ID3D12Resource>,
+     render: [u32; 2],
++    vectors_size: [u32; 2],
++    depth_inverted: bool,
+     vectors_scale: [f32; 2],
+     valid: bool,
+ }
+@@ -337,6 +342,20 @@ fn write_format(format: DXGI_FORMAT) -> DXGI_FORMAT {
+     }
+ }
+ 
++fn render_motion_scale(scale: [f32; 2], render: [u32; 2], vectors: [u32; 2]) -> [f32; 2] {
++    [0, 1].map(|i| {
++        let v = if scale[i] == 0.0 { 1.0 } else { scale[i] };
++        v * (render[i] as f32 / vectors[i].max(1) as f32)
++    })
++}
++
++#[test]
++fn motion_scale_is_in_depth_grid_pixels() {
++    assert_eq!(render_motion_scale([1920.0, -1080.0], [960, 540], [1920, 1080]), [960.0, -540.0]);
++    assert_eq!(render_motion_scale([960.0, -540.0], [960, 540], [960, 540]), [960.0, -540.0]);
++    assert_eq!(render_motion_scale([0.0, 0.0], [960, 540], [960, 540]), [1.0, 1.0]);
++}
++
+ impl Context {
+     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
+     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
+@@ -384,6 +403,8 @@ impl Context {
+                 depth: None,
+                 vectors: None,
+                 render: [0, 0],
++                vectors_size: [0, 0],
++                depth_inverted: false,
+                 vectors_scale: [0.0, 0.0],
+                 valid: false,
+             }),
+@@ -393,7 +414,7 @@ impl Context {
+ 
+     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
+     /// at even steps; Err: what failed.
+-    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
++    pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame, retired: &mut Vec<ID3D12Resource>) -> Result<(), String> {
+         let host = crate::host::host().ok_or("no host device")?;
+         let device = &host.device;
+         let shared = shared(device)?;
+@@ -425,14 +446,17 @@ impl Context {
+             })
+         };
+         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
+-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
+-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
++            let new_depth = make_resource(&like(f.depth), HISTORY_REST, "the depth before")?;
++            let new_vectors = make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?;
++            retired.extend(history.depth.replace(new_depth));
++            retired.extend(history.vectors.replace(new_vectors));
+             history.valid = false;
+         }
+         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
+             return Err("no copies of the frame before".to_owned());
+         };
+-        let show_b = !history.valid || f.reset;
++        let show_b = !history.valid || f.reset || history.render != f.render
++            || history.vectors_size != f.vectors_size || history.depth_inverted != f.depth_inverted;
+         let mut flags = switches();
+         if f.depth_inverted {
+             flags |= F_DEPTH_INVERTED;
+@@ -443,13 +467,15 @@ impl Context {
+         if show_b {
+             flags |= F_SHOW_B;
+         }
+-        let a_render = if history.valid { history.render } else { f.render };
+-        let a_scale = if history.valid { history.vectors_scale } else { f.vectors_scale };
++        let a_render = if show_b { f.render } else { history.render };
++        let a_vectors_size = if show_b { f.vectors_size } else { history.vectors_size };
++        let b_scale = render_motion_scale(f.vectors_scale, f.render, f.vectors_size);
++        let a_scale = if show_b { b_scale } else { history.vectors_scale };
+         let base = Constants {
+             rsz: [f.render[0].max(1), f.render[1].max(1)],
+             rsz_a: [a_render[0].max(1), a_render[1].max(1)],
+             osz: f.size,
+-            vscale: f.vectors_scale,
++            vscale: b_scale,
+             vscale_a: a_scale,
+             t: 0.5,
+             level: 0,
+@@ -457,6 +483,8 @@ impl Context {
+             near: f.planes[0],
+             far: f.planes[1],
+             pad: 0,
++            vsz: f.vectors_size,
++            vsz_a: a_vectors_size,
+         };
+ 
+         // The tables: one per generated frame, alike but for the output.
+@@ -578,7 +606,9 @@ impl Context {
+             copy(f.vectors, &vectors_a);
+         }
+         history.render = f.render;
+-        history.vectors_scale = f.vectors_scale;
++        history.vectors_size = f.vectors_size;
++        history.depth_inverted = f.depth_inverted;
++        history.vectors_scale = b_scale;
+         history.valid = true;
+         Ok(())
+     }
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 4155c3b..a5aa9e4 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -48,7 +48,7 @@ const RECORD: usize = 32;
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 15] = [
++const RUNTIME_ONLY: [&str; 22] = [
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+     "LARP_KEEP_DRAWN_PIPELINES",
+@@ -64,6 +64,13 @@ const RUNTIME_ONLY: [&str; 15] = [
+     "LARP_TRACY_FINE",
+     "LARP_TRACY_WAIT",
+     "LARP_WARM_MANIFEST",
++    "LARP_BENCH_CSV",
++    "LARP_SESSION_WATCH",
++    "LARP_STALL_S",
++    "LARP_STACKS",
++    "LARP_STACKS_AT_KILL",
++    "LARP_TITLE_WATCHDOG",
++    "LARP_FOCUS_MASK_CLEAR",
+ ];
+ /// Nor do those with these prefixes.
+ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+@@ -650,7 +657,7 @@ mod tests {
+     fn changing_tracy_settings_reuses_the_warm_manifest() {
+         let base = parts();
+         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
++        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1")] {
+             let mut recording = base.clone();
+             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+             let entries = decode(&bytes, &recording.identity())
+diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
+index 647d619..e4521c3 100644
+--- a/crates/larp-gpu/src/rt.rs
++++ b/crates/larp-gpu/src/rt.rs
+@@ -730,6 +730,9 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
+ /// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
+ /// one a replacement declares.
+ fn count(hash: &str, what: usize) {
++    if !cfg!(feature = "diagnostics") {
++        return;
++    }
+     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
+         P[k][what].fetch_add(1, Ordering::Relaxed);
+         return;
+@@ -1728,6 +1731,7 @@ fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
+ const H_RETIRED: usize = 0;
+ const H_RUN: usize = 1;
+ const H_UNREADY: usize = 2;
++#[cfg(feature = "diagnostics")]
+ const H_DISPATCHES: usize = 3;
+ const H_NONE_SHOWN: usize = 4;
+ static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+@@ -1866,6 +1870,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
+         count(hash, P_DROPPED);
+         return false;
+     }
++    #[cfg(feature = "diagnostics")]
+     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
+     // A slot the title wrote with another view since is let go of here.
+     let entries: Vec<(u64, u64)> = heap_slots()
+@@ -1960,9 +1965,28 @@ pub(crate) fn counters() -> Option<u64> {
+     made().map(|r| r.counts_gpu)
+ }
+ 
++fn said_here(which: usize, hash: &str) -> bool {
++    thread_local! {
++        static HERE: std::cell::RefCell<[std::collections::HashSet<String>; 2]> = Default::default();
++    }
++    HERE.with_borrow_mut(|here| {
++        let set = &mut here[which];
++        if set.contains(hash) {
++            return true;
++        }
++        if set.len() < 1024 {
++            set.insert(hash.to_owned());
++        }
++        false
++    })
++}
++
+ /// A listed program bound with its walks (its translation without queries).
+ pub(crate) fn walks_bound(hash: &str) {
+     count(hash, P_WALKS_BOUND);
++    if said_here(0, hash) {
++        return;
++    }
+     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+     if !said.iter().any(|h| h == hash) {
+@@ -1977,7 +2001,7 @@ pub(crate) fn walks_bound(hash: &str) {
+ /// builds a structure. The first of each program is said once; diagnostics builds count the
+ /// dispatches by program for the report.
+ pub(crate) fn walks_unbuilt(hash: &str) {
+-    {
++    if !said_here(1, hash) {
+         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+         if !said.iter().any(|h| h == hash) {

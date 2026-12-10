@@ -1,0 +1,109 @@
+import csv
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from PIL import Image
+
+spec = importlib.util.spec_from_file_location("nomesh_bench", Path(__file__).with_name("nomesh-bench.py"))
+bench = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bench)
+
+
+class BenchTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.scenario = {"gpu": "GPU", "driver": "driver", "scene": "fixed", "resolution": "16x16", "settings": {}, "cache": "warm", "frame_generation": "off", "quality": {"scene": {"max_mae_8bit": 0, "max_pixels_over_8_fraction": 0, "max_different_pixel_fraction": 0}}}
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def make_run(self, name, mode, delta=20_000, color=(5, 10, 15), fast=True, dropped=0):
+        folder = self.root / name
+        folder.mkdir()
+        (folder / "quality").mkdir()
+        manifest = {"scenario": self.scenario, "mode": mode, "build": mode, "fast": int(fast), "profile": False, "duration_s": 10, "start_s": 2, "exit_code": 0}
+        bench.write_json(folder / "manifest.json", manifest)
+        with (folder / "frames.csv").open("w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(["elapsed_us", "window", "frame_us", "local_used_bytes", "local_budget_bytes", "shared_used_bytes", "fast_draws_total", "dropped_draws_total"])
+            for i, stamp in enumerate(range(0, 13_000_001, delta)):
+                memory = [2**30, 2**31, 2**28] if i % max(1, 1_000_000 // delta) == 0 else ["", "", ""]
+                writer.writerow([stamp, 100, delta, *memory, i if fast else 0, i * dropped])
+        (folder / "game.log").write_text("mesh_emu/frame: fast_direct=1, fast_indirect=0" if fast else "mesh_emu/frame: fast_direct=0, fast_indirect=0")
+        Image.new("RGB", (16, 16), color).save(folder / "quality" / "scene.png")
+        return folder
+
+    def test_frame_statistics(self):
+        result = bench.frame_metrics([10_000] * 99 + [100_000])
+        self.assertAlmostEqual(result["fps"], 100 / 1.09)
+        self.assertEqual(result["one_percent_low_fps"], 10)
+        self.assertEqual(result["worst_ms"], 100)
+
+    def test_identical_and_roi(self):
+        a, b = self.root / "a.png", self.root / "b.png"
+        image = Image.new("RGB", (4, 4), (20, 20, 20))
+        image.save(a)
+        image.putpixel((2, 2), (40, 20, 20))
+        image.save(b)
+        self.assertEqual(bench.image_metrics(a, a)["different_pixel_fraction"], 0)
+        self.assertEqual(bench.image_metrics(a, b)["pixels_over_8_fraction"], 1 / 16)
+        self.assertEqual(bench.image_metrics(a, b, [0, 0, 2, 2])["mae_8bit"], 0)
+        self.assertEqual(bench.image_metrics(a, b, [2, 2, 1, 1])["max_channel_error"], 20)
+
+    def test_identical_black_images_do_not_pass_visible_roi(self):
+        a = self.root / "black.png"
+        Image.new("RGB", (4, 4), (0, 0, 0)).save(a)
+        result = bench.image_metrics(a, a)
+        self.assertEqual(result["different_pixel_fraction"], 0)
+        criteria = {"max_mae_8bit": 0, "max_pixels_over_8_fraction": 0, "max_different_pixel_fraction": 0, "min_nonblack_fraction": 0.5}
+        self.assertFalse(bench.quality_ok(result, criteria))
+
+    def test_capture_reject_short_window(self):
+        a = self.make_run("a", "baseline", fast=False)
+        with self.assertRaises(ValueError):
+            bench.summarize_frames(a / "frames.csv", 10, 10)
+
+    def test_paired_comparison_pass_and_quality_fail(self):
+        a1 = self.make_run("a1", "baseline", fast=False)
+        a2 = self.make_run("a2", "baseline", fast=False)
+        b1 = self.make_run("b1", "candidate", delta=18_000)
+        b2 = self.make_run("b2", "candidate", delta=18_000)
+        out = self.root / "report.json"
+        args = SimpleNamespace(baseline=[a1, a2], candidate=[b1, b2], out=out, min_fps_improvement=3, max_low_regression=3, max_memory_regression=128, max_dropped_regression=0)
+        self.assertEqual(bench.compare(args), 0)
+        self.assertTrue(bench.read_json(out)["pass"])
+        Image.new("RGB", (16, 16), (0, 0, 0)).save(b2 / "quality" / "scene.png")
+        self.assertEqual(bench.compare(args), 1)
+        self.assertIn("screenshot quality", " ".join(bench.read_json(out)["failures"]))
+
+    def test_fast_path_missing_and_dropped_draws_fail(self):
+        a1 = self.make_run("a1", "baseline", fast=False)
+        a2 = self.make_run("a2", "baseline", fast=False)
+        b1 = self.make_run("b1", "candidate", delta=18_000, fast=False, dropped=1)
+        b2 = self.make_run("b2", "candidate", delta=18_000, fast=False, dropped=1)
+        for path in (b1, b2):
+            manifest = bench.read_json(path / "manifest.json")
+            manifest["fast"] = 1
+            bench.write_json(path / "manifest.json", manifest)
+        out = self.root / "report.json"
+        args = SimpleNamespace(baseline=[a1, a2], candidate=[b1, b2], out=out, min_fps_improvement=3, max_low_regression=3, max_memory_regression=128, max_dropped_regression=0)
+        self.assertEqual(bench.compare(args), 1)
+        failures = " ".join(bench.read_json(out)["failures"])
+        self.assertIn("fast path not observed", failures)
+        self.assertIn("more dropped draws", failures)
+
+    def test_profile_only_complete_intervals(self):
+        path = self.root / "phases.csv"
+        path.write_text("elapsed_us,frames,phase,ms_per_frame,stretches_per_frame,longest_ms\n1000000,10,phaseA,100,1,100\n5000000,40,phaseA,100,1,100\n10000000,50,phaseA,2,1,2\n15000000,100,phaseA,5,1,5\n20000000,50,phaseA,100,1,100\n")
+        result = bench.summarize_phases(path, 2, 16)
+        self.assertEqual(result["reported_frames"], 150)
+        self.assertEqual(result["ms_per_frame"]["phaseA"], 4.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

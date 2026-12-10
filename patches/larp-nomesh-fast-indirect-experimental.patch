@@ -1,0 +1,196 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index b489fc2..34f92f5 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -6251,7 +6251,13 @@ impl State {
+         args_base: u64,
+         args_off: u32,
+         cap: u32,
++        safe_max: u32,
++        stride: u32,
++        count_base: u64,
++        count_off: u32,
++        has_count: u32,
+     ) -> bool {
++        let single = safe_max == 1 && has_count == 0;
+         list.flush_mesh_emu();
+         self.sync_mesh_emu_flush(list);
+         let slot = bufs.next_slot();
+@@ -6265,17 +6271,38 @@ impl State {
+             (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+             (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+         ]);
+-        let prep = [cap, emu.info.max_primitives, args_off, 0];
++        let (base, map) = if single {
++            (0, bufs.dummy_srv_va)
++        } else {
++            let map_before = list.mesh_emu_take_slot_map(slot.index);
++            crate::mesh_emu::transition(l, &slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
++        };
+         unsafe {
+-            l.SetComputeRootSignature(&bufs.prep_fast_root);
+-            l.SetPipelineState(&bufs.prep_fast_pso);
+-            l.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
+-            l.SetComputeRootShaderResourceView(1, args_base);
+-            l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+-            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect prep slot={} {}", slot.index, p.name));
++            if single {
++                let prep = [cap, emu.info.max_primitives, args_off, 0];
++                l.SetComputeRootSignature(&bufs.prep_fast_root);
++                l.SetPipelineState(&bufs.prep_fast_pso);
++                l.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
++                l.SetComputeRootShaderResourceView(1, args_base);
++                l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
++            } else {
++                let prep = [safe_max, stride, cap, emu.info.max_primitives, args_off, count_off, has_count, 0];
++                l.SetComputeRootSignature(&bufs.prep_root);
++                l.SetPipelineState(&bufs.prep_pso);
++                l.SetComputeRoot32BitConstants(0, 8, prep.as_ptr().cast(), 0);
++                l.SetComputeRootShaderResourceView(1, args_base);
++                l.SetComputeRootShaderResourceView(2, count_base);
++                l.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
++                l.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
++            }
++            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect prep slot={} single={} {}", slot.index, single, p.name));
+             crate::cardzones::own(list, "mesh fast indirect prepare");
+             l.Dispatch(1, 1, 1);
+         }
++        if !single {
++            crate::mesh_emu::transition(l, &slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++        }
+         self.host_roots[1] = 0;
+         self.host_pipeline = 0;
+         crate::mesh_emu::transition(l, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+@@ -6290,10 +6317,10 @@ impl State {
+             l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+             l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+             if let Some(param) = emu.cs_base_param {
+-                l.SetComputeRoot32BitConstant(param, 0, 0);
++                l.SetComputeRoot32BitConstant(param, base, 0);
+             }
+             if let Some(param) = emu.cs_map_param {
+-                l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
++                l.SetComputeRootShaderResourceView(param, map);
+             }
+             crate::mesh_emu::note_dred(list, || format!("mesh fast indirect compute slot={} {}", slot.index, p.name));
+             crate::cardzones::own(list, "mesh fast indirect compute");
+@@ -6309,8 +6336,8 @@ impl State {
+         self.targets_used(list);
+         unsafe {
+             self.sent.set(list, false, fast.gfx_srv_param, Arg::Srv, slot.output_va);
+-            l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, 0, 0);
+-            l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
++            l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, base, 0);
++            l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, map);
+             l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+             if !crate::mesh_emu::skip_draw() {
+                 crate::mesh_emu::note_dred(list, || format!("mesh fast indirect raster slot={} {}", slot.index, p.name));
+@@ -6391,13 +6418,23 @@ impl State {
+         list.keep(&args.buffer);
+ 
+         let single_fast = safe_max == 1 && counter.is_none();
+-        if single_fast
+-            && let Some(fast) = emu.fast.as_ref()
++        let (count_base, count_off, has_count) = if let Some((c, c_addr)) = &counter {
++            c.refresh(list, *c_addr, 4, Ask::sized(Who::Indirect, 4));
++            list.keep(&c.buffer);
++            let c_gpu = c.gpu(*c_addr);
++            let c_base = c_gpu & !15;
++            (c_base, (c_gpu - c_base) as u32, 1u32)
++        } else {
++            (args_base, 0u32, 0u32)
++        };
++        if let Some(fast) = emu.fast.as_ref()
+             && Self::mesh_emu_batch_safe(&emu.cs_stage)
+             && p.stages.iter().all(Self::mesh_emu_batch_safe)
++            && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
++            && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
+             && let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info))
+         {
+-            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap);
++            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
+         }
+         let batching = crate::mesh_emu::batch_enabled();
+         let can_batch = single_fast
+@@ -6463,15 +6500,7 @@ impl State {
+         crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+         list.flush_mesh_emu();
+         self.sync_mesh_emu_flush(list);
+-        let (count_base, count_off, has_count) = if let Some((c, c_addr)) = &counter {
+-            c.refresh(list, *c_addr, 4, Ask::sized(Who::Indirect, 4));
+-            list.keep(&c.buffer);
+-            let c_gpu = c.gpu(*c_addr);
+-            let c_base = c_gpu & !15;
+-            (c_base, (c_gpu - c_base) as u32, 1u32)
+-        } else {
+-            (args_base, 0u32, 0u32)
+-        };
++
+ 
+         let slot = bufs.next_slot();
+         let l = &list.list;
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index d3c1ea6..3861394 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -1078,6 +1078,7 @@ void main() {
+         uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+         out_ind.Store3(0, uint3(emitted, 1, 1));
+         out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
++        out_ind.Store(32, 0u);
+         return;
+     }
+     uint num_cmds = min(max_cmds, 4096u);
+@@ -1099,6 +1100,7 @@ void main() {
+     }
+     out_ind.Store3(0, uint3(emitted, 1, 1));
+     out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
++    out_ind.Store(32, 0u);
+ }
+ "#;
+ 
+@@ -2141,7 +2143,7 @@ mod tests {
+             std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), output_data, output_bytes as usize);
+         }
+         let compact = compact_enabled();
+-        let read_stride = if compact { COMPACT_IB_OFFSET + 5 * 2 * 3 * 4 } else { 36 };
++        let read_stride = if compact { COMPACT_IB_OFFSET + 5 * 2 * 3 * 4 } else { 56 };
+         let readback = h.read_back_buffer(Pool::ReadBack, 128 * read_stride).expect("readback");
+ 
+         let alloc: ID3D12CommandAllocator = unsafe {
+@@ -2215,7 +2217,7 @@ mod tests {
+                 unsafe {
+                     if direct {
+                         transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-                        let c = [2u32, 4, 5, emu.max_primitives, 0, 0, 0, 0];
++                        let c = [2u32, 4, 5, emu.max_primitives, 0, 0, u32::from(i % 8 == 0), 0];
+                         list.SetComputeRootSignature(&bufs.prep_root);
+                         list.SetPipelineState(&bufs.prep_pso);
+                         list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
+@@ -2261,7 +2263,12 @@ mod tests {
+                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+             } else {
+                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+-                unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride, &slot.indirect, 0, read_stride) };
++                unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride, &slot.indirect, 0, 36) };
++                if direct {
++                    transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
++                    unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride + 36, &slot.slot_map, 0, 20) };
++                    transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
++                }
+                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+             }
+             transition(&list, &slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+@@ -2307,8 +2314,9 @@ mod tests {
+             } else {
+                 assert_eq!(&result[..3], &[groups, 1, 1]);
+                 assert_eq!(&result[4..8], &[groups * emu.max_primitives * 3, 1, 0, 0]);
+-                if i % 4 != 0 {
+-                    assert_eq!(result[8], 0, "indexed StartInstanceLocation for draw {i}");
++                assert_eq!(result[8], 0, "indexed StartInstanceLocation for draw {i}");
++                if i % 4 == 0 {
++                    assert_eq!(&result[9..14], &[0, 1, 0, 1, 2], "group map for draw {i}");
+                 }
+             }
+         }

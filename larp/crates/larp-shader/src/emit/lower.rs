@@ -2378,6 +2378,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -2413,7 +2414,7 @@ pub fn host_float_bits() -> u32 {
             }
         }).unwrap_or(0)
     });
-    resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
+    resolve_host_float_bits(bits, host_nvidia())
 }
 
 #[cfg(test)]
@@ -2475,7 +2476,8 @@ thread_local! {
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
-/// user-data rows (`super::shader::USER_ZERO` says why).
+/// user-data rows (`super::shader::USER_ZERO` says why), and `LARP_HOST_FLOAT` acts only
+/// there ([`host_float_bits`]).
 pub fn set_host_nvidia(nvidia: bool) {
     HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
 }
@@ -7118,9 +7120,14 @@ impl<'a> Lower<'a> {
         }
         let index_bytes = max_primitives * 4;
         let vertex_stride_bytes = vertex_dwords * 4;
-        let prim_offset_bytes = index_bytes + max_vertices * vertex_stride_bytes;
+        let fast_layout = MESH_INDEX_ONLY.get() || self.vs.is_some();
+        let prim_offset_bytes = if fast_layout { index_bytes } else { index_bytes + max_vertices * vertex_stride_bytes };
         let prim_stride_bytes = prim_dwords * 4;
-        let group_bytes = prim_offset_bytes + max_primitives * prim_stride_bytes;
+        let group_bytes = if fast_layout {
+            super::mesh_emu::compact_mesh_group_bytes(max_primitives, prim_dwords)
+        } else {
+            prim_offset_bytes + max_primitives * prim_stride_bytes
+        };
 
         if self.vs.is_some() {
             let m = self.mesh_emu.as_mut().expect("mesh emu");
@@ -7381,14 +7388,16 @@ impl<'a> Lower<'a> {
         let mask1 = self.s.m.i8(1);
         let align4 = self.s.m.i32(4);
         let void = self.s.t.void;
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
-        );
+        if !MESH_VS_INDEXED.get() {
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
+            );
+        }
         if MESH_INDEX_ONLY.get() {
             let first = self.mesh_ib_first_vertex();
             self.mesh_ib_store(flat, [first; 3]);
@@ -15903,14 +15912,16 @@ impl<'a> Lower<'a> {
         let mask1 = self.s.m.i8(1);
         let align4 = self.s.m.i32(4);
         let void = self.s.t.void;
-        self.s.op(
-            c,
-            "rawBufferStore.i32",
-            Attr::NoUnwind,
-            void,
-            140,
-            &[uav, addr, undef, packed, undef, undef, undef, mask1, align4],
-        );
+        if !MESH_VS_INDEXED.get() {
+            self.s.op(
+                c,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                void,
+                140,
+                &[uav, addr, undef, packed, undef, undef, undef, mask1, align4],
+            );
+        }
         if MESH_INDEX_ONLY.get() {
             let first = self.mesh_ib_first_vertex();
             let c = self.cur;
@@ -15934,7 +15945,7 @@ impl<'a> Lower<'a> {
         if stores.is_empty() {
             return Ok(());
         }
-        if (primitive && self.vs.is_some()) || (!primitive && MESH_INDEX_ONLY.get()) { return Ok(()); }
+        if (primitive && self.vs.is_some()) || (MESH_INDEX_ONLY.get() && (!primitive || MESH_VS_INDEXED.get())) { return Ok(()); }
         let mut items: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(stores.len());
         for &(id, col, value, half) in stores {
             let x = self.i32_of(value)?;

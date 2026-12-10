@@ -1,0 +1,269 @@
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index 3861394..ed30d2c 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -256,15 +256,24 @@ pub(crate) struct ResolvedStage {
+     pub(crate) views: InlineList<(u32, u8, u64), 8>,
+ }
+ 
+-fn same_stage_bindings(a: &ResolvedStage, b: &ResolvedStage) -> bool {
+-    let user_data = match (&a.user_data, &b.user_data) {
++fn same_user_data(a: &ResolvedStage, b: &ResolvedStage) -> bool {
++    match (&a.user_data, &b.user_data) {
+         (Some((ap, av)), Some((bp, bv))) => ap == bp && av.as_slice() == bv.as_slice(),
+         (None, None) => true,
+         _ => false,
+-    };
+-    user_data && a.views.as_slice() == b.views.as_slice()
++    }
++}
++
++fn changed_view(previous: Option<&[(u32, u8, u64)]>, index: usize, current: &(u32, u8, u64)) -> bool {
++    previous.and_then(|v| v.get(index)) != Some(current)
++}
++
++#[cfg(test)]
++fn same_stage_bindings(a: &ResolvedStage, b: &ResolvedStage) -> bool {
++    same_user_data(a, b) && a.views.as_slice() == b.views.as_slice()
+ }
+ 
++#[cfg(test)]
+ fn same_gfx_bindings(a: &GfxBindings, b: &GfxBindings) -> bool {
+     let a = a.as_slice();
+     let b = b.as_slice();
+@@ -662,17 +671,22 @@ pub(crate) fn flush_batch(
+                 l.SetPipelineState(&item.cs_pso);
+                 cur_cs_pso = pso_raw;
+             }
+-            if !same_pipeline || !prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding)) {
+-                if let Some((param, vals)) = &item.cs_binding.user_data {
+-                    let s = vals.as_slice();
+-                    l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
++            let previous = prev_cs.filter(|_| same_pipeline).map(|p| &p.cs_binding);
++            if let Some((param, vals)) = &item.cs_binding.user_data
++                && !previous.is_some_and(|p| same_user_data(p, &item.cs_binding))
++            {
++                let s = vals.as_slice();
++                l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
++            }
++            let previous_views = previous.map(|p| p.views.as_slice());
++            for (i, view @ &(param, kind, va)) in item.cs_binding.views.as_slice().iter().enumerate() {
++                if !changed_view(previous_views, i, view) {
++                    continue;
+                 }
+-                for &(param, kind, va) in item.cs_binding.views.as_slice() {
+-                    match kind {
+-                        0 => l.SetComputeRootConstantBufferView(param, va),
+-                        2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
+-                        _ => l.SetComputeRootShaderResourceView(param, va),
+-                    }
++                match kind {
++                    0 => l.SetComputeRootConstantBufferView(param, va),
++                    2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
++                    _ => l.SetComputeRootShaderResourceView(param, va),
+                 }
+             }
+             prev_cs = Some(item);
+@@ -820,18 +834,26 @@ pub(crate) fn flush_batch(
+                 l.SetPipelineState(&item.gfx_pso);
+                 cur_gfx_pso = pso_raw;
+             }
+-            if !same_pipeline || !prev_gfx.is_some_and(|p| same_gfx_bindings(&p.gfx_bindings, &item.gfx_bindings)) {
+-                for stage in item.gfx_bindings.as_slice() {
+-                    if let Some((param, vals)) = &stage.user_data {
+-                        let s = vals.as_slice();
+-                        l.SetGraphicsRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
++            let stages = item.gfx_bindings.as_slice();
++            let previous = prev_gfx.filter(|p| same_pipeline && p.gfx_bindings.as_slice().len() == stages.len())
++                .map(|p| p.gfx_bindings.as_slice());
++            for (index, stage) in stages.iter().enumerate() {
++                let prior = previous.and_then(|p| p.get(index));
++                if let Some((param, vals)) = &stage.user_data
++                    && !prior.is_some_and(|p| same_user_data(p, stage))
++                {
++                    let s = vals.as_slice();
++                    l.SetGraphicsRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
++                }
++                let previous_views = prior.map(|p| p.views.as_slice());
++                for (i, view @ &(param, kind, va)) in stage.views.as_slice().iter().enumerate() {
++                    if !changed_view(previous_views, i, view) {
++                        continue;
+                     }
+-                    for &(param, kind, va) in stage.views.as_slice() {
+-                        match kind {
+-                            0 => l.SetGraphicsRootConstantBufferView(param, va),
+-                            2 => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
+-                            _ => l.SetGraphicsRootShaderResourceView(param, va),
+-                        }
++                    match kind {
++                        0 => l.SetGraphicsRootConstantBufferView(param, va),
++                        2 => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
++                        _ => l.SetGraphicsRootShaderResourceView(param, va),
+                     }
+                 }
+             }
+@@ -1894,6 +1916,40 @@ mod tests {
+         assert!(!same_gfx_bindings(&GfxBindings::Zero, &GfxBindings::One(b)));
+     }
+ 
++    #[test]
++    fn delta_view_bindings_match_exact_replay() {
++        let mut state = [(0u8, 0u64); 8];
++        let mut full = state;
++        let mut previous: Option<Vec<(u32, u8, u64)>> = None;
++        let mut calls = [0usize; 2];
++        for draw in 0..128 {
++            let views: Vec<_> = (0..8).map(|i| (i, (i % 3) as u8, if i == 1 { draw * 256 } else { i as u64 * 256 })).collect();
++            if draw % 32 == 0 {
++                previous = None;
++                state.fill((0, 0));
++                full.fill((0, 0));
++            }
++            if previous.as_deref() != Some(views.as_slice()) {
++                for &(p, kind, va) in &views {
++                    full[p as usize] = (kind, va);
++                    calls[0] += 1;
++                }
++            }
++            for (i, v @ &(p, kind, va)) in views.iter().enumerate() {
++                if changed_view(previous.as_deref(), i, v) {
++                    state[p as usize] = (kind, va);
++                    calls[1] += 1;
++                }
++            }
++            assert_eq!(state, full);
++            previous = Some(views);
++        }
++        assert_eq!(calls, [1024, 156]);
++        assert!(changed_view(Some(&[(1, 0, 256)]), 0, &(1, 1, 256)));
++        assert!(changed_view(Some(&[(1, 0, 256)]), 0, &(2, 0, 256)));
++        assert!(changed_view(Some(&[]), 0, &(1, 0, 256)));
++    }
++
+     #[test]
+     fn mesh_indirect_count_and_compact_capacity_are_bounded() {
+         assert_eq!(safe_indirect_count(3, 4, 1, 0), 0);
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index ade422c..7067717 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -802,7 +802,7 @@ const NOT_WATCHED: u8 = 2;
+ const DIFF_CHUNK: usize = 32;
+ 
+ /// Where `a` and `b` first differ within their common length.
+-fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
++fn first_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
+     let len = a.len().min(b.len());
+     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
+     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
+@@ -814,7 +814,7 @@ fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+ }
+ 
+ /// Where `a` and `b` last differ within their common length.
+-fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
++fn last_difference_scalar(a: &[u8], b: &[u8]) -> Option<usize> {
+     let len = a.len().min(b.len());
+     let (a_chunks, a_tail) = a[..len].as_chunks::<DIFF_CHUNK>();
+     let (b_chunks, b_tail) = b[..len].as_chunks::<DIFF_CHUNK>();
+@@ -829,6 +829,101 @@ fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
+         .map(|i| chunk * DIFF_CHUNK + i)
+ }
+ 
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++unsafe fn first_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
++    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
++    let n = a.len().min(b.len());
++    let mut i = 0;
++    while i + 32 <= n {
++        let mask = unsafe {
++            let x = _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>());
++            let y = _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>());
++            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32)
++        };
++        if mask != 0 {
++            return Some(i + mask.trailing_zeros() as usize);
++        }
++        i += 32;
++    }
++    a[i..n].iter().zip(&b[i..n]).position(|(x, y)| x != y).map(|at| i + at)
++}
++
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++unsafe fn last_difference_avx2(a: &[u8], b: &[u8]) -> Option<usize> {
++    use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
++    let mut i = a.len().min(b.len());
++    while i >= 32 {
++        i -= 32;
++        let mask = unsafe {
++            let x = _mm256_loadu_si256(a.as_ptr().add(i).cast::<__m256i>());
++            let y = _mm256_loadu_si256(b.as_ptr().add(i).cast::<__m256i>());
++            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, y)) as u32)
++        };
++        if mask != 0 {
++            return Some(i + (31 - mask.leading_zeros()) as usize);
++        }
++    }
++    a[..i].iter().zip(&b[..i]).rposition(|(x, y)| x != y)
++}
++
++fn first_difference(a: &[u8], b: &[u8]) -> Option<usize> {
++    if a.first().zip(b.first()).is_some_and(|(x, y)| x != y) {
++        return Some(0);
++    }
++    #[cfg(target_arch = "x86_64")]
++    if a.len().min(b.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
++        return unsafe { first_difference_avx2(a, b) };
++    }
++    first_difference_scalar(a, b)
++}
++
++fn last_difference(a: &[u8], b: &[u8]) -> Option<usize> {
++    let n = a.len().min(b.len());
++    if n != 0 && a[n - 1] != b[n - 1] {
++        return Some(n - 1);
++    }
++    #[cfg(target_arch = "x86_64")]
++    if a.len().min(b.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
++        return unsafe { last_difference_avx2(a, b) };
++    }
++    last_difference_scalar(a, b)
++}
++
++#[test]
++fn difference_bounds_match_scalar() {
++    for n in [0, 1, 15, 31, 32, 33, 63, 64, 65, 127, 128, 257] {
++        for start in 0..32 {
++            let a = vec![0x5a; n + start + 3];
++            let mut b = a.clone();
++            assert_eq!(first_difference(&a[start..start+n], &b[start..]), None);
++            assert_eq!(last_difference(&a[start..start+n], &b[start..]), None);
++            for at in 0..n {
++                b[start + at] ^= 0xff;
++                let x = &a[start..start+n];
++                let y = &b[start..];
++                assert_eq!(first_difference(x, y), first_difference_scalar(x, y));
++                assert_eq!(last_difference(x, y), last_difference_scalar(x, y));
++                b[start + at] ^= 0xff;
++            }
++        }
++    }
++    let mut seed = 0x9e3779b97f4a7c15u64;
++    for n in [4096, 65536] {
++        let a = vec![0x5a; n];
++        let mut b = a.clone();
++        for _ in 0..256 {
++            seed ^= seed << 13;
++            seed ^= seed >> 7;
++            seed ^= seed << 17;
++            b[seed as usize % n] ^= 1;
++            assert_eq!(first_difference(&a, &b), first_difference_scalar(&a, &b));
++            assert_eq!(last_difference(&a, &b), last_difference_scalar(&a, &b));
++        }
++    }
++}
++
+ /// The unit shader writes are looked for and put back in.
+ const PIECE: usize = 64 << 10;
+ 

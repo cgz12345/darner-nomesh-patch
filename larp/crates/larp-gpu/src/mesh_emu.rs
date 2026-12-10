@@ -169,6 +169,11 @@ impl Buffers {
         });
         bounded_group_cap(self.output_bytes, group_bytes, limit)
     }
+
+    pub(crate) fn fast_group_cap(&self, info: &larp_shader::emit::MeshEmu) -> u32 {
+        fast_index_capacity(self.compact_bytes, info.max_primitives, self.group_cap(info.fast_group_bytes()))
+    }
+
 }
 
 fn bounded_group_cap(output_bytes: u64, group_bytes: u32, limit: u32) -> u32 {
@@ -251,13 +256,20 @@ pub(crate) struct ResolvedStage {
     pub(crate) views: InlineList<(u32, u8, u64), 8>,
 }
 
-fn same_stage_bindings(a: &ResolvedStage, b: &ResolvedStage) -> bool {
-    let user_data = match (&a.user_data, &b.user_data) {
+fn same_user_data(a: &ResolvedStage, b: &ResolvedStage) -> bool {
+    match (&a.user_data, &b.user_data) {
         (Some((ap, av)), Some((bp, bv))) => ap == bp && av.as_slice() == bv.as_slice(),
         (None, None) => true,
         _ => false,
-    };
-    user_data && a.views.as_slice() == b.views.as_slice()
+    }
+}
+
+fn changed_view(previous: Option<&[(u32, u8, u64)]>, index: usize, current: &(u32, u8, u64)) -> bool {
+    previous.and_then(|v| v.get(index)) != Some(current)
+}
+
+fn same_stage_bindings(a: &ResolvedStage, b: &ResolvedStage) -> bool {
+    same_user_data(a, b) && a.views.as_slice() == b.views.as_slice()
 }
 
 fn same_gfx_bindings(a: &GfxBindings, b: &GfxBindings) -> bool {
@@ -373,6 +385,15 @@ pub(crate) fn compact_enabled() -> bool {
     *ON.get_or_init(|| compact_enabled_for(std::env::var("LARP_MESH_EMU_COMPACT").ok().as_deref()))
 }
 
+fn root_delta_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| root_delta_enabled_for(std::env::var("LARP_MESH_ROOT_DELTA").ok().as_deref()))
+}
+
+fn root_delta_enabled_for(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
 pub(crate) fn batch_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| batch_limit_for(std::env::var("LARP_MESH_EMU_BATCH_LIMIT").ok().as_deref()))
@@ -431,6 +452,10 @@ pub(crate) fn safe_indirect_count(available: u64, stride: u32, max: u32, offset:
         .min(1 + (last - offset) / stride) as u32
 }
 
+pub(crate) fn indirect_fast_cap(baseline: u32, fast: u32) -> Option<u32> {
+    (baseline != 0 && fast >= baseline).then_some(fast)
+}
+
 pub(crate) fn fast_index_capacity(bytes: u64, max_primitives: u32, cap: u32) -> u32 {
     let stride = u64::from(max_primitives) * 12;
     if stride == 0 {
@@ -472,6 +497,7 @@ pub(crate) fn flush_batch(
         return;
     };
     let l = &list.list;
+    let delta = root_delta_enabled();
     let has_indirect = items.iter().any(|item| item.direct_groups == 0);
     let use_compact = compact_enabled() && items.iter().all(|item| {
         let groups = if item.direct_groups == 0 { item.cap } else { item.direct_groups };
@@ -653,17 +679,23 @@ pub(crate) fn flush_batch(
                 l.SetPipelineState(&item.cs_pso);
                 cur_cs_pso = pso_raw;
             }
-            if !same_pipeline || !prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding)) {
-                if let Some((param, vals)) = &item.cs_binding.user_data {
-                    let s = vals.as_slice();
-                    l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+            let same = same_pipeline && prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding));
+            let previous = prev_cs.filter(|_| same_pipeline && (delta || same)).map(|p| &p.cs_binding);
+            if !same && let Some((param, vals)) = &item.cs_binding.user_data
+                && !previous.is_some_and(|p| same_user_data(p, &item.cs_binding))
+            {
+                let s = vals.as_slice();
+                l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+            }
+            let previous_views = previous.map(|p| p.views.as_slice());
+            for (i, view @ &(param, kind, va)) in item.cs_binding.views.as_slice().iter().enumerate().filter(|_| !same) {
+                if !changed_view(previous_views, i, view) {
+                    continue;
                 }
-                for &(param, kind, va) in item.cs_binding.views.as_slice() {
-                    match kind {
-                        0 => l.SetComputeRootConstantBufferView(param, va),
-                        2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
-                        _ => l.SetComputeRootShaderResourceView(param, va),
-                    }
+                match kind {
+                    0 => l.SetComputeRootConstantBufferView(param, va),
+                    2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
+                    _ => l.SetComputeRootShaderResourceView(param, va),
                 }
             }
             prev_cs = Some(item);
@@ -811,18 +843,27 @@ pub(crate) fn flush_batch(
                 l.SetPipelineState(&item.gfx_pso);
                 cur_gfx_pso = pso_raw;
             }
-            if !same_pipeline || !prev_gfx.is_some_and(|p| same_gfx_bindings(&p.gfx_bindings, &item.gfx_bindings)) {
-                for stage in item.gfx_bindings.as_slice() {
-                    if let Some((param, vals)) = &stage.user_data {
-                        let s = vals.as_slice();
-                        l.SetGraphicsRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+            let stages = item.gfx_bindings.as_slice();
+            let same = same_pipeline && prev_gfx.is_some_and(|p| same_gfx_bindings(&p.gfx_bindings, &item.gfx_bindings));
+            let previous = prev_gfx.filter(|p| same_pipeline && (delta || same) && p.gfx_bindings.as_slice().len() == stages.len())
+                .map(|p| p.gfx_bindings.as_slice());
+            for (index, stage) in stages.iter().enumerate().filter(|_| !same) {
+                let prior = previous.and_then(|p| p.get(index));
+                if let Some((param, vals)) = &stage.user_data
+                    && !prior.is_some_and(|p| same_user_data(p, stage))
+                {
+                    let s = vals.as_slice();
+                    l.SetGraphicsRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+                }
+                let previous_views = prior.map(|p| p.views.as_slice());
+                for (i, view @ &(param, kind, va)) in stage.views.as_slice().iter().enumerate() {
+                    if !changed_view(previous_views, i, view) {
+                        continue;
                     }
-                    for &(param, kind, va) in stage.views.as_slice() {
-                        match kind {
-                            0 => l.SetGraphicsRootConstantBufferView(param, va),
-                            2 => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
-                            _ => l.SetGraphicsRootShaderResourceView(param, va),
-                        }
+                    match kind {
+                        0 => l.SetGraphicsRootConstantBufferView(param, va),
+                        2 => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
+                        _ => l.SetGraphicsRootShaderResourceView(param, va),
                     }
                 }
             }
@@ -1069,6 +1110,7 @@ void main() {
         uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
         out_ind.Store3(0, uint3(emitted, 1, 1));
         out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
+        out_ind.Store(32, 0u);
         return;
     }
     uint num_cmds = min(max_cmds, 4096u);
@@ -1090,6 +1132,7 @@ void main() {
     }
     out_ind.Store3(0, uint3(emitted, 1, 1));
     out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
+    out_ind.Store(32, 0u);
 }
 "#;
 
@@ -1352,6 +1395,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         batch = batch_enabled(),
         batch_limit = batch_limit(),
         compact = compact_enabled(),
+        root_delta = root_delta_enabled(),
         fast,
         out_va_range = format_args!("{out_va_min:#x}..{out_va_max:#x}"),
         "mesh emulation runtime buffers ready"
@@ -1884,6 +1928,40 @@ mod tests {
     }
 
     #[test]
+    fn delta_view_bindings_match_exact_replay() {
+        let mut state = [(0u8, 0u64); 8];
+        let mut full = state;
+        let mut previous: Option<Vec<(u32, u8, u64)>> = None;
+        let mut calls = [0usize; 2];
+        for draw in 0..128 {
+            let views: Vec<_> = (0..8).map(|i| (i, (i % 3) as u8, if i == 1 { draw * 256 } else { i as u64 * 256 })).collect();
+            if draw % 32 == 0 {
+                previous = None;
+                state.fill((0, 0));
+                full.fill((0, 0));
+            }
+            if previous.as_deref() != Some(views.as_slice()) {
+                for &(p, kind, va) in &views {
+                    full[p as usize] = (kind, va);
+                    calls[0] += 1;
+                }
+            }
+            for (i, v @ &(p, kind, va)) in views.iter().enumerate() {
+                if changed_view(previous.as_deref(), i, v) {
+                    state[p as usize] = (kind, va);
+                    calls[1] += 1;
+                }
+            }
+            assert_eq!(state, full);
+            previous = Some(views);
+        }
+        assert_eq!(calls, [1024, 156]);
+        assert!(changed_view(Some(&[(1, 0, 256)]), 0, &(1, 1, 256)));
+        assert!(changed_view(Some(&[(1, 0, 256)]), 0, &(2, 0, 256)));
+        assert!(changed_view(Some(&[]), 0, &(1, 0, 256)));
+    }
+
+    #[test]
     fn mesh_indirect_count_and_compact_capacity_are_bounded() {
         assert_eq!(safe_indirect_count(3, 4, 1, 0), 0);
         assert_eq!(safe_indirect_count(4, 16, 1, 12), 1);
@@ -1924,6 +2002,7 @@ mod tests {
         for value in [None, Some("0"), Some("1"), Some("invalid")] {
             assert_eq!(batch_enabled_for(value), value != Some("0"));
             assert_eq!(compact_enabled_for(value), value == Some("1"));
+            assert_eq!(root_delta_enabled_for(value), value == Some("1"));
             for amd in [false, true] {
                 for wine in [false, true] {
                     for clear in [false, true] {
@@ -1949,6 +2028,15 @@ mod tests {
         assert_eq!(fast_index_capacity(2 << 20, 64, 128), 128);
         assert_eq!(fast_index_capacity(128 * 12, 1, 128), 128);
         assert_eq!(fast_index_capacity(128 * 12 - 1, 1, 128), 127);
+    }
+
+    #[test]
+    fn indirect_fast_cap_preserves_coverage() {
+        assert_eq!(indirect_fast_cap(128, 127), None);
+        assert_eq!(indirect_fast_cap(128, 128), Some(128));
+        assert_eq!(indirect_fast_cap(128, 512), Some(512));
+        assert_eq!(indirect_fast_cap(0, 512), None);
+        assert_eq!(indirect_fast_cap(128, 0), None);
     }
 
     #[test]
@@ -2123,7 +2211,7 @@ mod tests {
             std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), output_data, output_bytes as usize);
         }
         let compact = compact_enabled();
-        let read_stride = if compact { COMPACT_IB_OFFSET + 5 * 2 * 3 * 4 } else { 36 };
+        let read_stride = if compact { COMPACT_IB_OFFSET + 5 * 2 * 3 * 4 } else { 56 };
         let readback = h.read_back_buffer(Pool::ReadBack, 128 * read_stride).expect("readback");
 
         let alloc: ID3D12CommandAllocator = unsafe {
@@ -2197,7 +2285,7 @@ mod tests {
                 unsafe {
                     if direct {
                         transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                        let c = [2u32, 4, 5, emu.max_primitives, 0, 0, 0, 0];
+                        let c = [2u32, 4, 5, emu.max_primitives, 0, 0, u32::from(i % 8 == 0), 0];
                         list.SetComputeRootSignature(&bufs.prep_root);
                         list.SetPipelineState(&bufs.prep_pso);
                         list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
@@ -2243,7 +2331,12 @@ mod tests {
                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
             } else {
                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride, &slot.indirect, 0, read_stride) };
+                unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride, &slot.indirect, 0, 36) };
+                if direct {
+                    transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride + 36, &slot.slot_map, 0, 20) };
+                    transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                }
                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             }
             transition(&list, &slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
@@ -2289,8 +2382,9 @@ mod tests {
             } else {
                 assert_eq!(&result[..3], &[groups, 1, 1]);
                 assert_eq!(&result[4..8], &[groups * emu.max_primitives * 3, 1, 0, 0]);
-                if i % 4 != 0 {
-                    assert_eq!(result[8], 0, "indexed StartInstanceLocation for draw {i}");
+                assert_eq!(result[8], 0, "indexed StartInstanceLocation for draw {i}");
+                if i % 4 == 0 {
+                    assert_eq!(&result[9..14], &[0, 1, 0, 1, 2], "group map for draw {i}");
                 }
             }
         }

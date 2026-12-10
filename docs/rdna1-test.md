@@ -103,3 +103,15 @@ Do not assume that the menu, phone, autosave popup, or FPS improves until a same
 Compare the default configuration with the previous version on 6/8 GiB AMD and NVIDIA adapters;
 check ESC, map, phone, region transitions, autosave/manual save and reload; collect the complete log
 and memory/streaming refusal reports. Use `LARP_STREAM_CATEGORIES=scale` for an isolated category-budget comparison.
+
+## Upstream 1.3.1-rc.3 development port
+
+Apply `patches/larp-nomesh-upstream-1.3.1-rc3-experimental.patch` after the six preceding patches. Effective upstream source: [v1.3.1-rc.3](https://github.com/larpcity/larp/tree/e142346ef83965c3fccb651859a118b2a3f15e08), plus the phone-wheel Ctrl fix from test1 (ac9e081). The unrelated Radicle workflow deletion is excluded from the vendored source. The existing small-card heaps, streaming pressure, NoMesh shader cache and AMD defaults are retained.
+
+- [#3367](https://github.com/larpcity/larp/pull/3367): opt-in `LARP_RECORD_SET_GUARD=1` installs the signature-checked record-set guard for testing long-session collision crashes. It can compact/remove old type-0x1a records; leave disabled unless testing. This is a hypothesis for our #12, not a confirmed repair.
+- [#5071](https://github.com/larpcity/larp/pull/5071): defer stale placed buffer watches overlapping GPU-owned ranges, recheck on descriptor rewrite, registration or release.
+- [#5461](https://github.com/larpcity/larp/pull/5461): retain DirectStorage file references until pending reads finish.
+
+No new release or main merge. Windows GPU/game testing is required.
+
+After the upstream RC3 patch, apply `patches/larp-nomesh-benchmark-experimental.patch` for the opt-in benchmark capture. See [benchmark instructions](nomesh-benchmark.md).

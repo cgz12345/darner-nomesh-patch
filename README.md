@@ -26,14 +26,20 @@ Please download the latest release zip from GitHub Releases, extract it cleanly,
 
 ---
 
+## Release Channels
+
+- **Stable: v0.6.0** — recommended for normal players.
+- **Preview: v0.6.1** — upstream update, stability fixes and optional performance experiments. Use the full matching ZIP from [Releases](https://github.com/cgz12345/larp-nomesh-patch/releases) when available; no experimental switches are required. Keep a working v0.6.0 installation and your saves as a fallback.
+
 ## Current Limitations & Realistic Expectations
 
 > **Experimental / Work-in-Progress**: This project is **not yet at a "fully playable / bug-free" state**. Please keep realistic expectations and wait for future updates if you want a polished playthrough.
 
 - **Known Rendering Issues**:
-  - **In-game phone screen is very dark in bright daylight** (auto-exposure crushes the backlit phone screen outdoors during the day; visible at night or in dark rooms — a common non-RT LARP limitation).
+  - **Phone and lighting:** Some older builds showed a dark phone screen outdoors; the RX 5700 XT v0.6.0 report in [#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14) confirms normal outdoor phone visibility on that setup. Other non-RT lighting differences, excessive daylight on exiting buildings and a green concentration overlay remain reported ([#13](https://github.com/cgz12345/larp-nomesh-patch/issues/13)).
   - **FSR 3.1 upscaling & frame generation artifacts at low native FPS**: At ~15–20 base FPS, FSR 3.1 can produce noticeable character-edge shimmering and rectangular ghosting trails behind moving vehicles (upstream LARP + FSR 3.1 limitation; disabling FSR for native TAA or pairing native TAA with external Lossless Scaling looks cleaner).
   - **Non-RT lighting & reflections** still differ from hardware DXR in some scenes (the revised diffuse path uses depth-validated reprojected screen rays with a fallback), and **AMD RDNA 1** long-session stability is still under active investigation.
+- **Other reported issues:** Autosave, missing pause menu and incomplete outdoor streaming on RX 5600 XT ([#11](https://github.com/cgz12345/larp-nomesh-patch/issues/11)); worsening latency after repeated F10 quality changes and FG trails ([#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14)); vehicle-collision exits ([#12](https://github.com/cgz12345/larp-nomesh-patch/issues/12)) and GTX 1080 Ti device removal after 39 minutes ([#29](https://github.com/cgz12345/larp-nomesh-patch/issues/29)). The preview contains targeted streaming, save, ownership and temporal fixes; these specific symptoms still need physical GPU retesting.
 - Experimental source changes and maintainer-only diagnostics are described in [the stability audit testing guide](docs/rdna1-audit-testing.md). Normal players should use the default settings.
 - **Hardware Performance Ceiling**:
   - Older GPUs lacking hardware Mesh Shaders and DXR must pay extra compute-emulation and `wave64 → wave32` translation overhead. Typical native performance on Volta / Pascal / RDNA 1 is around **15–25 FPS**, so both visual fidelity and smoothness are inherently limited compared to modern RTX / RDNA 2+ cards.
@@ -45,7 +51,7 @@ Please download the latest release zip from GitHub Releases, extract it cleanly,
 You do **not** need Rust or Git to play. Just download the self-contained Windows release package:
 
 ### Step 1: Download & Extract
-1. Go to [**GitHub Releases (Latest)**](https://github.com/cgz12345/larp-nomesh-patch/releases/latest) and download **`larp-nomesh-vX.Y.Z-win64.zip`**.
+1. Go to [**GitHub Releases (Latest)**](https://github.com/cgz12345/larp-nomesh-patch/releases/latest) and download **`larp-nomesh-vX.Y.Z-win64.zip`**. Experimental prereleases are listed separately on the [Releases page](https://github.com/cgz12345/larp-nomesh-patch/releases).
 2. Extract the entire zip into any folder, e.g. `D:\larp-nomesh\`. **Keep all subfolders intact beside `larp.exe`:**
    ```text
    D:\larp-nomesh\
@@ -56,7 +62,8 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
      │     ├── D3D12Core.dll          (DirectX 12 Agility SDK)
      │     └── d3d12SDKLayers.dll     (D3D12 debug layer)
      ├── shader-replace\              (pre-compiled replacement shaders)
-     └── fidelityfx\                  (AMD FSR 3.1.6 upscaler & frame gen)
+     ├── fidelityfx\                  (AMD FSR 3.1.6 upscaler & frame gen)
+     └── dittosr\                  (DittoSR 0.7.1 upscaler & optional 2x frame gen)
    ```
 3. Make sure the [**Microsoft Visual C++ 2015–2022 Redistributable (x64)**](https://aka.ms/vs/17/release/vc_redist.x64.exe) is installed (otherwise `larp.exe` will report missing `VCRUNTIME140.dll` / `MSVCP140.dll`).
 
@@ -66,6 +73,10 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
    - Your settings are saved in `larp-nomesh-config.json` — next time, just double-click `Play-LARP-NoMesh.cmd` to launch directly! (Delete `larp-nomesh-config.json` to run setup again.)
    - For a source build or updated executable, copy the entire matching `target/shader-replace/` tree, including `no-ray/`, `heap-2097152/` and other sidecars.
    - Persistent `data\`, `cache\`, and `logs\` folders are created automatically beside `larp.exe`.
+
+### DittoSR (v0.6.1 full package)
+
+The full package contains the dedicated `dittosr/` runtime, separate from AMD's `fidelityfx/` folder. Press F10 and choose **Upscaler: dittosr**; if desired choose **Frame generator: ditto** and **Frame generation: 2x**. Frame generation remains off by default. Restart if you changed `dittosr/dittosr.ini`. Do not replace the AMD runtime or put an `.orig.dll` in the DittoSR folder. The bundled configuration enables DittoSR's own frame generator and disables its competing hotkeys/overlay. If a custom runtime is used, set `LARP_DITTOSR_PATH` to its folder (containing the DLL and INI). For diagnostics, check `play.log` and `dittosr/dittosr.log`. GPU compatibility and image quality remain experimental.
 
 <details>
 <summary><b>Command-line / Diagnostic Launch Options (Optional)</b></summary>
@@ -97,10 +108,28 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
 - **`F7`**: Toggle first-person view
 - **Recommended `F10` Balance**:
   - **Resolution**: `1920x1080` (keeps UI/text/phone sharp)
-  - **Upscaler**: `fsr` (`balanced` or `performance`, sharpening `0.2`–`0.3`)
-  - **Frame Generation**: `fsr` (`2x`, cleanest) or `mvfg` (`3x`, smoothest 60 FPS)
+  - **Upscaler**: retain the default first; if changing it, try `fsr` Balanced/Quality or native TAA. Performance mode may flicker on some GTX 1070 setups ([#18](https://github.com/cgz12345/larp-nomesh-patch/issues/18)).
+  - **Frame Generation**: leave off for initial stability and native FPS tests; try `fsr`, `mvfg` or `ditto` only after the game is stable. If ghosting appears, turn it off again.
   - **Texture Detail**: `default` (keep full textures if you have 12–16 GB VRAM)
 - **6 GB VRAM GPUs (e.g. GTX 1060 6 GB, RX 5600 XT)**: The streaming budget and mesh scratch pool are automatically reduced for small cards. Leave `LARP_MESH_EMU_MB` unset unless diagnosing a specific issue.
+
+### Upgrading, Troubleshooting and Optional Experiments
+
+- Extract each version into a new folder. Back up your own `data/` (including saves) and launcher configuration before migrating; never overwrite the only copy. Keep the new build's shader replacements/runtime together. A new version may need to generate its own cache; do not copy an incompatible shader/pipeline cache.
+- For an identical build moved to another drive, move the entire standalone folder, including `data/`, `cache/` and the launcher JSON; check the saved game path. The usual first-launch shader compilation is distinct from a crash.
+- Keep full shadows, automatic streaming/memory selection, approximate barycentrics, the write-combined mirror disabled, and frame generation off initially. If a 6 GB card stalls on loading, try `-StreamBudget 3000` with reduced texture detail. A streaming budget is not a total VRAM cap.
+- If repeated F10 changes cause lower FPS or higher latency, restart with the chosen settings. Test only one change per run. For a crash, attach the log from `-DebugDred`, the release version, driver, settings and exact location/action. See [Discussions](https://github.com/cgz12345/larp-nomesh-patch/discussions) and [Issues](https://github.com/cgz12345/larp-nomesh-patch/issues); there is no official chat group.
+
+**Preview-only experiments (all off by default):**
+
+| Switch | Purpose |
+| --- | --- |
+| `LARP_MESH_FAST=1` | Optional index-only/recomputed-vertex path for validated compatible Windows non-AMD shaders. |
+| `LARP_MESH_ROOT_DELTA=1` | Optional per-root argument update optimization. |
+| `LARP_FOCUS_MASK_CLEAR=1` | Diagnostic for the green focus overlay, not a full rendering fix. |
+| DittoSR SR / 2x FG (F10) | Optional isolated runtime; do not enable frame generation before establishing the baseline. |
+
+Set only one environment switch in PowerShell before launch; remove it with `Remove-Item Env:VARIABLE -ErrorAction SilentlyContinue` and restart to restore defaults. See [benchmark instructions](docs/nomesh-benchmark.md).
 
 ### Alternative: Using Inside an Existing Official LARP Folder
 Extract the full matching release package into a clean folder and use its launcher. If using your own launch command, the executable automatically selects the native or fallback mesh, barycentric and ray tracing paths. Do not force simulation on a GPU with native support. Do not mix older replacement shaders or runtime files with a new executable.
@@ -113,11 +142,12 @@ Extract the full matching release package into a clean folder and use its launch
 | --- | --- | --- |
 | **NVIDIA Volta (`sm_70`)** | Tesla V100, Titan V | **Tested & Verified** (`LARP_D3D12_DEBUG=1` + live gameplay) |
 | **NVIDIA Pascal (`sm_61`)** | GTX 1060 / 1070 / 1080 / 1080 Ti | **Verified Working** (GTX 1070 8GB: 16 FPS native / 32 FPS FG [#8](https://github.com/cgz12345/larp-nomesh-patch/issues/8); GTX 1080: ~20 FPS with `far` shadows, 0/11 crashes) |
-| **AMD RDNA 1 (`gfx1010`)** | RX 5600 XT / 5700 / 5700 XT | **Experimental — known crashes on RX 5700 XT; local fixes & PRs welcome** |
+| **AMD RDNA 1 (`gfx1010`)** | RX 5600 XT / 5700 / 5700 XT | **Community-tested (v0.6.0)**: RX 5700 XT 8 GB reported 40 minutes without crashes, 15–20 FPS outdoors / 20–25 FPS indoors with FG off ([#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14)); another report reached ~1 hour ([#13](https://github.com/cgz12345/larp-nomesh-patch/issues/13)). RX 5600 XT reported 20–30 FPS without FG, but progression issues remain ([#11](https://github.com/cgz12345/larp-nomesh-patch/issues/11)). |
+| **AMD Polaris (GCN 4)** | RX 580 8 GB | **Community-reported working** ([#24](https://github.com/cgz12345/larp-nomesh-patch/issues/24)); exact release, driver, FPS, gameplay extent and stability still unconfirmed. |
 
 ### AMD RDNA 1 (and Other Untested GPUs): Fix Locally & PRs Welcome
 
-I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. Earlier releases hit `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) view-heap page faults on Windows AMD RDNA 1 (RX 5600 XT / RX 5700 XT — [#2](https://github.com/cgz12345/larp-nomesh-patch/issues/2), [#3](https://github.com/cgz12345/larp-nomesh-patch/issues/3), [#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)).
+I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. Community successes are encouraging, but do not establish broad compatibility or v0.6.1 gameplay stability. Earlier releases hit `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) view-heap page faults on Windows AMD RDNA 1 (RX 5600 XT / RX 5700 XT — [#2](https://github.com/cgz12345/larp-nomesh-patch/issues/2), [#3](https://github.com/cgz12345/larp-nomesh-patch/issues/3), [#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)).
 
 - **`v0.3.1+` includes two Windows-AMD pixel-shader crash fixes** ported from upstream `v1.3.0-amd-rc.2` (active by default on Windows AMD only; zero effect on NVIDIA):
   1. **`LARP_HEAP_FIRST_LANE=1`**: scalarizes uniform pixel-shader descriptor heap indices via `WaveReadLaneFirst` before view/sampler heap clamping (`amdxc64.dll` view-heap page fault fix).
@@ -155,6 +185,8 @@ larp-nomesh-patch/
 
 ## Build From Source (For Developers / AI Agents)
 
+The v0.6.1 prerelease candidate tracks upstream v1.3.1-rc.3 plus the test1 input fix; see [development patch sequence](docs/rdna1-test.md). v0.6.0 remains the stable release until hardware testing supports promotion. See [NoMesh performance and correctness benchmark](docs/nomesh-benchmark.md) for repeatable A/B testing before performance changes.
+
 This repository now includes the **full patched LARP source tree** under [`larp/`](larp/) (based on upstream `f2d29fea48a920b608c2e750d25ebfe06e0288c2`), so you can clone, edit, build, and open PRs directly without fetching from a separate remote:
 
 ```powershell
@@ -162,8 +194,9 @@ This repository now includes the **full patched LARP source tree** under [`larp/
 git clone https://github.com/cgz12345/larp-nomesh-patch.git
 cd larp-nomesh-patch\larp
 
-# 2. Build release binary
-cargo build --release -p larp
+# 2. Fetch pinned FidelityFX sources and build
+.\tools\fetch-ffx.ps1
+cargo build --locked --release -p larp
 ```
 
 <details>
@@ -178,8 +211,10 @@ cargo build --release -p larp
 git clone https://git.gtahub.st/gamingwithhomie69/larp.git larp-src
 Set-Location larp-src
 git checkout f2d29fea48a920b608c2e750d25ebfe06e0288c2
+..\larp-nomesh-patch\apply.ps1 -RepoDir . -Target larp -CheckOnly
 ..\larp-nomesh-patch\apply.ps1 -RepoDir . -Target larp
-cargo build --release -p larp
+.\tools\fetch-ffx.ps1
+cargo build --locked --release -p larp
 ```
 
 </details>
@@ -196,7 +231,9 @@ cargo build --release -p larp
 | `LARP_RT_MISS` | Auto (`1` on non-DXR-1.1 GPUs) | Lower ray-query sites as clean misses without DXR Tier 1.1 (`0` to disable). Explicit `1` also disables the host RT builder on capable GPUs for same-GPU A/B testing. Eliminates 61 `0x80070057` pipeline refusals and uninitialized VRAM blue/white/rainbow specks (credited to [`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10), GPL-3.0) |
 | `LARP_MESH_EMU_BATCH` | `1` | Enable 3-phase batched mesh emulation (`1` / `0`) |
 | `LARP_MESH_EMU_COMPACT` | `0` | Opt-in GPU stream compaction → `DrawIndexedInstanced` (`1`); eligible single draws also work when batching is off |
-| `LARP_MESH_FAST` | `0` | Experimental direct and eligible single-record indirect mesh dispatch: index-only CS and recomputed vertex shader (Windows non-AMD only; requires DXIL validation; incompatible pipelines retain the original path). |
+| `LARP_MESH_ROOT_DELTA` | `0` | Experimental per-root argument updates for batched meshes. Enable for controlled A/B testing; off preserves all-or-nothing rebinding. |
+| `LARP_FOCUS_MASK_CLEAR` | `0` | Experimental focus corruption diagnostic: zeroes discarded 1920x1080 RGBA8/RG8 masks before shader reads. It does not reconstruct focus highlights. |
+| `LARP_MESH_FAST` | `0` | Experimental direct and eligible counted or multi-record indirect mesh dispatch: index-only CS and recomputed vertex shader (Windows non-AMD only; requires DXIL validation; incompatible pipelines retain the original path). |
 | `LARP_MESH_EMU_MB` | `8` (per slot) | Intermediate buffer size per slot (2–1024 MiB). 32 slots on small budgets, up to 64 otherwise. Excessive settings are rejected before allocation; logs report the selected pool and any capacity reduction. |
 | `LARP_HEAP_FIRST_LANE` | `1` (Win AMD) / `0` (NVIDIA) | Scalarize uniform pixel-shader heap indices via `WaveReadLaneFirst` (fixes Windows `amdxc64.dll` view-heap page faults) |
 | `LARP_NO_LIVE_QUADS` | Five reported hashes (Win AMD) / `0` (other hosts) | Exit killed pixel-shader lanes at discard instead of keeping 2×2 quads live (`0`, `all`, or comma-separated 16-hex hashes) |
@@ -279,3 +316,20 @@ GPL-3.0-or-later (matching upstream LARP / Darner).
 - **Upstream**: [LARP](https://git.gtahub.st/gamingwithhomie69/larp) / Darner contributors.
 - **Windows AMD pixel-shader fixes (`LARP_HEAP_FIRST_LANE`, `LARP_NO_LIVE_QUADS`)**: ported from upstream `v1.3.0-amd-rc.2` (with RX 5600 XT root-cause isolation by `@1titcharito-ops` in [#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)).
 - **Non-DXR-1.1 clean ray-query miss lowering (`LARP_RT_MISS`) & unbuilt-BVH indoor skip list**: credited to [`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10) (GPL-3.0-or-later).
+
+
+### Slow cold-start and indirect recording diagnostics
+
+On a slow CPU, the optional pipeline wait budget can make the title responsive while background graphics pipelines are prepared. It is not a guarantee of shorter compilation or complete rendering. For a reproducible test:
+
+```powershell
+.\Launch-LARP-NoMesh.ps1 -PipelineWaitMs 5000 -StreamBudget 3000 -CardBudget 4500
+```
+
+The numbers above are the GTX 1070 test configuration in Discussion #28, not universal defaults. Omit both memory overrides for automatic budgeting. `-PipelineWaitMs 0` restores the default blocking path; omission preserves any existing environment setting.
+
+- `LARP_KEEP_GRAPHICS_PIPELINES=1` retains graphics pipelines through first use at a possible memory cost.
+- `LARP_KEEP_DRAWN_PIPELINES=0` disables retention of pipelines drawn in previous runs.
+- `LARP_WARM_MANIFEST` is enabled by default; `verify` checks warm-cache entries, and `0` disables it.
+- The debug layer can fail to initialize with `0x887A002D` if the Windows Graphics Tools optional feature is unavailable. DRED cannot provide GPU-removal breadcrumbs for every command-list-recording error. A log saying the debug layer could not load is not a clean validation pass.
+- SDL3 is needed for SDL-backed controller support; without it, LARP falls back to XInput. If using a separately installed matching SDL3 library, set `LARP_SDL_PATH` to its directory.

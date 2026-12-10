@@ -1088,19 +1088,36 @@ impl HostPipeline {
                     return None;
                 }
                 use larp_shader::emit::{self, validator::Validator};
-                let mut cs = emit::translate_mesh_index_only(&ms_shader.container).ok()?;
                 let (mut vs, indexed) = match emit::translate_mesh_vertex_indexed(&ms_shader.container, &emu_meta, ps_dxil) {
                     Ok(vs) => (vs, true),
                     Err(_) => (emit::translate_mesh_vertex(&ms_shader.container, &emu_meta, ps_dxil).ok()?, false),
                 };
-                if !mesh_fast_interface_matches(&ms_translated.host, &cs)
-                    || !mesh_fast_interface_matches(&ms_translated.host, &vs)
-                    || cs.mesh_emu.as_ref() != Some(&emu_meta)
-                {
+                if !mesh_fast_interface_matches(&ms_translated.host, &vs) {
                     return None;
                 }
                 let mut validator = Validator::load(Validator::default_path().as_deref()).ok()?;
-                validator.validate(&mut cs.dxil).ok()?;
+                let compatible = |cs: &larp_shader::emit::HostShader| {
+                    mesh_fast_interface_matches(&ms_translated.host, cs)
+                        && cs.mesh_emu.as_ref() == Some(&emu_meta)
+                };
+                let minimal = if indexed {
+                    emit::translate_mesh_indices_indexed(&ms_shader.container).ok()
+                        .filter(compatible)
+                        .and_then(|mut cs| {
+                            validator.validate(&mut cs.dxil).ok()?;
+                            Some(cs)
+                        })
+                } else { None };
+                let indices_only = minimal.is_some();
+                let cs = match minimal {
+                    Some(cs) => cs,
+                    None => {
+                        let mut cs = emit::translate_mesh_index_only(&ms_shader.container).ok()?;
+                        if !compatible(&cs) { return None; }
+                        validator.validate(&mut cs.dxil).ok()?;
+                        cs
+                    }
+                };
                 validator.validate(&mut vs.dxil).ok()?;
                 let descriptor = |kind, register, visibility| D3D12_ROOT_PARAMETER1 {
                     ParameterType: kind,
@@ -1176,7 +1193,7 @@ impl HostPipeline {
                 let gfx_pso = super::blobs::pipeline(&name, "mesh-fast-gfx", |cached| unsafe {
                     host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
                 }).ok()?;
-                tracing::info!(shader = %ms_shader.hash, indexed, "mesh fast pipeline accepted");
+                tracing::info!(shader = %ms_shader.hash, indexed, indices_only, "mesh fast pipeline accepted");
                 Some(FastMeshPipeline {
                     cs_pso, cs_root, cs_ib_param, gfx_pso, gfx_root,
                     gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed,

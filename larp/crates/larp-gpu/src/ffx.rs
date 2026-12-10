@@ -388,6 +388,62 @@ fn library_path(library: Library) -> Result<String, String> {
     }
 }
 
+fn ditto_flag(text: &str, key: &str, default: bool) -> bool {
+    let mut active = false;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            active = line[1..line.len() - 1].trim().eq_ignore_ascii_case("dittosr");
+        } else if active && !line.starts_with(';') && !line.starts_with('#')
+            && let Some((name, value)) = line.split_once('=')
+            && name.trim().eq_ignore_ascii_case(key)
+        {
+            let value = value.split(';').next().unwrap_or("").trim().trim_matches('"').trim();
+            return value.parse::<i32>().map(|v| v != 0).unwrap_or(default);
+        }
+    }
+    default
+}
+
+fn ditto_ini_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        return String::from_utf16_lossy(&bytes[2..].chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>());
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+pub(crate) fn ditto_frame_generation_configured() -> Result<(), String> {
+    let dll = library_path(Library::Ditto)?;
+    let ini = std::path::Path::new(&dll).with_file_name("dittosr.ini");
+    let bytes = std::fs::read(&ini).map_err(|e| format!(
+        "DittoSR: cannot read {} ({e}); enable frame_gen=1 under [dittosr] and restart", ini.display()
+    ))?;
+    let text = ditto_ini_text(&bytes);
+    if !ditto_flag(&text, "enabled", true) || !ditto_flag(&text, "frame_gen", false) {
+        return Err(format!("DittoSR: set enabled=1 and frame_gen=1 under [dittosr] in {} and restart", ini.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod ditto_tests {
+    use super::{ditto_flag, ditto_ini_text};
+
+    #[test]
+    fn ditto_ini_requires_explicit_frame_generator() {
+        for text in ["", "[debug]\nframe_gen=1", "[dittosr]\nframe_gen=0", "[dittosr]\n;frame_gen=1"] {
+            assert!(!ditto_flag(text, "frame_gen", false));
+        }
+        assert!(ditto_flag("\u{feff}[DITTOSR]\r\nFrame_Gen = 1 ; native\r\n", "frame_gen", false));
+        assert!(!ditto_flag("[dittosr]\nenabled=0\n[debug]\nenabled=1", "enabled", true));
+        assert!(ditto_flag("[debug]\nenabled=0", "enabled", true));
+        let mut bytes = vec![0xff, 0xfe];
+        bytes.extend("[dittosr]\nframe_gen=1".encode_utf16().flat_map(u16::to_le_bytes));
+        assert!(ditto_flag(&ditto_ini_text(&bytes), "frame_gen", false));
+    }
+}
+
 fn load(library: Library) -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;

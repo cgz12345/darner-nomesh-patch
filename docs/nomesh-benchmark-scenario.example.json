@@ -1,0 +1,23 @@
+{
+  "gpu": "Tesla V100 16GB",
+  "driver": "replace with driver version",
+  "scene": "replace with exact save, camera, time of day and route",
+  "resolution": "1280x720",
+  "settings": {
+    "upscaler": "off",
+    "shadow": "default",
+    "stream_budget_mib": 4000,
+    "preset": "replace with actual preset",
+    "gpu_clock": "record actual clock and power limit"
+  },
+  "cache": "warm",
+  "frame_generation": "off",
+  "quality": {
+    "scene": {
+      "max_mae_8bit": 2.0,
+      "max_pixels_over_8_fraction": 0.02,
+      "max_different_pixel_fraction": 0.20,
+      "min_nonblack_fraction": 0.2
+    }
+  }
+}

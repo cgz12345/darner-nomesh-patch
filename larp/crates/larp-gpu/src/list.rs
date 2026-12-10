@@ -2423,13 +2423,17 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
+    if max == 0 {
+        return;
+    }
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
+    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, len)| indirect_address(p as u64, len, offset));
+    let counter = crate::resource::buffer_bytes(count).and_then(|(p, len)| indirect_address(p as u64, len, count_offset));
     let mut ran = false;
+    let mut recording = None;
     if let ([[kind, ..]], Some(address)) = (args, address)
         && (count.is_null() || counter.is_some())
     {
@@ -2438,6 +2442,9 @@ extern "system" fn execute_indirect(
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state_mesh_emu(this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            if !ran {
+                recording = Some((list.id(), s.indirect_binding()));
+            }
             if kind != DISPATCH {
                 s.queried(list, ran);
             }
@@ -2453,6 +2460,7 @@ extern "system" fn execute_indirect(
     if ran {
         return;
     }
+    crate::benchmark::dropped_draw();
     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -2464,9 +2472,30 @@ extern "system" fn execute_indirect(
             max,
             address = ?address.map(|a| format!("{a:#x}")),
             counted = !count.is_null(),
+            ?recording,
+            offset,
+            count_offset,
+            count_address_valid = count.is_null() || counter.is_some(),
             "indirect execution: dropped (said once per signature)"
         );
     }
+}
+
+fn indirect_address(base: u64, len: u64, offset: u64) -> Option<u64> {
+    if offset % 4 != 0 || len.checked_sub(offset)? < 4 {
+        return None;
+    }
+    base.checked_add(offset).filter(|address| address % 4 == 0)
+}
+
+#[test]
+fn indirect_address_rejects_invalid_ranges() {
+    assert_eq!(indirect_address(0x1000, 16, 12), Some(0x100c));
+    assert_eq!(indirect_address(0x1000, 16, 14), None);
+    assert_eq!(indirect_address(0x1000, 16, 16), None);
+    assert_eq!(indirect_address(0x1000, 16, u64::MAX), None);
+    assert_eq!(indirect_address(u64::MAX - 3, 16, 4), None);
+    assert_eq!(indirect_address(0x1001, 16, 0), None);
 }
 
 /// Indirect executions dropped since the last call.

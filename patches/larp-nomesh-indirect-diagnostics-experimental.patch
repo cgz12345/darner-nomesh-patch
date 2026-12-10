@@ -1,0 +1,256 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 08b99e5..91403cc 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -301,6 +301,7 @@ pub fn resetting() {
+     let asked = asked_for();
+     let was = TAKEN.swap(asked, Relaxed);
+     if was != asked {
++        crate::sessionwatch::settings_changed();
+         tracing::info!(
+             upscaler = name(upscaler_of(asked)),
+             scale = f32::from_bits(asked as u32),
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 34f92f5..e4e3711 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -54,6 +54,24 @@ pub(crate) struct IndexView {
+     format: u32,
+ }
+ 
++fn valid_index_view(view: IndexView) -> bool {
++    let alignment = match view.format {
++        57 => 2,
++        42 => 4,
++        _ => return false,
++    };
++    view.address != 0 && view.size != 0 && view.address % u64::from(alignment) == 0 && view.size % alignment == 0
++}
++
++#[test]
++fn index_view_uses_legal_format_and_alignment() {
++    assert!(valid_index_view(IndexView { address: 0x1002, size: 6, format: 57 }));
++    assert!(valid_index_view(IndexView { address: 0x1004, size: 12, format: 42 }));
++    assert!(!valid_index_view(IndexView::default()));
++    assert!(!valid_index_view(IndexView { address: 0x1002, size: 12, format: 42 }));
++    assert!(!valid_index_view(IndexView { address: 0x1004, size: 12, format: 28 }));
++}
++
+ /// What a depth view does with its texture ([`depth_state`]): writes it
+ /// or only tests it, as the legacy state of each
+ /// (`crate::host::HostList::uses`).
+@@ -3420,6 +3438,9 @@ impl State {
+     /// nothing. False if the index buffer has no host copy (the draw is
+     /// dropped).
+     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
++        if indexed && !valid_index_view(self.index) {
++            return false;
++        }
+         let l = &list.list;
+         // Before the finds: a change they do not see moves the count after.
+         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
+@@ -8378,6 +8399,10 @@ impl State {
+     /// record count at `count` if the title gives one: the GPU reads them
+     /// from the buffer's host copy, where earlier dispatches may have
+     /// written them. False if it cannot run on the host.
++    pub(crate) fn indirect_binding(&self) -> (usize, usize, [usize; 2]) {
++        (self.pipeline, self.host_pipeline, self.host_roots)
++    }
++
+     pub(crate) fn execute_indirect(
+         &mut self,
+         list: &HostList,
+@@ -8385,6 +8410,9 @@ impl State {
+         arguments: u64,
+         count: Option<u64>,
+     ) -> bool {
++        if max == 0 {
++            return true;
++        }
+         // Skip before the argument clamp can mutate the indirect buffer.
+         if crate::pipeline::is_skipped(self.pipeline as This) {
+             #[cfg(feature = "diagnostics")]
+@@ -8405,7 +8433,9 @@ impl State {
+         #[cfg(feature = "diagnostics")]
+         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
+         #[cfg(not(feature = "diagnostics"))]
+-        let why = |_: &str| {};
++        let pipeline_id = self.pipeline;
++        #[cfg(not(feature = "diagnostics"))]
++        let why = |what: &str| tracing::debug!(kind, stride, max, list = list.id(), pipeline = pipeline_id, reason = what, "indirect execution refused");
+         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_drop(self.pipeline as This);
+@@ -8441,6 +8471,24 @@ impl State {
+             ));
+             return false;
+         }
++        let record_bytes = match kind {
++            DRAW => 16,
++            INDEXED => 20,
++            DISPATCH => 12,
++            MESH if p.mesh_emu.is_some() => 4,
++            MESH => 12,
++            _ => return false,
++        };
++        if stride < record_bytes || stride % 4 != 0 || arguments % 4 != 0
++            || count.is_some_and(|at| at % 4 != 0)
++        {
++            why("invalid stride or indirect buffer alignment");
++            return false;
++        }
++        if kind == INDEXED && !valid_index_view(self.index) {
++            why("invalid index buffer view");
++            return false;
++        }
+         let records = if kind == MESH && p.mesh_emu.is_some() {
+             if max == 0 {
+                 return true;
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 869b4a7..736945c 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -12370,7 +12370,7 @@ impl HostList {
+         // SAFETY: our list.
+         if let Err(e) = unsafe { self.list.Close() } {
+             fail(format_args!(
+-                "a host command list did not close ({e}): a command recorded into it was invalid"
++                "a host command list did not close ({e}): a command recorded into it was invalid (list={})", self.id()
+             ));
+         }
+         self.closed_side(LEASE_LIST);
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 74334df..9c7b0f8 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -2423,13 +2423,17 @@ extern "system" fn execute_indirect(
+     count_offset: u64,
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
++    if max == 0 {
++        return;
++    }
+     count_draw();
+     let Some((stride, args)) = crate::signature::layout(signature) else {
+         return;
+     };
+-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
++    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, len)| indirect_address(p as u64, len, offset));
++    let counter = crate::resource::buffer_bytes(count).and_then(|(p, len)| indirect_address(p as u64, len, count_offset));
+     let mut ran = false;
++    let mut recording = None;
+     if let ([[kind, ..]], Some(address)) = (args, address)
+         && (count.is_null() || counter.is_some())
+     {
+@@ -2438,6 +2442,9 @@ extern "system" fn execute_indirect(
+         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+         with_state_mesh_emu(this, |list, s| {
+             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
++            if !ran {
++                recording = Some((list.id(), s.indirect_binding()));
++            }
+             if kind != DISPATCH {
+                 s.queried(list, ran);
+             }
+@@ -2453,6 +2460,7 @@ extern "system" fn execute_indirect(
+     if ran {
+         return;
+     }
++    crate::benchmark::dropped_draw();
+     INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+@@ -2464,11 +2472,32 @@ extern "system" fn execute_indirect(
+             max,
+             address = ?address.map(|a| format!("{a:#x}")),
+             counted = !count.is_null(),
++            ?recording,
++            offset,
++            count_offset,
++            count_address_valid = count.is_null() || counter.is_some(),
+             "indirect execution: dropped (said once per signature)"
+         );
+     }
+ }
+ 
++fn indirect_address(base: u64, len: u64, offset: u64) -> Option<u64> {
++    if offset % 4 != 0 || len.checked_sub(offset)? < 4 {
++        return None;
++    }
++    base.checked_add(offset).filter(|address| address % 4 == 0)
++}
++
++#[test]
++fn indirect_address_rejects_invalid_ranges() {
++    assert_eq!(indirect_address(0x1000, 16, 12), Some(0x100c));
++    assert_eq!(indirect_address(0x1000, 16, 14), None);
++    assert_eq!(indirect_address(0x1000, 16, 16), None);
++    assert_eq!(indirect_address(0x1000, 16, u64::MAX), None);
++    assert_eq!(indirect_address(u64::MAX - 3, 16, 4), None);
++    assert_eq!(indirect_address(0x1001, 16, 0), None);
++}
++
+ /// Indirect executions dropped since the last call.
+ pub(crate) fn take_indirect() -> u64 {
+     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
+diff --git a/crates/larp-gpu/src/sessionwatch.rs b/crates/larp-gpu/src/sessionwatch.rs
+index 3d3278e..a45a53f 100644
+--- a/crates/larp-gpu/src/sessionwatch.rs
++++ b/crates/larp-gpu/src/sessionwatch.rs
+@@ -431,12 +431,55 @@ fn figures() -> Vec<Figure> {
+     out
+ }
+ 
++static SETTINGS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++
++pub(crate) fn settings_changed() {
++    SETTINGS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++}
++
++#[derive(Default)]
++struct SettingsWatch {
++    epoch: u64,
++    elapsed: f64,
++    next: usize,
++    first: Vec<Figure>,
++}
++
++fn settings_sample(secs: f64, fps: f64, gpu_ms: f64) {
++    static WATCH: Mutex<Option<SettingsWatch>> = Mutex::new(None);
++    let epoch = SETTINGS_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
++    if epoch == 0 {
++        return;
++    }
++    let mut watch = WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    let w = watch.get_or_insert_with(SettingsWatch::default);
++    if epoch != w.epoch {
++        w.epoch = epoch;
++        w.elapsed = 0.0;
++        w.next = 0;
++        w.first = figures();
++        tracing::info!(epoch, fps, gpu_ms, figures = ?w.first, "upscaler settings: first post-change sample");
++        return;
++    }
++    let milestones = [2.0, 10.0];
++    if w.next >= milestones.len() {
++        return;
++    }
++    w.elapsed += secs;
++    if w.elapsed >= milestones[w.next] {
++        w.next += 1;
++        let now = figures();
++        tracing::info!(epoch, seconds = w.elapsed, fps, gpu_ms, changes = %changes(&w.first, &now), "upscaler settings: post-change memory and frame timing");
++    }
++}
++
+ /// Once a second, from the frame line: the second's frame rate, wait for
+ /// the card of a frame and draws a frame.
+ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
+     if !enabled() {
+         return;
+     }
++    settings_sample(secs, fps, gpu_ms);
+     static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
+     let lines = {
+         let mut w = WATCH

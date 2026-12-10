@@ -54,6 +54,24 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+fn valid_index_view(view: IndexView) -> bool {
+    let alignment = match view.format {
+        57 => 2,
+        42 => 4,
+        _ => return false,
+    };
+    view.address != 0 && view.size != 0 && view.address % u64::from(alignment) == 0 && view.size % alignment == 0
+}
+
+#[test]
+fn index_view_uses_legal_format_and_alignment() {
+    assert!(valid_index_view(IndexView { address: 0x1002, size: 6, format: 57 }));
+    assert!(valid_index_view(IndexView { address: 0x1004, size: 12, format: 42 }));
+    assert!(!valid_index_view(IndexView::default()));
+    assert!(!valid_index_view(IndexView { address: 0x1002, size: 12, format: 42 }));
+    assert!(!valid_index_view(IndexView { address: 0x1004, size: 12, format: 28 }));
+}
+
 /// What a depth view does with its texture ([`depth_state`]): writes it
 /// or only tests it, as the legacy state of each
 /// (`crate::host::HostList::uses`).
@@ -1685,10 +1703,10 @@ const SWEEP_PASSES: usize = 16;
 
 /// What the pass over the buffer views shaders pick by index
 /// ([`State::heap_buffers`]) keeps of a title slot from pass to pass.
-struct Picked {
+struct Picked<T = crate::shadow::Shadow> {
     /// The host copy the slot's view reads and the range `[from, to)` it
     /// reads there; none while its memory has no copy.
-    copy: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    copy: Option<(std::sync::Arc<T>, u64, u64)>,
     /// The title memory whose host copies decide `copy`
     /// (`descriptor::host::buffer_copy_watched`).
     watch: (u64, u64),
@@ -1699,8 +1717,7 @@ struct Picked {
 /// The pass's slots of one host heap, with what names the ones to look at
 /// again: a release by the entry of the view it ends, a change of host
 /// copies by the memory it is told for.
-#[derive(Default)]
-struct Picks {
+struct Picks<T = crate::shadow::Shadow> {
     passes: u64,
     /// The counts of copy changes (`descriptor::stage::seq`) and of ended
     /// views (`descriptor::ended_count`) the last pass began at.
@@ -1709,7 +1726,7 @@ struct Picks {
     /// Where the sweep's next share begins.
     #[cfg(feature = "diagnostics")]
     cursor: u32,
-    slots: crate::host::FastMap<u32, Picked>,
+    slots: crate::host::FastMap<u32, Picked<T>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
@@ -1719,7 +1736,7 @@ struct Picks {
     /// refreshes each copy over the span its views cover, and working the
     /// spans out from every slot at every pass was most of the pass (some
     /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
-    spans: crate::host::FastMap<usize, Span>,
+    spans: crate::host::FastMap<usize, Span<T>>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -1727,10 +1744,145 @@ struct Picks {
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
-struct Span {
-    shadow: std::sync::Arc<crate::shadow::Shadow>,
+struct Span<T = crate::shadow::Shadow> {
+    shadow: std::sync::Arc<T>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+}
+
+/// Returns true when a heap-pass slot was NOT written since the last pass,
+/// its previously watched range `[watch.0, watch.1)` now overlaps a GPU-owned
+/// (`taken`) buffer (e.g. a newly sized UAV buffer after a renderer reset,
+/// #3064), and no registered buffer covers that range. Skipping `host.mirror`
+/// and `buffer_copy_watched` for such untouched pre-reset slots avoids
+/// creating/refreshing stale 4 MiB loose windows over GPU-owned memory; if the
+/// title writes the slot again (`was_written == true`), it mirrors normally.
+fn should_skip_stale_taken_slot(
+    was_written: bool,
+    watch: (u64, u64),
+    touches_taken: impl FnOnce() -> bool,
+    has_registered: impl FnOnce() -> bool,
+) -> bool {
+    if was_written || watch.1 <= watch.0 {
+        return false;
+    }
+    touches_taken() && !has_registered()
+}
+
+#[cfg(test)]
+mod stale_taken_slot_tests {
+    use super::{Picked, Picks, should_skip_stale_taken_slot};
+    use std::sync::Arc;
+
+    #[test]
+    fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
+        assert!(should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || false));
+    }
+
+    #[test]
+    fn preserves_actively_written_slot_without_checking_taken() {
+        let mut checked_taken = false;
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            true,
+            (0x1000, 0x2000),
+            || {
+                checked_taken = true;
+                true
+            },
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_taken);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn preserves_slot_when_registered_buffer_covers_range() {
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || true));
+    }
+
+    #[test]
+    fn preserves_slot_when_range_does_not_touch_taken_without_locking_buffers() {
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            false,
+            (0x1000, 0x2000),
+            || false,
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn skipped_slot_keeps_its_watch_without_retaining_a_copy_and_rechecks_on_rewrite_or_registration() {
+        let mut picks = Picks::<u32>::default();
+        let watch = (0x3000, 0x4000);
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        assert_eq!(picks.published_spans().len(), 1);
+        for _ in 0..2 {
+            assert!(picks.defer_taken(7, false, |from, to| (from, to) == watch, |_, _| false, || unreachable!()));
+            assert!(picks.published_spans().is_empty());
+            assert_eq!(picks.views, 0);
+            assert_eq!(picks.slots[&7].watch, watch);
+        }
+        assert!(!picks.defer_taken(7, true, |_, _| unreachable!(), |_, _| unreachable!(), || unreachable!()));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| true, || unreachable!()));
+    }
+
+    #[test]
+    fn table_backed_placed_slot_defers_only_while_the_record_still_names_a_live_placed_buffer() {
+        let watch = (0x3000, 0x4000);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: None, watch, entry: Some(4) }));
+        assert!(picks.by_entry.contains(&(4, 7)));
+        assert!(picks.defer_taken(7, false, |_, _| true, |_, _| false, || true));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| false, || false));
+        picks.update(7, None);
+        assert!(picks.by_entry.is_empty());
+        assert!(picks.by_watch.is_empty());
+    }
+
+    #[test]
+    fn released_taken_range_names_the_deferred_slot_on_the_next_incremental_pass() {
+        // The shadow table row can already be gone when the title releases the ownership range.
+        let start = 0x5771_0000_2000usize;
+        let watch = (start as u64 - 16, start as u64 + 32);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        picks.update(8, Some(Picked { copy: None, watch: (watch.1, watch.1 + 32), entry: None }));
+        assert!(crate::regions::take(start, 16));
+        let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        assert!(picks.defer_taken(
+            7,
+            false,
+            taken,
+            |from, to| crate::shadow::has_registered(from, to - from),
+            || unreachable!(),
+        ));
+        assert!(picks.published_spans().is_empty());
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let changes = crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap();
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, changes);
+        assert_eq!(slots, [7]);
+        for slot in slots {
+            if !picks.defer_taken(slot, false, taken, |_, _| unreachable!(), || unreachable!()) {
+                picks.update(slot, Some(Picked { copy: Some((Arc::new(2), watch.0, watch.1)), watch, entry: None }));
+            }
+        }
+        let spans = picks.published_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!((*spans[0].0, spans[0].1, spans[0].2), (2, watch.0, watch.1));
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -1760,8 +1912,68 @@ fn forget_heap_at(host_ptr: usize) {
     drop(gone);
 }
 
-impl Picks {
-    fn take(&mut self, slot: u32) -> Option<Picked> {
+impl<T> Default for Picks<T> {
+    fn default() -> Self {
+        Self {
+            passes: 0, seq: 0, ended: 0,
+            #[cfg(feature = "diagnostics")]
+            cursor: 0,
+            slots: Default::default(), by_entry: Default::default(),
+            by_watch: Default::default(), spans: Default::default(), views: 0,
+        }
+    }
+}
+
+impl<T> Picks<T> {
+    fn update(&mut self, slot: u32, now: Option<Picked<T>>) {
+        self.take(slot);
+        if let Some(now) = now { self.put(slot, now); }
+    }
+
+    #[cfg(test)]
+    fn published_spans(&self) -> Vec<(std::sync::Arc<T>, u64, u64)> {
+        self.spans.values().filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?))).collect()
+    }
+
+    /// An untouched placed view over GPU-owned memory keeps its watch for the next
+    /// change or release, but no copy for the heap pass to refresh.
+    fn defer_taken(
+        &mut self,
+        slot: u32,
+        written: bool,
+        touches_taken: impl FnOnce(u64, u64) -> bool,
+        has_registered: impl FnOnce(u64, u64) -> bool,
+        live_table_placed: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(pick) = self.slots.get(&slot) else { return false };
+        let (from, to) = pick.watch;
+        if !should_skip_stale_taken_slot(written, pick.watch, || touches_taken(from, to), || has_registered(from, to)) {
+            return false;
+        }
+        // Large placed addresses can require a table entry. An ended entry or a
+        // resource-backed view must still go through the ordinary mirror path.
+        if pick.entry.is_some() && !live_table_placed() {
+            return false;
+        }
+        if pick.copy.is_some() {
+            self.update(slot, Some(Picked { copy: None, watch: pick.watch, entry: pick.entry }));
+        }
+        true
+    }
+
+    fn name_changed(&self, slots: &mut Vec<u32>, changes: Vec<(u64, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let changes = joined(changes);
+        for (watch, at) in &self.by_watch {
+            if meets(&changes, *watch) {
+                slots.extend(at.iter().copied());
+            }
+        }
+    }
+
+    fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
@@ -1792,7 +2004,7 @@ impl Picks {
         Some(was)
     }
 
-    fn put(&mut self, slot: u32, picked: Picked) {
+    fn put(&mut self, slot: u32, picked: Picked<T>) {
         if let Some(entry) = picked.entry {
             self.by_entry.insert((entry, slot));
         }
@@ -1814,7 +2026,7 @@ impl Picks {
     /// [`HEAP_SWEEP_FOUND`]: `before` and `now` what was kept of the slot
     /// and what is, `alive` whether its record names a view now.
     #[cfg(feature = "diagnostics")]
-    fn unheard(before: Option<&Picked>, alive: bool, now: Option<&Picked>) -> Option<usize> {
+    fn unheard(before: Option<&Picked<T>>, alive: bool, now: Option<&Picked<T>>) -> Option<usize> {
         let had = before.and_then(|p| p.copy.as_ref());
         let has = now.and_then(|p| p.copy.as_ref());
         match (had, has) {
@@ -3226,6 +3438,9 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        if indexed && !valid_index_view(self.index) {
+            return false;
+        }
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -3998,6 +4213,9 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
+        let mut written_slots = slots.clone();
+        written_slots.sort_unstable();
+        written_slots.dedup();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -4006,14 +4224,7 @@ impl State {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
                 let released = slots.len();
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
-                }
+                picks.name_changed(&mut slots, changes);
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
@@ -4066,7 +4277,6 @@ impl State {
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
         for (n, &index) in slots.iter().enumerate() {
-            let _before = picks.take(index);
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
             // look, which may make a copy itself.
@@ -4074,6 +4284,22 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            let was_written = written_slots.binary_search(&index).is_ok();
+            if picks.defer_taken(
+                index,
+                was_written,
+                |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                |from, to| crate::shadow::has_registered(from, to - from),
+                || {
+                    matches!(
+                        handle.and_then(crate::descriptor::view),
+                        Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
+                    )
+                },
+            ) {
+                continue;
+            }
+            let _before = picks.take(index);
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
@@ -4362,6 +4588,7 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -4370,6 +4597,7 @@ impl State {
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -4384,6 +4612,7 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4397,6 +4626,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             return;
         }
         let asked = [x, y, z];
@@ -5448,6 +5678,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -5772,7 +6003,7 @@ impl State {
             && Self::mesh_emu_batch_safe(&emu.cs_stage)
             && p.stages.iter().all(Self::mesh_emu_batch_safe)
         {
-            let fast_cap = crate::mesh_emu::fast_index_capacity(bufs.compact_bytes, emu.info.max_primitives, cap);
+            let fast_cap = bufs.fast_group_cap(&emu.info);
             if fast_cap != 0 {
                 return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
             }
@@ -5967,8 +6198,10 @@ impl State {
             }
             let out_before = list.mesh_emu_take_output(slot.index);
             let ib_before = list.mesh_emu_take_compact(slot.index);
-            crate::mesh_emu::transition(l, &slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            crate::mesh_emu::transition(l, &slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            crate::mesh_emu::transitions(l, &[
+                (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
             unsafe {
                 l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
                 l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
@@ -5978,10 +6211,13 @@ impl State {
                 if let Some(param) = emu.cs_map_param {
                     l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
                 }
+                crate::cardzones::own(list, "mesh fast direct compute");
                 l.Dispatch(count, 1, 1);
             }
-            crate::mesh_emu::transition(l, &slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            crate::mesh_emu::transition(l, &slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE);
+            crate::mesh_emu::transitions(l, &[
+                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+            ]);
             if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
                 return false;
             }
@@ -5993,6 +6229,7 @@ impl State {
                 l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
                 l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 if !crate::mesh_emu::skip_draw() {
+                    crate::cardzones::own(list, "mesh fast direct raster");
                     if fast.indexed {
                         l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
                             BufferLocation: slot.compact_va,
@@ -6015,6 +6252,7 @@ impl State {
         }
         crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
         crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
+        crate::benchmark::fast_draw();
         crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
         crate::mesh_emu::STAT_DIRECT_VERTS.fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
         if !fast.used.swap(true, Ordering::Relaxed) {
@@ -6034,7 +6272,13 @@ impl State {
         args_base: u64,
         args_off: u32,
         cap: u32,
+        safe_max: u32,
+        stride: u32,
+        count_base: u64,
+        count_off: u32,
+        has_count: u32,
     ) -> bool {
+        let single = safe_max == 1 && has_count == 0;
         list.flush_mesh_emu();
         self.sync_mesh_emu_flush(list);
         let slot = bufs.next_slot();
@@ -6048,16 +6292,37 @@ impl State {
             (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
-        let prep = [cap, emu.info.max_primitives, args_off, 0];
+        let (base, map) = if single {
+            (0, bufs.dummy_srv_va)
+        } else {
+            let map_before = list.mesh_emu_take_slot_map(slot.index);
+            crate::mesh_emu::transition(l, &slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
+        };
         unsafe {
-            l.SetComputeRootSignature(&bufs.prep_fast_root);
-            l.SetPipelineState(&bufs.prep_fast_pso);
-            l.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
-            l.SetComputeRootShaderResourceView(1, args_base);
-            l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
-            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect prep slot={} {}", slot.index, p.name));
+            if single {
+                let prep = [cap, emu.info.max_primitives, args_off, 0];
+                l.SetComputeRootSignature(&bufs.prep_fast_root);
+                l.SetPipelineState(&bufs.prep_fast_pso);
+                l.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, args_base);
+                l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+            } else {
+                let prep = [safe_max, stride, cap, emu.info.max_primitives, args_off, count_off, has_count, 0];
+                l.SetComputeRootSignature(&bufs.prep_root);
+                l.SetPipelineState(&bufs.prep_pso);
+                l.SetComputeRoot32BitConstants(0, 8, prep.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, args_base);
+                l.SetComputeRootShaderResourceView(2, count_base);
+                l.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
+                l.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
+            }
+            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect prep slot={} single={} {}", slot.index, single, p.name));
             crate::cardzones::own(list, "mesh fast indirect prepare");
             l.Dispatch(1, 1, 1);
+        }
+        if !single {
+            crate::mesh_emu::transition(l, &slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         self.host_roots[1] = 0;
         self.host_pipeline = 0;
@@ -6073,10 +6338,10 @@ impl State {
             l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
             l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
             if let Some(param) = emu.cs_base_param {
-                l.SetComputeRoot32BitConstant(param, 0, 0);
+                l.SetComputeRoot32BitConstant(param, base, 0);
             }
             if let Some(param) = emu.cs_map_param {
-                l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
+                l.SetComputeRootShaderResourceView(param, map);
             }
             crate::mesh_emu::note_dred(list, || format!("mesh fast indirect compute slot={} {}", slot.index, p.name));
             crate::cardzones::own(list, "mesh fast indirect compute");
@@ -6092,8 +6357,8 @@ impl State {
         self.targets_used(list);
         unsafe {
             self.sent.set(list, false, fast.gfx_srv_param, Arg::Srv, slot.output_va);
-            l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, 0, 0);
-            l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
+            l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, base, 0);
+            l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, map);
             l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             if !crate::mesh_emu::skip_draw() {
                 crate::mesh_emu::note_dred(list, || format!("mesh fast indirect raster slot={} {}", slot.index, p.name));
@@ -6118,6 +6383,7 @@ impl State {
         }
         crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
         crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
+        crate::benchmark::fast_draw();
         if !fast.used.swap(true, Ordering::Relaxed) {
             tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast indirect executed");
         }
@@ -6173,13 +6439,23 @@ impl State {
         list.keep(&args.buffer);
 
         let single_fast = safe_max == 1 && counter.is_none();
-        if single_fast
-            && let Some(fast) = emu.fast.as_ref()
+        let (count_base, count_off, has_count) = if let Some((c, c_addr)) = &counter {
+            c.refresh(list, *c_addr, 4, Ask::sized(Who::Indirect, 4));
+            list.keep(&c.buffer);
+            let c_gpu = c.gpu(*c_addr);
+            let c_base = c_gpu & !15;
+            (c_base, (c_gpu - c_base) as u32, 1u32)
+        } else {
+            (args_base, 0u32, 0u32)
+        };
+        if let Some(fast) = emu.fast.as_ref()
             && Self::mesh_emu_batch_safe(&emu.cs_stage)
             && p.stages.iter().all(Self::mesh_emu_batch_safe)
-            && crate::mesh_emu::fast_index_capacity(bufs.compact_bytes, emu.info.max_primitives, cap) == cap
+            && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
+            && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
+            && let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info))
         {
-            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, cap);
+            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
         }
         let batching = crate::mesh_emu::batch_enabled();
         let can_batch = single_fast
@@ -6245,15 +6521,7 @@ impl State {
         crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
         list.flush_mesh_emu();
         self.sync_mesh_emu_flush(list);
-        let (count_base, count_off, has_count) = if let Some((c, c_addr)) = &counter {
-            c.refresh(list, *c_addr, 4, Ask::sized(Who::Indirect, 4));
-            list.keep(&c.buffer);
-            let c_gpu = c.gpu(*c_addr);
-            let c_base = c_gpu & !15;
-            (c_base, (c_gpu - c_base) as u32, 1u32)
-        } else {
-            (args_base, 0u32, 0u32)
-        };
+
 
         let slot = bufs.next_slot();
         let l = &list.list;
@@ -7812,6 +8080,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -8114,6 +8383,7 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
@@ -8129,6 +8399,10 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    pub(crate) fn indirect_binding(&self) -> (usize, usize, [usize; 2]) {
+        (self.pipeline, self.host_pipeline, self.host_roots)
+    }
+
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
@@ -8136,6 +8410,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if max == 0 {
+            return true;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -8156,7 +8433,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let pipeline_id = self.pipeline;
+        #[cfg(not(feature = "diagnostics"))]
+        let why = |what: &str| tracing::debug!(kind, stride, max, list = list.id(), pipeline = pipeline_id, reason = what, "indirect execution refused");
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
@@ -8190,6 +8469,24 @@ impl State {
                 "pipeline mismatch (compute {}, mesh {}, topology {})",
                 p.compute, p.mesh, self.topology
             ));
+            return false;
+        }
+        let record_bytes = match kind {
+            DRAW => 16,
+            INDEXED => 20,
+            DISPATCH => 12,
+            MESH if p.mesh_emu.is_some() => 4,
+            MESH => 12,
+            _ => return false,
+        };
+        if stride < record_bytes || stride % 4 != 0 || arguments % 4 != 0
+            || count.is_some_and(|at| at % 4 != 0)
+        {
+            why("invalid stride or indirect buffer alignment");
+            return false;
+        }
+        if kind == INDEXED && !valid_index_view(self.index) {
+            why("invalid index buffer view");
             return false;
         }
         let records = if kind == MESH && p.mesh_emu.is_some() {

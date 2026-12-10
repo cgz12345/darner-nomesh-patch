@@ -1,0 +1,92 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 9e4a9bc..9f171c2 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -772,6 +772,7 @@ fn available_fsr() -> Result<u32, String> {
+ /// it makes a context (its ini's `frame_gen=1`) is found when one is made.
+ fn available_ditto() -> Result<u32, String> {
+     crate::ffx::prepare(crate::ffx::Library::Ditto).map_err(|why| format!("DittoSR is not there: {why}"))?;
++    crate::ffx::ditto_frame_generation_configured()?;
+     if CAMERA_SOURCE.get().is_none() {
+         return Err(NO_CAMERA_HOOK.to_owned());
+     }
+diff --git a/crates/larp-gpu/src/ffx.rs b/crates/larp-gpu/src/ffx.rs
+index a67fc2a..b19e5f1 100644
+--- a/crates/larp-gpu/src/ffx.rs
++++ b/crates/larp-gpu/src/ffx.rs
+@@ -388,6 +388,62 @@ fn library_path(library: Library) -> Result<String, String> {
+     }
+ }
+ 
++fn ditto_flag(text: &str, key: &str, default: bool) -> bool {
++    let mut active = false;
++    for line in text.trim_start_matches('\u{feff}').lines() {
++        let line = line.trim();
++        if line.starts_with('[') && line.ends_with(']') {
++            active = line[1..line.len() - 1].trim().eq_ignore_ascii_case("dittosr");
++        } else if active && !line.starts_with(';') && !line.starts_with('#')
++            && let Some((name, value)) = line.split_once('=')
++            && name.trim().eq_ignore_ascii_case(key)
++        {
++            let value = value.split(';').next().unwrap_or("").trim().trim_matches('"').trim();
++            return value.parse::<i32>().map(|v| v != 0).unwrap_or(default);
++        }
++    }
++    default
++}
++
++fn ditto_ini_text(bytes: &[u8]) -> String {
++    if bytes.starts_with(&[0xff, 0xfe]) {
++        return String::from_utf16_lossy(&bytes[2..].chunks_exact(2)
++            .map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>());
++    }
++    String::from_utf8_lossy(bytes).into_owned()
++}
++
++pub(crate) fn ditto_frame_generation_configured() -> Result<(), String> {
++    let dll = library_path(Library::Ditto)?;
++    let ini = std::path::Path::new(&dll).with_file_name("dittosr.ini");
++    let bytes = std::fs::read(&ini).map_err(|e| format!(
++        "DittoSR: cannot read {} ({e}); enable frame_gen=1 under [dittosr] and restart", ini.display()
++    ))?;
++    let text = ditto_ini_text(&bytes);
++    if !ditto_flag(&text, "enabled", true) || !ditto_flag(&text, "frame_gen", false) {
++        return Err(format!("DittoSR: set enabled=1 and frame_gen=1 under [dittosr] in {} and restart", ini.display()));
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod ditto_tests {
++    use super::{ditto_flag, ditto_ini_text};
++
++    #[test]
++    fn ditto_ini_requires_explicit_frame_generator() {
++        for text in ["", "[debug]\nframe_gen=1", "[dittosr]\nframe_gen=0", "[dittosr]\n;frame_gen=1"] {
++            assert!(!ditto_flag(text, "frame_gen", false));
++        }
++        assert!(ditto_flag("\u{feff}[DITTOSR]\r\nFrame_Gen = 1 ; native\r\n", "frame_gen", false));
++        assert!(!ditto_flag("[dittosr]\nenabled=0\n[debug]\nenabled=1", "enabled", true));
++        assert!(ditto_flag("[debug]\nenabled=0", "enabled", true));
++        let mut bytes = vec![0xff, 0xfe];
++        bytes.extend("[dittosr]\nframe_gen=1".encode_utf16().flat_map(u16::to_le_bytes));
++        assert!(ditto_flag(&ditto_ini_text(&bytes), "frame_gen", false));
++    }
++}
++
+ fn load(library: Library) -> Result<String, String> {
+     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+     crate::host::host().ok_or("no host D3D12 device")?;
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index e32bc3b..a208a28 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -88,7 +88,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_DLSS_PRESET` | `A`..`O` (or `0`..`15`; `0` is NGX's default) | `M` | The DLSS model preset asked of NGX (its render-preset hint), e.g. `K`, `L` or `M` for the transformer models (with a recent `nvngx_dlss.dll`). NVIDIA's SDK header marks `A`..`I`, `N` and `O` as removed, deprecated or reverting to the DLL's default, so `J`..`M` are the useful ones. Applies to every quality mode (DLAA to Ultra Performance). Read once at startup, so a change needs a restart. Unset or blank asks `M`; any other value (an unknown letter, a negative number, a number above `15`) also asks `M`, with one warning in the log naming the value. |
+ | `LARP_FSR_PATH` | `<folder>` | unset (`fsr\` beside `larp.exe`) | Folder holding FSR's `amd_fidelityfx_loader_dx12.dll` for AMD FSR upscaling/frame generation. Unset with no `fsr\` folder beside `larp.exe`, FSR is unavailable. |
+ | `LARP_REFLEX_SLEEP` | `0`, `off`, `false`, `no` to disable | `1` (on) | Controls whether `reflex::tick_begin()` calls the driver's pre-tick Reflex CPU sleep. Setting `0` skips only the pre-tick sleep while keeping Streamline Reflex and PCL frame markers active for DLSS Frame Generation. Not a free throughput switch: skipping the pre-tick sleep can keep ~1 additional frame queued on the host, trading input-to-photon latency for copy/graphics queue overlap (observed under Linux Proton / vkd3d-proton; native Windows untested). |
+-| `LARP_DITTOSR_PATH` | `<folder>` | `dittosr\` beside `larp.exe` | Folder holding DittoSR's `amd_fidelityfx_dx12.dll` (and its `dittosr.ini`): the upscaler `dittosr` and the frame generator `ditto` in the `F10` menu. DittoSR's frame generation is given the frame without the interface and the interface is put back over its frames unmoved (off with `LARP_FG_HUDLESS=0`). |
++| `LARP_DITTOSR_PATH` | `<folder>` | `dittosr\` beside `larp.exe` | Folder holding DittoSR's `amd_fidelityfx_dx12.dll` (and its `dittosr.ini`): the upscaler `dittosr` and the frame generator `ditto` in the `F10` menu. Its own frame generation requires `enabled=1` and `frame_gen=1` in `[dittosr]`; restart after editing the INI. DittoSR's frame generation is given the frame without the interface and the interface is put back over its frames unmoved (off with `LARP_FG_HUDLESS=0`). |
+ | `LARP_MOUSE_CAMERA` | `direct`, `1`, `native` / `stick`, `0`, `off` | `direct` (when MnK is on) | Direct 1:1 mouse camera (no stick deadzone/smoothing, automatic fallback in menus/wheels/non-1.0.2.1 builds), ported from Darner. Set to `stick` or `0` to restore right-stick mouse emulation; `LARP_MOUSE_CAMERA_SENS` sets radians per mouse count (default `0.0015`). |
+ | `LARP_WALK_KEY` | key name(s), e.g. `G` | unset (no walk key) | Hold to walk: the left stick is shortened to `LARP_WALK_SCALE`. `walk` in `controls.ini` wins. |
+ | `LARP_WALK_SCALE` | `0.1`-`0.95` | `0.4` | Left-stick length while the walk key is held (`walk_scale` in `controls.ini`). |

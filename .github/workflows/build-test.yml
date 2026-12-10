@@ -2,12 +2,6 @@ name: Build RDNA1 test package
 on:
   push:
     branches: [test, fsr-fg-fixes]
-    paths:
-      - '.github/workflows/build-test.yml'
-      - 'larp/**'
-      - 'examples/**'
-      - 'patches/**'
-      - 'docs/rdna1-test.md'
   workflow_dispatch:
 permissions:
   contents: read
@@ -25,8 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Fetch pinned FidelityFX shader sources
-        if: github.ref == 'refs/heads/fsr-fg-fixes'
         working-directory: larp
+        if: ${{ hashFiles('larp/tools/fetch-ffx.ps1') != '' }}
         shell: pwsh
         run: .\tools\fetch-ffx.ps1
       - name: Build Windows x64 executable and replacement shaders
@@ -48,6 +42,25 @@ jobs:
           $hash = (Get-FileHash $old -Algorithm SHA256).Hash.ToLowerInvariant()
           if ($hash -ne 'bdfe20ad761d01d1b3060622c8aca9a6fe8a85144afc752587acae826a66878e') { throw 'Previous package checksum mismatch' }
           Expand-Archive $old -DestinationPath previous/unpacked
+      - name: Fetch and provision pinned DittoSR runtime
+        shell: pwsh
+        run: |
+          python tools/package-dittosr.py --destination dist/package/dittosr
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Smoke-test the bundled DittoSR SR and FG contexts on WARP
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC unavailable' }
+          $command = 'call "{0}\Common7\Tools\VsDevCmd.bat" -arch=x64 && cl /nologo /std:c++17 /EHsc /W4 tests\d3d12-repro\ditto_runtime.cpp /Fe:ditto_runtime.exe /link d3d12.lib dxgi.lib' -f $vs
+          cmd /d /c $command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\ditto_runtime.exe dist/package/dittosr/amd_fidelityfx_dx12.dll
+          if ($LASTEXITCODE -ne 0) {
+            Get-Content dist/package/dittosr/dittosr.log -ErrorAction SilentlyContinue
+            throw 'DittoSR runtime smoke test failed'
+          }
+          Remove-Item dist/package/dittosr/dittosr.log -ErrorAction SilentlyContinue
       - name: Assemble and verify standalone ZIP
         shell: pwsh
         run: |
@@ -56,11 +69,12 @@ jobs:
           Copy-Item larp/target/release/larp.exe $stage
           Copy-Item larp/target/shader-replace $stage -Recurse
           Copy-Item previous/unpacked/D3D12, previous/unpacked/fidelityfx $stage -Recurse
-          Copy-Item examples/Play-LARP-NoMesh.cmd, examples/Launch-LARP-NoMesh.ps1, README.md, apply.ps1, larp/LICENSE, patches/larp-nomesh-compat.patch, patches/larp-nomesh-barycentrics-experimental.patch, patches/larp-nomesh-fast-performance-experimental.patch, patches/larp-nomesh-barycentrics-stability-experimental.patch $stage
-          if (Test-Path patches/larp-nomesh-fsr-fg-experimental.patch) { Copy-Item patches/larp-nomesh-fsr-fg-experimental.patch $stage }
-          if (Test-Path patches/larp-nomesh-streaming-experimental.patch) { Copy-Item patches/larp-nomesh-streaming-experimental.patch $stage }
-          Copy-Item docs $stage -Recurse
-          $required = @('larp.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','D3D12/d3d12SDKLayers.dll','fidelityfx/amd_fidelityfx_loader_dx12.dll','fidelityfx/amd_fidelityfx_upscaler_dx12.dll','fidelityfx/amd_fidelityfx_framegeneration_dx12.dll','fidelityfx/amd-fidelityfx-license.md','shader-replace/no-ray','shader-replace/heap-2097152')
+          Copy-Item examples/Play-LARP-NoMesh.cmd, examples/Launch-LARP-NoMesh.ps1, README.md, apply.ps1, larp/LICENSE $stage
+          Copy-Item patches, docs $stage -Recurse
+          New-Item -ItemType Directory -Path "$stage/tools" -Force | Out-Null
+          Copy-Item tools/nomesh-bench.py, tools/test-nomesh-bench.py, tools/test-nomesh-mvfg.py, tools/bench-nomesh-diff.py "$stage/tools"
+          $env:LARP_COMMIT | Set-Content -Encoding ascii "$stage/BUILD-COMMIT.txt"
+          $required = @('larp.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','D3D12/d3d12SDKLayers.dll','fidelityfx/amd_fidelityfx_loader_dx12.dll','fidelityfx/amd_fidelityfx_upscaler_dx12.dll','fidelityfx/amd_fidelityfx_framegeneration_dx12.dll','fidelityfx/amd-fidelityfx-license.md','shader-replace/no-ray','shader-replace/heap-2097152','dittosr/amd_fidelityfx_dx12.dll','dittosr/dittosr.ini','dittosr/LICENSE','dittosr/THIRD-PARTY-NOTICES.md','dittosr/SOURCE.json','dittosr/licenses/LICENSE-snapdragon-gsr.txt','dittosr/licenses/LICENSE-cortao.txt','dittosr/licenses/ffx_api/LICENSE.txt','dittosr/licenses/optiscaler/LICENSE.txt','patches/series.txt','patches/larp-nomesh-release-0.6.1-guards.patch','BUILD-COMMIT.txt','tools/nomesh-bench.py')
           foreach ($path in $required) {
             if (-not (Test-Path "$stage/$path")) { throw "Missing package item: $path" }
           }
@@ -71,15 +85,15 @@ jobs:
             if (-not (Test-Path "dist/verify/$path")) { throw "Missing ZIP item: $path" }
           }
           if ((Get-FileHash "$stage/larp.exe").Hash -ne (Get-FileHash 'dist/verify/larp.exe').Hash) { throw 'Executable ZIP integrity failure' }
-          $sourceFiles = Get-ChildItem "$stage/shader-replace" -File -Recurse
+          $sourceFiles = Get-ChildItem "$stage" -File -Recurse
           foreach ($file in $sourceFiles) {
             $relative = [IO.Path]::GetRelativePath((Resolve-Path $stage).Path, $file.FullName)
             $copy = "dist/verify/$relative"
-            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash $copy).Hash) { throw "Shader ZIP integrity failure: $relative" }
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash $copy).Hash) { throw "ZIP integrity failure: $relative" }
           }
           $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
           "$sha  larp-nomesh-test-win64.zip" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
-          Write-Host "Verified $($sourceFiles.Count) shader and sidecar files; SHA256 $sha"
+          Write-Host "Verified $($sourceFiles.Count) package files; SHA256 $sha"
       - uses: actions/upload-artifact@v4
         with:
           name: larp-nomesh-test-win64

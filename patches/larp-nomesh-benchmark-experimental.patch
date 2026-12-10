@@ -1,0 +1,230 @@
+diff --git a/crates/larp-gpu/src/benchmark.rs b/crates/larp-gpu/src/benchmark.rs
+new file mode 100644
+index 0000000..a9b9e2a
+--- /dev/null
++++ b/crates/larp-gpu/src/benchmark.rs
+@@ -0,0 +1,92 @@
++use std::fs::OpenOptions;
++use std::io::{BufWriter, Write};
++use std::sync::{Mutex, OnceLock};
++use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++use std::time::{Duration, Instant};
++
++struct Capture {
++    file: BufWriter<std::fs::File>,
++    phase_path: std::path::PathBuf,
++    start: Instant,
++    sampled: Option<Instant>,
++    failed: bool,
++    phases: Option<BufWriter<std::fs::File>>,
++    phases_failed: bool,
++}
++
++static CAPTURE: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
++static FAST: AtomicU64 = AtomicU64::new(0);
++static DROPPED: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn fast_draw() {
++    FAST.fetch_add(1, Relaxed);
++}
++
++pub(crate) fn dropped_draw() {
++    DROPPED.fetch_add(1, Relaxed);
++}
++
++fn capture() -> Option<&'static Mutex<Capture>> {
++    CAPTURE.get_or_init(|| {
++        let path = std::env::var_os("LARP_BENCH_CSV")?;
++        let mut file = BufWriter::new(match OpenOptions::new().write(true).create_new(true).open(&path) {
++            Ok(file) => file,
++            Err(error) => {
++                tracing::warn!(?path, %error, "benchmark capture not opened");
++                return None;
++            }
++        });
++        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total").and_then(|_| file.flush()).is_err() {
++            tracing::warn!(?path, "benchmark CSV header could not be written");
++            return None;
++        }
++        Some(Mutex::new(Capture { file, phase_path: std::path::PathBuf::from(path).with_extension("phases.csv"), start: Instant::now(), sampled: None, failed: false, phases: None, phases_failed: false }))
++    }).as_ref()
++}
++
++pub(crate) fn record(window: usize, now: Instant, interval: Duration) {
++    let Some(capture) = capture() else { return };
++    let mut c = capture.lock().unwrap_or_else(|e| e.into_inner());
++    if c.failed { return; }
++    let sample = c.sampled.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1));
++    let elapsed = now.saturating_duration_since(c.start).as_micros();
++    let interval = interval.as_micros();
++    let memory = if sample {
++        c.sampled = Some(now);
++        crate::host::host_if_initialized().and_then(|h| h.video_memory_groups())
++    } else { None };
++    let fast = FAST.load(Relaxed);
++    let dropped = DROPPED.load(Relaxed);
++    let written = match memory {
++        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped}", local[1], local[0], shared[1]),
++        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped}"),
++    };
++    if written.and_then(|_| if sample { c.file.flush() } else { Ok(()) }).is_err() {
++        c.failed = true;
++        tracing::warn!("benchmark capture failed; results are incomplete");
++    }
++}
++
++pub(crate) fn phases(frames: f64, data: &[(f64, f64, f64, String)]) {
++    let Some(capture) = capture() else { return };
++    let mut c = capture.lock().unwrap_or_else(|e| e.into_inner());
++    if c.failed || c.phases_failed || data.is_empty() { return; }
++    let elapsed = c.start.elapsed().as_micros();
++    let result = (|| -> std::io::Result<()> {
++        if c.phases.is_none() {
++            let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&c.phase_path)?);
++            writeln!(file, "elapsed_us,frames,phase,ms_per_frame,stretches_per_frame,longest_ms")?;
++            c.phases = Some(file);
++        }
++        let file = c.phases.as_mut().unwrap();
++        for (ms, count, longest, name) in data {
++            let name = name.replace('"', "\"\"");
++            writeln!(file, "{elapsed},{frames:.0},\"{name}\",{ms:.6},{count:.6},{longest:.6}")?;
++        }
++        file.flush()
++    })();
++    if let Err(error) = result {
++        c.phases_failed = true;
++        tracing::warn!(%error, "benchmark GPU phase capture failed");
++    }
++}
+diff --git a/crates/larp-gpu/src/cardzones.rs b/crates/larp-gpu/src/cardzones.rs
+index ba7853a..ee7342d 100644
+--- a/crates/larp-gpu/src/cardzones.rs
++++ b/crates/larp-gpu/src/cardzones.rs
+@@ -1026,6 +1026,7 @@ pub(crate) fn report() {
+             }
+         }
+     }
++    crate::benchmark::phases(frames, &all);
+     all.sort_by(|a, b| b.0.total_cmp(&a.0));
+     let heaviest: Vec<String> =
+         all.iter().take(40).map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})")).collect();
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 62d8594..0e067e3 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4567,6 +4567,7 @@ impl State {
+     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+         if crate::pipeline::is_skipped(self.pipeline as This) {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
++            crate::benchmark::dropped_draw();
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_drop(self.pipeline as This);
+             return;
+@@ -4575,6 +4576,7 @@ impl State {
+         // calls not hooked.
+         if crate::pipeline::is_builder(self.pipeline as This) {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
++            crate::benchmark::dropped_draw();
+             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
+             #[cfg(feature = "diagnostics")]
+             crate::pipeline::note_why_of(
+@@ -4589,6 +4591,7 @@ impl State {
+                 "dispatch: dropped, no host pipeline"
+             );
+             DROPPED.fetch_add(1, Ordering::Relaxed);
++            crate::benchmark::dropped_draw();
+             #[cfg(feature = "diagnostics")]
+             {
+                 crate::pipeline::note_drop(self.pipeline as This);
+@@ -4602,6 +4605,7 @@ impl State {
+         }
+         if !self.bind(list, p, true) {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
++            crate::benchmark::dropped_draw();
+             return;
+         }
+         let asked = [x, y, z];
+@@ -5653,6 +5657,7 @@ impl State {
+         self.queried(list, ran);
+         if !ran {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
++            crate::benchmark::dropped_draw();
+             #[cfg(feature = "diagnostics")]
+             dropped(self.pipeline);
+         }
+@@ -6220,6 +6225,7 @@ impl State {
+         }
+         crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+         crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
++        crate::benchmark::fast_draw();
+         crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
+         crate::mesh_emu::STAT_DIRECT_VERTS.fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+         if !fast.used.swap(true, Ordering::Relaxed) {
+@@ -6323,6 +6329,7 @@ impl State {
+         }
+         crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+         crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
++        crate::benchmark::fast_draw();
+         if !fast.used.swap(true, Ordering::Relaxed) {
+             tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast indirect executed");
+         }
+@@ -8017,6 +8024,7 @@ impl State {
+         self.queried(list, ran);
+         if !ran {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
++            crate::benchmark::dropped_draw();
+             #[cfg(feature = "diagnostics")]
+             dropped(self.pipeline);
+         }
+@@ -8319,6 +8327,7 @@ impl State {
+         self.queried(list, ran);
+         if !ran {
+             DROPPED.fetch_add(1, Ordering::Relaxed);
++            crate::benchmark::dropped_draw();
+             #[cfg(feature = "diagnostics")]
+             dropped(self.pipeline);
+         }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index ca79f4c..869b4a7 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15407,7 +15407,9 @@ impl Meter {
+     /// to be tested without depending on how long the test machine takes.
+     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
+         if let Some(before) = self.presented.replace(now) {
+-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
++            let interval = now.saturating_duration_since(before);
++            self.intervals.push(interval.as_micros().min(u128::from(u32::MAX)) as u32);
++            crate::benchmark::record(hwnd.0 as usize, now, interval);
+         }
+         #[cfg(feature = "diagnostics")]
+         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index ddf142e..e37a578 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -121,6 +121,7 @@ mod safecopy;
+ mod staging;
+ mod ambient;
+ mod mesh_emu;
++mod benchmark;
+ #[cfg(feature = "diagnostics")]
+ mod nullviews;
+ #[cfg(feature = "diagnostics")]
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index 41cb2a5..e32bc3b 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -153,6 +153,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_D3D12_DRED` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Device-removed data: on a device removal the log names the command each list stopped at and the faulting GPU address. Small CPU cost. |
+ | `LARP_NAME_OBJECTS` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Names the host's D3D12 objects, for a report taken outside larp such as NVIDIA Nsight's crash-dump monitor (under vkd3d-proton the names reach the driver only with `debug_utils` in `VKD3D_CONFIG`). `LARP_D3D12_DRED` names them too. |
+ | `LARP_RT_WHOLE` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Makes ray tracing's structure memory and the positions' pool whole buffers even where the device has tiled resources, for a frame capture whose replay maps the buffers itself. Under Wine `LARP_WINE_NO_SPARSE` already does this. |
++| `LARP_BENCH_CSV` | path to new CSV file | unset | Opt-in measurement of title present times, sampled DXGI memory and draw counters; with `LARP_CARD_TIMES=1`, also writes a sibling GPU phase CSV. No capture on normal launches. |
+ | `LARP_CAPTURE_WORLD` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | With `LARP_CAPTURE=<folder>` (presented frames saved as PNG files): also saves every 16th frame until the first frame of 500 draws or more, then the 2nd, 6th, 30th and 80th frame after it and every 8th (`LARP_CAPTURE_WORLD_EVERY=<n>`: every nth). |
+ | `LARP_DUMP_TARGETS` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Diagnostics builds, with `LARP_CAPTURE=<folder>`: dumps the render targets of every frame `LARP_CAPTURE_FRAMES` lists, not only of a frame asked for with the capture key or a file named `now` in the folder. |
+ | `LARP_PIX` | `0`, `1` (and the other words `LARP_D3D12_DEBUG` takes) | `0` | Loads Microsoft PIX's capture libraries (`WinPixGpuCapturer.dll` and `WinPixTimingCapturer.dll` of the newest version under `%ProgramFiles%\Microsoft PIX`) before the device is made, so PIX can attach to the running process. Compiled pipelines kept on disk are kept apart from those of runs without it. |
+@@ -189,3 +190,4 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_LOOP_EXIT` | `0`, `1` | `1` on Windows, `0` under Wine | Shader translation: a loop that reaches its iteration limit leaves through its own exit instead of returning from inside the loop. The AMD compiler kept the whole program's values live through such loops (for example 256 VGPRs with spills down to 144). A lane stopped by the limit then goes on after the loop (a pixel is no longer discarded there). Measured on an RX 7900 XT under Windows only, never under vkd3d-proton. Part of the shader cache key. |
+ | `LARP_JOIN_EDGES` | `0`, `1` | `1` on Windows, `0` under Wine | Shader translation: empty edge blocks are left out, so a loop whose exits all lead to one place has one exit block as DXC writes it. Fewer registers on AMD (for example 144 to 72 VGPRs). Exact: no instruction moves. Measured on an RX 7900 XT under Windows only, never under vkd3d-proton. Part of the shader cache key. |
+ | `LARP_COHERENT_VIEWS` | `0`, `1` | `1` on AMD, `0` elsewhere | Shader translation: marks UAV heap handles globally coherent in compute shaders that write UAVs, run `s_barrier`, and read UAVs. Fixes AMD RDNA WGP cross-CU L0 cache staleness (e.g. deformed NPC / Jason mouths in `0aa7934094794dbf`, #1119). Part of the shader cache key. |
++

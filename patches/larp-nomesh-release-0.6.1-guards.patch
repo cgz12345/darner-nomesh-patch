@@ -1,0 +1,120 @@
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index ed30d2c..d656da7 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -268,12 +268,10 @@ fn changed_view(previous: Option<&[(u32, u8, u64)]>, index: usize, current: &(u3
+     previous.and_then(|v| v.get(index)) != Some(current)
+ }
+ 
+-#[cfg(test)]
+ fn same_stage_bindings(a: &ResolvedStage, b: &ResolvedStage) -> bool {
+     same_user_data(a, b) && a.views.as_slice() == b.views.as_slice()
+ }
+ 
+-#[cfg(test)]
+ fn same_gfx_bindings(a: &GfxBindings, b: &GfxBindings) -> bool {
+     let a = a.as_slice();
+     let b = b.as_slice();
+@@ -387,6 +385,15 @@ pub(crate) fn compact_enabled() -> bool {
+     *ON.get_or_init(|| compact_enabled_for(std::env::var("LARP_MESH_EMU_COMPACT").ok().as_deref()))
+ }
+ 
++fn root_delta_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| root_delta_enabled_for(std::env::var("LARP_MESH_ROOT_DELTA").ok().as_deref()))
++}
++
++fn root_delta_enabled_for(value: Option<&str>) -> bool {
++    value == Some("1")
++}
++
+ pub(crate) fn batch_limit() -> usize {
+     static LIMIT: OnceLock<usize> = OnceLock::new();
+     *LIMIT.get_or_init(|| batch_limit_for(std::env::var("LARP_MESH_EMU_BATCH_LIMIT").ok().as_deref()))
+@@ -490,6 +497,7 @@ pub(crate) fn flush_batch(
+         return;
+     };
+     let l = &list.list;
++    let delta = root_delta_enabled();
+     let has_indirect = items.iter().any(|item| item.direct_groups == 0);
+     let use_compact = compact_enabled() && items.iter().all(|item| {
+         let groups = if item.direct_groups == 0 { item.cap } else { item.direct_groups };
+@@ -671,15 +679,16 @@ pub(crate) fn flush_batch(
+                 l.SetPipelineState(&item.cs_pso);
+                 cur_cs_pso = pso_raw;
+             }
+-            let previous = prev_cs.filter(|_| same_pipeline).map(|p| &p.cs_binding);
+-            if let Some((param, vals)) = &item.cs_binding.user_data
++            let same = same_pipeline && prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding));
++            let previous = prev_cs.filter(|_| same_pipeline && (delta || same)).map(|p| &p.cs_binding);
++            if !same && let Some((param, vals)) = &item.cs_binding.user_data
+                 && !previous.is_some_and(|p| same_user_data(p, &item.cs_binding))
+             {
+                 let s = vals.as_slice();
+                 l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+             }
+             let previous_views = previous.map(|p| p.views.as_slice());
+-            for (i, view @ &(param, kind, va)) in item.cs_binding.views.as_slice().iter().enumerate() {
++            for (i, view @ &(param, kind, va)) in item.cs_binding.views.as_slice().iter().enumerate().filter(|_| !same) {
+                 if !changed_view(previous_views, i, view) {
+                     continue;
+                 }
+@@ -835,9 +844,10 @@ pub(crate) fn flush_batch(
+                 cur_gfx_pso = pso_raw;
+             }
+             let stages = item.gfx_bindings.as_slice();
+-            let previous = prev_gfx.filter(|p| same_pipeline && p.gfx_bindings.as_slice().len() == stages.len())
++            let same = same_pipeline && prev_gfx.is_some_and(|p| same_gfx_bindings(&p.gfx_bindings, &item.gfx_bindings));
++            let previous = prev_gfx.filter(|p| same_pipeline && (delta || same) && p.gfx_bindings.as_slice().len() == stages.len())
+                 .map(|p| p.gfx_bindings.as_slice());
+-            for (index, stage) in stages.iter().enumerate() {
++            for (index, stage) in stages.iter().enumerate().filter(|_| !same) {
+                 let prior = previous.and_then(|p| p.get(index));
+                 if let Some((param, vals)) = &stage.user_data
+                     && !prior.is_some_and(|p| same_user_data(p, stage))
+@@ -1385,6 +1395,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+         batch = batch_enabled(),
+         batch_limit = batch_limit(),
+         compact = compact_enabled(),
++        root_delta = root_delta_enabled(),
+         fast,
+         out_va_range = format_args!("{out_va_min:#x}..{out_va_max:#x}"),
+         "mesh emulation runtime buffers ready"
+@@ -1991,6 +2002,7 @@ mod tests {
+         for value in [None, Some("0"), Some("1"), Some("invalid")] {
+             assert_eq!(batch_enabled_for(value), value != Some("0"));
+             assert_eq!(compact_enabled_for(value), value == Some("1"));
++            assert_eq!(root_delta_enabled_for(value), value == Some("1"));
+             for amd in [false, true] {
+                 for wine in [false, true] {
+                     for clear in [false, true] {
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index a5aa9e4..bb55604 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -48,7 +48,7 @@ const RECORD: usize = 32;
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 22] = [
++const RUNTIME_ONLY: [&str; 23] = [
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+     "LARP_KEEP_DRAWN_PIPELINES",
+@@ -71,6 +71,7 @@ const RUNTIME_ONLY: [&str; 22] = [
+     "LARP_STACKS_AT_KILL",
+     "LARP_TITLE_WATCHDOG",
+     "LARP_FOCUS_MASK_CLEAR",
++    "LARP_MESH_ROOT_DELTA",
+ ];
+ /// Nor do those with these prefixes.
+ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+@@ -657,7 +658,7 @@ mod tests {
+     fn changing_tracy_settings_reuses_the_warm_manifest() {
+         let base = parts();
+         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1")] {
++        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1")] {
+             let mut recording = base.clone();
+             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+             let entries = decode(&bytes, &recording.identity())
