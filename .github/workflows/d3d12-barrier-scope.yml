@@ -12,6 +12,7 @@ on:
       - larp/shaders/replace/**
       - larp/apps/larp/build.rs
       - patches/larp-nomesh-compat.patch
+      - patches/larp-nomesh-barycentrics-experimental.patch
   workflow_dispatch:
 permissions:
   contents: read
@@ -212,3 +213,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C upstream apply --check ../patches/larp-nomesh-compat.patch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C upstream apply ../patches/larp-nomesh-compat.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C upstream apply --check ../patches/larp-nomesh-barycentrics-experimental.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C upstream apply ../patches/larp-nomesh-barycentrics-experimental.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $paths = Get-Content patches/larp-nomesh-barycentrics-experimental.patch | Where-Object { $_ -match '^\+\+\+ b/' } | ForEach-Object { $_.Substring(6) }
+          foreach ($path in $paths) {
+            git diff --no-index --ignore-cr-at-eol -- "upstream/$path" "larp/$path"
+            if ($LASTEXITCODE -ne 0) { throw "Experimental patch differs from vendored source: $path" }
+          }

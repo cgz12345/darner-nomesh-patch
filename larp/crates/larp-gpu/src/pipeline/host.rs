@@ -1355,12 +1355,30 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
+        let mut bary_gs = None;
+        if let Some(ps) = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad))
+            && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
+        {
+            if rect_gs.is_some() || !(g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || g.topology.0 == QUADS) {
+                tracing::warn!(?shaders, "emulated barycentrics require a triangle pipeline");
+                return None;
+            }
+            let vs = &stages[0].0.translated()?.host.dxil;
+            match larp_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
+                Ok(gs) => bary_gs = Some(gs),
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "barycentric geometry stage refused");
+                    return None;
+                }
+            }
+        }
+        let stage_gs = rect_gs.as_ref().or(bary_gs.as_ref());
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: stage_gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -1390,7 +1408,7 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            Some(gs) => super::blobs::name(if bary_gs.is_some() { "graphics barycentrics" } else { "graphics rectangles" }, &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -1413,10 +1431,10 @@ impl HostPipeline {
         let made = with_rect_fallback(
             rect_gs.is_some(),
             |with_gs| {
-                if !with_gs {
+                if rect_gs.is_some() && !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                make(&desc, &name(if rect_gs.is_some() && !with_gs { None } else { stage_gs }))
             },
             super::blobs::passed_over,
             || {

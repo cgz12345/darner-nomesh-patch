@@ -1,0 +1,817 @@
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -2703,6 +2703,24 @@
+     n
+ }
+ 
++static EMULATE_BARYCENTRICS: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(false);
++
++pub fn set_emulate_barycentrics(on: bool) {
++    EMULATE_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
++}
++
++pub fn barycentrics_emulated() -> bool {
++    EMULATE_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++pub const EMULATED_BARYCENTRICS: &str = "LARPBARY";
++pub const EMULATED_CORNER: &str = "LARPV";
++
++fn approximate_barycentrics() -> bool {
++    super::no_barycentrics() && !barycentrics_emulated()
++}
++
+ /// Whether lowering uses the forms for an adapter limited to 32 lanes.
+ pub fn host_uses_wave32() -> bool {
+     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
+@@ -4564,7 +4582,7 @@
+     /// shortcut: triangles only; on lines and points the console's i and j
+     /// are not checked against the host's weights.
+     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
+-        if super::no_barycentrics() {
++        if approximate_barycentrics() {
+             return Val::I32(self.s.m.i32((1.0f32 / 3.0f32).to_bits()));
+         }
+         let Some(mode) = interp_mode(kind) else {
+@@ -4573,6 +4591,32 @@
+         if index > 1 {
+             return Val::Missing("pull-model barycentrics");
+         }
++        if barycentrics_emulated() {
++            let ours = |e: &SigElement| e.kind == 0 && e.name == EMULATED_BARYCENTRICS;
++            let id = match self.s.inputs.iter().position(|e| ours(e) && e.interp == mode) {
++                Some(id) => id,
++                None => {
++                    let index = self.s.inputs.iter().filter(|e| ours(e)).count() as u32;
++                    let Some(row) = self.emulated_row() else {
++                        return Val::Missing("no input row left for emulated barycentrics");
++                    };
++                    self.s.inputs.push(SigElement {
++                        name: EMULATED_BARYCENTRICS.into(),
++                        index,
++                        kind: 0,
++                        comp: 9,
++                        interp: mode,
++                        row: Some(row),
++                        col: 0,
++                        cols: 3,
++                        usage: 0,
++                        half: false,
++                    });
++                    self.s.inputs.len() - 1
++                }
++            };
++            return self.load_any_input(id, index + 1);
++        }
+         // One element per interpolation mode (the console's own, if its
+         // signature declares one): DXIL allows two.
+         let bary = |e: &SigElement| e.kind == 28;
+@@ -4615,6 +4659,11 @@
+         self.load_any_input(id, index + 1)
+     }
+ 
++    fn emulated_row(&self) -> Option<u32> {
++        let free = self.s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
++        (free < 32).then_some(free)
++    }
++
+     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
+         match self.get(v)? {
+             Val::I32(x) => Ok(x),
+@@ -13325,7 +13374,7 @@
+                 ..
+             } => {
+                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
+-                let eval = if self.per_vertex(attribute.row) && !super::no_barycentrics() {
++                let eval = if self.per_vertex(attribute.row) && !approximate_barycentrics() {
+                     // The element is read per vertex elsewhere, so it is
+                     // constant: weigh its vertices with SV_Barycentrics.
+                     let mut ij = [None; 2];
+@@ -13505,7 +13554,7 @@
+             .find_input(row, ch)
+             .ok_or("an input the signature lacks")?;
+         let is_float = self.s.inputs[id].comp == 9;
+-        let native_fallback = super::no_barycentrics();
++        let native_fallback = approximate_barycentrics();
+         let native_mode = if native_fallback && is_float {
+             self.x.io.interps.iter().find_map(|(_, i)| match *i {
+                 Interp::Interpolated { attribute, barycentric, .. } if attribute.row == row => {
+@@ -13522,7 +13571,7 @@
+                 else if native_fallback && self.per_vertex(row) { native_mode.unwrap_or(mode) }
+                 else { mode }
+             }
+-            Eval::Weights { .. } if super::no_barycentrics() && is_float => native_mode.unwrap_or(2),
++            Eval::Weights { .. } if approximate_barycentrics() && is_float => native_mode.unwrap_or(2),
+             Eval::Weights { .. } => 1,
+         };
+         let e = &mut self.s.inputs[id];
+@@ -13546,12 +13595,12 @@
+                 Ok(self.s.m.i32(0))
+             };
+         }
+-        let v0 = self.vertex_input(id, col, 0);
++        let v0 = self.vertex_input(id, col, 0)?;
+         let c = self.cur;
+         let mut acc = p0.then_some(v0);
+         for (k, w) in [(1, i), (2, j)] {
+             let Some(w) = w else { continue };
+-            let vk = self.vertex_input(id, col, k);
++            let vk = self.vertex_input(id, col, k)?;
+             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
+             acc = Some(match acc {
+                 Some(a) => self.fmad(w, d, a),
+@@ -13564,12 +13613,46 @@
+ 
+     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
+     /// of a constant input element's channel, as a float.
+-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+-        if super::no_barycentrics() {
+-            return match self.load_any_input(id, col) {
++    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
++        if barycentrics_emulated() {
++            let e = &self.s.inputs[id];
++            if e.kind != 0 {
++                return Err("emulated corner of a system value");
++            }
++            let name = format!("{EMULATED_CORNER}{k}_{}", e.name);
++            let index = e.index;
++            let same = |o: &SigElement| o.kind == 0 && o.name == name && o.index == index;
++            let at = match self.s.inputs.iter().position(same) {
++                Some(at) => at,
++                None => {
++                    let row = self
++                        .emulated_row()
++                        .ok_or("no input row left for an emulated corner")?;
++                    let copy = SigElement {
++                        name,
++                        interp: 1,
++                        row: Some(row),
++                        usage: 0,
++                        ..self.s.inputs[id].clone()
++                    };
++                    self.s.inputs.push(copy);
++                    self.s.inputs.len() - 1
++                }
++            };
++            return match self.load_any_input(at, col) {
++                Val::I32(x) => Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, x, self.s.t.f32)),
++                Val::Bit(x) => {
++                    let z = self.s.m.cast(self.s.entry, Cast::ZExt, x, self.s.t.i32);
++                    Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, z, self.s.t.f32))
++                }
++                Val::Missing(why) => Err(why),
++            };
++        }
++        if approximate_barycentrics() {
++            return Ok(match self.load_any_input(id, col) {
+                 Val::I32(x) => self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32),
+                 _ => self.s.m.f32(0),
+-            };
++            });
+         }
+         let e = &mut self.s.inputs[id];
+         e.usage |= 1 << col;
+@@ -13595,11 +13678,11 @@
+             137,
+             &args,
+         );
+-        if int {
++        Ok(if int {
+             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
+         } else {
+             v
+-        }
++        })
+     }
+ 
+     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
+diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
+--- a/crates/larp-shader/src/emit/mesh_emu.rs
++++ b/crates/larp-shader/src/emit/mesh_emu.rs
+@@ -22,7 +22,7 @@
+ 
+ use std::collections::BTreeMap;
+ 
+-use super::bitcode::{Attr, Bin, Term, pred};
++use super::bitcode::{Attr, Bin, Cast, Term, pred};
+ use super::container::SigElement;
+ use super::shader::Shader;
+ use crate::ShaderError;
+@@ -98,6 +98,8 @@
+     Vertex { dword_offset: u32, avail_cols: u8 },
+     Prim { dword_offset: u32, avail_cols: u8 },
+     Zero,
++    Weights,
++    Corner { k: u32, dword_offset: u32, avail_cols: u8 },
+ }
+ 
+ struct UnpackOutput {
+@@ -219,7 +221,7 @@
+         let mask4 = s.m.i8(15);
+         let align4 = s.m.i32(4);
+         let exp_mask = s.m.i32(0x7f80_0000);
+-        for idx in indices {
++        for &idx in &indices {
+             let rel = s.m.bin(guard_bb, Bin::Mul, idx, stride);
+             let base = s.m.bin(guard_bb, Bin::Add, group_base, rel);
+             let addr = s.m.bin(guard_bb, Bin::Add, base, offset);
+@@ -305,10 +307,38 @@
+         None
+     };
+ 
++    let mut corners = [None; 3];
++    for k in 0..3 {
++        if !plan.iter().any(|o| matches!(o.src, OutputSource::Corner { k: c, .. } if c == k)) {
++            continue;
++        }
++        let stride = s.m.i32(emu.vertex_stride_bytes());
++        let rel = s.m.bin(draw_bb, Bin::Mul, indices[k as usize], stride);
++        let offset = s.m.i32(emu.vertex_offset_bytes());
++        let off = s.m.bin(draw_bb, Bin::Add, offset, rel);
++        corners[k as usize] = Some(s.m.bin(draw_bb, Bin::Add, group_base, off));
++    }
+     let zero_f = s.m.f32(0);
+     let align4 = s.m.i32(4);
+     for (id, out) in plan.iter().enumerate() {
++        if let OutputSource::Weights = out.src {
++            for c in 0..out.sig.cols {
++                let ck = s.m.i32(u32::from(c));
++                let x = s.m.bin(draw_bb, Bin::Xor, corner, ck);
++                let one = s.m.i32(1);
++                let w = s.m.bin(draw_bb, Bin::LShr, one, x);
++                let f = s.m.cast(draw_bb, Cast::UiToFp, w, s.t.f32);
++                let id_k = s.m.i32(id as u32);
++                let col_k = s.m.i8(c);
++                s.op(draw_bb, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id_k, zero_i, col_k, f]);
++            }
++            continue;
++        }
+         let (base, dword_offset, avail_cols) = match out.src {
++            OutputSource::Weights => unreachable!(),
++            OutputSource::Corner { k, dword_offset, avail_cols } => {
++                (corners[k as usize].expect("corner base"), dword_offset, avail_cols)
++            }
+             OutputSource::Vertex {
+                 dword_offset,
+                 avail_cols,
+@@ -420,6 +450,64 @@
+             if !matches!(pi.kind, 0 | 3 | 4 | 5 | 6 | 7) {
+                 continue;
+             }
++            if pi.kind == 0 && pi.row.is_some() {
++                let corner = pi
++                    .name
++                    .strip_prefix(super::lower::EMULATED_CORNER)
++                    .and_then(|rest| {
++                        let (k, name) = rest.split_once('_')?;
++                        let k: u32 = k.parse().ok().filter(|k| (0..=2).contains(k))?;
++                        Some((k, SigElement { name: name.into(), ..pi.clone() }))
++                    });
++                let src = if pi.name == super::lower::EMULATED_BARYCENTRICS {
++                    Some(OutputSource::Weights)
++                } else if let Some((k, of)) = corner {
++                    let original = ps_inputs.iter().find(|p| p.kind == 0 && p.name.eq_ignore_ascii_case(&of.name) && p.index == of.index && p.col == of.col && p.cols == of.cols).unwrap_or(&of);
++                    let Some((o, primitive, semantic)) = find_mesh_output(emu, original) else {
++                        return Err(ShaderError::Unsupported { offset: 0, what: "mesh barycentric corner without an output" });
++                    };
++                    if !semantic && !o.name.eq_ignore_ascii_case(&of.name) {
++                        return Err(ShaderError::Unsupported { offset: 0, what: "ambiguous mesh barycentric corner" });
++                    }
++                    let skip = if semantic { 0 } else { u32::from(original.col - o.col) };
++                    let avail_cols = o.cols - skip as u8;
++                    let dword_offset = o.dword_offset + skip;
++                    Some(if primitive {
++                        OutputSource::Prim { dword_offset, avail_cols }
++                    } else {
++                        OutputSource::Corner { k, dword_offset, avail_cols }
++                    })
++                } else {
++                    None
++                };
++                if let Some(src) = src {
++                    let row = pi.row.unwrap_or(next_row);
++                    let interp = match src {
++                        OutputSource::Weights => ps_interps
++                            .iter()
++                            .find(|&&(r, c, k, _)| r == row && c == pi.col && k == pi.kind)
++                            .map_or(pi.interp.max(2), |&(_, _, _, m)| m),
++                        _ => 1,
++                    };
++                    occupy(&mut occupied, &mut next_row, row, pi.col, pi.cols);
++                    plan.push(UnpackOutput {
++                        sig: SigElement {
++                            name: pi.name.clone(),
++                            index: pi.index,
++                            kind: 0,
++                            comp: pi.comp,
++                            interp,
++                            row: Some(row),
++                            col: pi.col,
++                            cols: pi.cols,
++                            usage: (1u8 << pi.cols) - 1,
++                            half: false,
++                        },
++                        src,
++                    });
++                    continue;
++                }
++            }
+             let (found, from_prim, semantic_match) = find_mesh_output(emu, pi)
+                 .map_or((None, false, false), |(output, primitive, semantic)| {
+                     (Some(output), primitive, semantic)
+@@ -582,7 +670,7 @@
+     positions.next().is_none().then_some((output, primitive, false))
+ }
+ 
+-fn psv_input_interps(psv: &[u8]) -> Vec<(u32, u8, u8, u8)> {
++pub(super) fn psv_input_interps(psv: &[u8]) -> Vec<(u32, u8, u8, u8)> {
+     fn take_u32(data: &[u8], off: &mut usize) -> Option<usize> {
+         let n = u32_at(data, *off).ok()? as usize;
+         *off = off.checked_add(4)?;
+diff --git a/crates/larp-shader/src/emit/bary_gs.rs b/crates/larp-shader/src/emit/bary_gs.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/larp-shader/src/emit/bary_gs.rs
+@@ -0,0 +1,331 @@
++
++use super::bitcode::{Attr, V};
++use super::container::SigElement;
++use super::shader::{Geometry, Shader};
++use crate::ShaderError;
++use crate::dxbc::{Container, FourCC};
++
++const MAX_SCALARS: u32 = 1024;
++
++#[derive(Clone, Copy)]
++enum Src {
++    Pass { id: usize, col: u8 },
++    Corner { k: usize, id: usize, col: u8 },
++    Weights,
++    Primitive,
++    Zero,
++}
++
++pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
++    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
++    let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
++        let c = Container::parse(dxil)?;
++        match c.part(fourcc) {
++            Some(part) => super::signature(part.data),
++            None => Ok(Vec::new()),
++        }
++    };
++    let mut inputs = sig(vs, FourCC::OSG1)?;
++    let ps_inputs = sig(ps, FourCC::ISG1)?;
++    let interps = Container::parse(ps)?
++        .part(FourCC::PSV0)
++        .map(|p| super::mesh_emu::psv_input_interps(p.data))
++        .unwrap_or_default();
++    if inputs.iter().any(|e| e.row.is_none()) {
++        return Err(unsupported("a vertex shader output without a register"));
++    }
++    for e in &mut inputs {
++        e.interp = match (e.kind, e.comp) {
++            (3, _) => 4,
++            (0 | 6 | 7, 9) => 2,
++            (0, _) => 1,
++            _ => 0,
++        };
++        e.usage = (1 << e.cols) - 1;
++    }
++    for k in 0..inputs.len() {
++        let row = inputs[k].row;
++        let mode = if inputs.iter().any(|o| o.row == row && o.kind == 0 && o.comp != 9) {
++            1
++        } else {
++            inputs.iter().find(|o| o.row == row).map_or(inputs[k].interp, |o| o.interp)
++        };
++        if inputs[k].kind == 0 {
++            inputs[k].interp = mode;
++        }
++    }
++    let Some(position) = inputs.iter().position(|e| e.kind == 3) else {
++        return Err(unsupported("a vertex shader without a position"));
++    };
++
++    let find = |of: &SigElement, col: u8| {
++        inputs.iter().enumerate().find_map(|(id, o)| {
++            let same = if of.kind == 0 { o.kind == 0 && o.name.eq_ignore_ascii_case(&of.name) && o.index == of.index } else { o.kind == of.kind && o.index == of.index };
++            (same && col >= o.col && col < o.col + o.cols).then_some((id, col - o.col))
++        })
++    };
++    let mut outputs: Vec<(SigElement, Src)> = Vec::new();
++    let mut described: Vec<bool> = Vec::new();
++    for pi in ps_inputs.iter().filter(|e| e.row.is_some()) {
++        let mode = interps
++            .iter()
++            .find(|&&(r, c, k, _)| Some(r) == pi.row && c == pi.col && k == pi.kind)
++            .map(|&(_, _, _, m)| m);
++        let corner = (pi.kind == 0)
++            .then(|| pi.name.strip_prefix(super::lower::EMULATED_CORNER))
++            .flatten()
++            .and_then(|rest| {
++                let (k, name) = rest.split_once('_')?;
++                let k: usize = k.parse().ok().filter(|k| (0..=2).contains(k))?;
++                Some((k, SigElement { name: name.into(), ..pi.clone() }))
++            });
++        let (src, interp) = if pi.kind == 0 && pi.name == super::lower::EMULATED_BARYCENTRICS {
++            (Src::Weights, mode.unwrap_or(pi.interp.max(2)))
++        } else if let Some((k, of)) = corner {
++            let (id, col) = find(&of, of.col).ok_or_else(|| unsupported("barycentric corner without a vertex output"))?;
++            let src = Src::Corner { k, id, col };
++            (src, 1)
++        } else if pi.kind == 10 {
++            (Src::Primitive, 1)
++        } else if matches!(pi.kind, 0 | 3 | 4 | 5 | 6 | 7) {
++            let src = find(pi, pi.col).map_or(Src::Zero, |(id, col)| Src::Pass { id, col });
++            let fallback = if pi.kind == 3 { 4 } else { pi.interp };
++            (src, mode.unwrap_or(fallback))
++        } else {
++            continue;
++        };
++        outputs.push((SigElement { interp, usage: (1 << pi.cols) - 1, ..pi.clone() }, src));
++        described.push(mode.is_some());
++    }
++    for k in 0..outputs.len() {
++        if described[k] {
++            continue;
++        }
++        let (row, kind) = (outputs[k].0.row, outputs[k].0.kind);
++        if let Some(mode) = (0..outputs.len())
++            .find(|&j| described[j] && outputs[j].0.row == row && outputs[j].0.kind == kind)
++            .map(|j| outputs[j].0.interp)
++        {
++            outputs[k].0.interp = mode;
++        }
++    }
++    if !outputs.iter().any(|(e, _)| e.kind == 3) {
++        let row = outputs.iter().filter_map(|(e, _)| e.row).map(|r| r + 1).max().unwrap_or(0);
++        let e = SigElement { row: Some(row), col: 0, ..inputs[position].clone() };
++        outputs.push((e, Src::Pass { id: position, col: 0 }));
++    }
++    let scalars: u32 = outputs.iter().map(|(e, _)| u32::from(e.cols)).sum();
++    if scalars * 3 > MAX_SCALARS {
++        return Err(unsupported("more pixel inputs than a geometry shader emits for a triangle"));
++    }
++
++    let mut s = Shader::new(false);
++    s.geometry = Some(Geometry { max_vertices: 3 });
++    s.inputs = inputs;
++    s.outputs = outputs.iter().map(|(e, _)| e.clone()).collect();
++    let b = s.entry;
++    let primitive = outputs
++        .iter()
++        .any(|(_, src)| matches!(src, Src::Primitive))
++        .then(|| s.op(b, "primitiveID.i32", Attr::ReadNone, s.t.i32, 108, &[]));
++    let stream = s.m.i8(0);
++    for vertex in 0..3u32 {
++        for (out, (e, src)) in outputs.iter().enumerate() {
++            let float = e.comp == 9;
++            for c in 0..e.cols {
++                let value = match *src {
++                    Src::Pass { id, col } => column(&mut s, id, col + c, vertex, float),
++                    Src::Corner { k, id, col } => column(&mut s, id, col + c, k as u32, float),
++                    Src::Weights => s.m.f32(if u32::from(c) == vertex { 1f32.to_bits() } else { 0 }),
++                    Src::Primitive => primitive.unwrap_or_else(|| s.m.i32(0)),
++                    Src::Zero => {
++                        if float {
++                            s.m.f32(0)
++                        } else {
++                            s.m.i32(0)
++                        }
++                    }
++                };
++                let name = if float { "storeOutput.f32" } else { "storeOutput.i32" };
++                let args = [s.m.i32(out as u32), s.m.i32(0), s.m.i8(c), value];
++                s.op(b, name, Attr::NoUnwind, s.t.void, 5, &args);
++            }
++        }
++        s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
++    }
++    s.op(b, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
++    s.m.terminate(b, super::bitcode::Term::Ret);
++    Ok(s.finish())
++}
++
++fn column(s: &mut Shader, id: usize, col: u8, vertex: u32, float: bool) -> V {
++    let e = &s.inputs[id];
++    if col >= e.cols {
++        return if float { s.m.f32(0) } else { s.m.i32(0) };
++    }
++    let input_float = e.comp == 9;
++    let (name, ty) = if input_float { ("loadInput.f32", s.t.f32) } else { ("loadInput.i32", s.t.i32) };
++    let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), s.m.i32(vertex)];
++    let entry = s.entry;
++    let v = s.op(entry, name, Attr::ReadNone, ty, 4, &args);
++    match (input_float, float) {
++        (true, false) => s.m.cast(entry, super::bitcode::Cast::Bitcast, v, s.t.i32),
++        (false, true) => s.m.cast(entry, super::bitcode::Cast::Bitcast, v, s.t.f32),
++        _ => v,
++    }
++}
++
++pub fn reads_emulated_barycentrics(ps: &[u8]) -> bool {
++    let Ok(c) = Container::parse(ps) else { return false };
++    let Some(Ok(inputs)) = c.part(FourCC::ISG1).map(|p| super::signature(p.data)) else { return false };
++    inputs.iter().any(|e| {
++        e.kind == 0 && (e.name == super::lower::EMULATED_BARYCENTRICS || e.name.starts_with(super::lower::EMULATED_CORNER))
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::bitcode::{Attr, Bin, Term};
++    use super::super::container::SigElement;
++    use super::super::shader::Shader;
++    use super::{barycentric_gs, reads_emulated_barycentrics};
++    use crate::dxbc::{Container, FourCC};
++
++    fn element(name: &str, kind: u8, interp: u8, row: u32, cols: u8) -> SigElement {
++        SigElement {
++            name: name.into(),
++            index: 0,
++            kind,
++            comp: 9,
++            interp,
++            row: Some(row),
++            col: 0,
++            cols,
++            usage: (1 << cols) - 1,
++            half: false,
++        }
++    }
++
++    fn vertex() -> Vec<u8> {
++        let mut s = Shader::new(false);
++        s.outputs = vec![
++            element("SV_Position", 3, 4, 0, 4),
++            element("TEXCOORD", 0, 2, 1, 4),
++        ];
++        let b = s.entry;
++        for out in 0..2u32 {
++            for c in 0..4u8 {
++                let args = [
++                    s.m.i32(out),
++                    s.m.i32(0),
++                    s.m.i8(c),
++                    s.m.f32(0.5f32.to_bits()),
++                ];
++                s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
++            }
++        }
++        s.m.terminate(b, Term::Ret);
++        s.finish()
++    }
++
++    fn pixel(inputs: Vec<SigElement>) -> Vec<u8> {
++        let mut s = Shader::new(true);
++        s.outputs = vec![SigElement {
++            interp: 0,
++            ..element("SV_Target", 16, 0, 0, 4)
++        }];
++        let count = inputs.len();
++        s.inputs = inputs;
++        let b = s.entry;
++        let mut sum = s.m.f32(0);
++        for id in 0..count {
++            let args = [
++                s.m.i32(id as u32),
++                s.m.i32(0),
++                s.m.i8(0),
++                s.m.undef(s.t.i32),
++            ];
++            let v = s.op(b, "loadInput.f32", Attr::ReadNone, s.t.f32, 4, &args);
++            sum = s.m.bin(b, Bin::Add, sum, v);
++        }
++        for c in 0..4u8 {
++            let args = [s.m.i32(0), s.m.i32(0), s.m.i8(c), sum];
++            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &args);
++        }
++        s.m.terminate(b, Term::Ret);
++        s.finish()
++    }
++
++    fn emulated_inputs() -> Vec<SigElement> {
++        vec![
++            element("SV_Position", 3, 4, 0, 4),
++            element("TEXCOORD", 0, 1, 1, 4),
++            element(super::super::lower::EMULATED_BARYCENTRICS, 0, 2, 2, 3),
++            element(
++                &format!("{}0_TEXCOORD", super::super::lower::EMULATED_CORNER),
++                0,
++                1,
++                3,
++                4,
++            ),
++            element(
++                &format!("{}1_TEXCOORD", super::super::lower::EMULATED_CORNER),
++                0,
++                1,
++                4,
++                4,
++            ),
++            element(
++                &format!("{}2_TEXCOORD", super::super::lower::EMULATED_CORNER),
++                0,
++                1,
++                5,
++                4,
++            ),
++        ]
++    }
++
++    fn signature(dxil: &[u8], part: FourCC) -> Vec<SigElement> {
++        let c = Container::parse(dxil).expect("container");
++        super::super::signature(c.part(part).expect("signature part").data).expect("signature")
++    }
++
++    #[test]
++    fn a_pixel_shader_reading_emulated_barycentrics_is_recognised() {
++        assert!(reads_emulated_barycentrics(&pixel(emulated_inputs())));
++        let plain = vec![
++            element("SV_Position", 3, 4, 0, 4),
++            element("TEXCOORD", 0, 2, 1, 4),
++        ];
++        assert!(!reads_emulated_barycentrics(&pixel(plain)));
++    }
++
++    #[test]
++    fn all_corner_semantics_are_written() {
++        let ps = pixel(emulated_inputs());
++        let gs = barycentric_gs(&vertex(), &ps).unwrap();
++        let outputs = signature(&gs, FourCC::OSG1);
++        for wanted in signature(&ps, FourCC::ISG1) {
++            assert!(outputs.iter().any(|e| e.name == wanted.name && e.index == wanted.index && e.cols == wanted.cols));
++        }
++    }
++    #[test]
++    fn mesh_unpack_produces_synthetic_inputs() {
++        use super::super::mesh_emu::{MeshEmu, MeshOutput, unpack_vertex_shader};
++        let emu = MeshEmu {
++            threads: 32, max_vertices: 3, max_primitives: 1,
++            vertex_dwords: 8, prim_dwords: 0, reads_group_id: false,
++            vertex_outputs: vec![
++                MeshOutput { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(0), col: 0, cols: 4, dword_offset: 0 },
++                MeshOutput { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 4, dword_offset: 4 },
++            ],
++            prim_outputs: vec![],
++        };
++        let ps = pixel(emulated_inputs());
++        let vs = unpack_vertex_shader(&emu, Some(&ps)).unwrap();
++        let outputs = signature(&vs, FourCC::OSG1);
++        for wanted in signature(&ps, FourCC::ISG1) {
++            assert!(outputs.iter().any(|e| e.name == wanted.name && e.index == wanted.index && e.cols == wanted.cols));
++        }
++    }
++}
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -105,6 +105,9 @@
+ pub use by_hash::{code_key, rules_for};
+ pub mod sites;
+ mod container;
++mod bary_gs;
++pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
++pub use lower::{barycentrics_emulated, set_emulate_barycentrics};
+ mod counted;
+ #[cfg(any(feature = "host", all(test, windows)))]
+ pub mod host;
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -118,6 +118,7 @@
+ /// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
+ pub fn aux_sources() -> &'static [&'static str] {
+     &[
++        include_str!("emit/bary_gs.rs"),
+         include_str!("emit/buffer_tests.rs"),
+         include_str!("emit/host.rs"),
+         include_str!("emit/rect.rs"),
+@@ -128,6 +129,7 @@
+ /// The switches the translation of a shader reads (`LARP_...`): part of
+ /// what a kept translation was made with.
+ pub const SWITCHES: &[&str] = &[
++    "LARP_EMULATE_BARYCENTRICS",
+     "LARP_COHERENT_VIEWS",
+     "LARP_HEAP_FIRST_LANE",
+     "LARP_HEAP_NONUNIFORM",
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -820,7 +820,7 @@
+         let aux = crate::aux_sources();
+         assert!(!core.is_empty());
+         assert_eq!(scoped.len(), 8);
+-        assert_eq!(aux.len(), 4);
++        assert_eq!(aux.len(), 5);
+         for s in scoped {
+             assert!(!core.contains(s), "scoped source leaked into core sources");
+             assert!(!aux.contains(s), "scoped source overlapped aux sources");
+diff --git a/crates/larp-shader/tests/sources.rs b/crates/larp-shader/tests/sources.rs
+--- a/crates/larp-shader/tests/sources.rs
++++ b/crates/larp-shader/tests/sources.rs
+@@ -58,6 +58,7 @@
+     "emit/sites/plan.rs",
+ ];
+ const AUX: &[&str] = &[
++    "emit/bary_gs.rs",
+     "emit/buffer_tests.rs",
+     "emit/host.rs",
+     "emit/rect.rs",
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3310,6 +3310,11 @@
+         }
+         let is_amd = vendor_id == Some(0x1002);
+         larp_shader::emit::set_host_amd(is_amd);
++        let emulate_barycentrics = barycentrics_supported(&device) == Some(false)
++            && mesh_shaders_supported(&device) == Some(false)
++            && std::env::var("LARP_EMULATE_BARYCENTRICS").ok().as_deref() == Some("1");
++        larp_shader::emit::set_emulate_barycentrics(emulate_barycentrics);
++        tracing::info!(emulated = emulate_barycentrics, "host device: barycentrics emulation");
+         let ps_keep_waterfall_default =
+             is_amd && !on_wine() && barycentrics_supported(&device) == Some(false);
+         larp_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -1355,12 +1355,30 @@
+                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
+             }
+         }
++        let mut bary_gs = None;
++        if let Some(ps) = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad))
++            && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
++        {
++            if rect_gs.is_some() || !(g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || g.topology.0 == QUADS) {
++                tracing::warn!(?shaders, "emulated barycentrics require a triangle pipeline");
++                return None;
++            }
++            let vs = &stages[0].0.translated()?.host.dxil;
++            match larp_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
++                Ok(gs) => bary_gs = Some(gs),
++                Err(e) => {
++                    tracing::warn!(error = %e, ?shaders, "barycentric geometry stage refused");
++                    return None;
++                }
++            }
++        }
++        let stage_gs = rect_gs.as_ref().or(bary_gs.as_ref());
+         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+             // SAFETY: a borrowed pointer the description never releases.
+             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
+             VS: code(0),
+             PS: code(1),
+-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
++            GS: stage_gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+                 D3D12_SHADER_BYTECODE {
+                     pShaderBytecode: gs.as_ptr().cast(),
+                     BytecodeLength: gs.len(),
+@@ -1390,7 +1408,7 @@
+         // A pipeline with the geometry stage has a name of its own on
+         // disk; the others keep theirs.
+         let name = |gs: Option<&Vec<u8>>| match gs {
+-            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
++            Some(gs) => super::blobs::name(if bary_gs.is_some() { "graphics barycentrics" } else { "graphics rectangles" }, &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+             None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
+         };
+         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
+@@ -1413,10 +1431,10 @@
+         let made = with_rect_fallback(
+             rect_gs.is_some(),
+             |with_gs| {
+-                if !with_gs {
++                if rect_gs.is_some() && !with_gs {
+                     desc.GS = D3D12_SHADER_BYTECODE::default();
+                 }
+-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
++                make(&desc, &name(if rect_gs.is_some() && !with_gs { None } else { stage_gs }))
+             },
+             super::blobs::passed_over,
+             || {
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -77,6 +77,7 @@
+             u8::from(larp_shader::emit::host_uses_wave32()),
+             if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
+             u8::from(larp_shader::emit::no_barycentrics()),
++        u8::from(larp_shader::emit::barycentrics_emulated()),
+             u8::from(larp_shader::emit::heap_first_lane_enabled()),
+             u8::from(larp_shader::emit::coherent_views_enabled()),
+             u8::from(larp_shader::emit::bvh_fences_enabled()),
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -470,6 +470,7 @@
+         u8::from(larp_shader::emit::host_uses_wave32()),
+         if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
+         u8::from(larp_shader::emit::no_barycentrics()),
++        u8::from(larp_shader::emit::barycentrics_emulated()),
+         u8::from(larp_shader::emit::heap_first_lane_enabled()),
+         u8::from(larp_shader::emit::coherent_views_enabled()),
+         u8::from(larp_shader::emit::bvh_fences_enabled()),

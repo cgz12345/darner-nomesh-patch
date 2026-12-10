@@ -2703,6 +2703,24 @@ pub(super) fn lane_reads(p: &Program, stage: HwStage, wave64: bool) -> [usize; 3
     n
 }
 
+static EMULATE_BARYCENTRICS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_emulate_barycentrics(on: bool) {
+    EMULATE_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn barycentrics_emulated() -> bool {
+    EMULATE_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub const EMULATED_BARYCENTRICS: &str = "LARPBARY";
+pub const EMULATED_CORNER: &str = "LARPV";
+
+fn approximate_barycentrics() -> bool {
+    super::no_barycentrics() && !barycentrics_emulated()
+}
+
 /// Whether lowering uses the forms for an adapter limited to 32 lanes.
 pub fn host_uses_wave32() -> bool {
     // (lane pairs: lowered for waves of 64, which the pairing then makes of the host's)
@@ -4564,7 +4582,7 @@ impl<'a> Lower<'a> {
     /// shortcut: triangles only; on lines and points the console's i and j
     /// are not checked against the host's weights.
     fn barycentric(&mut self, kind: Barycentric, index: u8) -> Val {
-        if super::no_barycentrics() {
+        if approximate_barycentrics() {
             return Val::I32(self.s.m.i32((1.0f32 / 3.0f32).to_bits()));
         }
         let Some(mode) = interp_mode(kind) else {
@@ -4572,6 +4590,32 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if barycentrics_emulated() {
+            let ours = |e: &SigElement| e.kind == 0 && e.name == EMULATED_BARYCENTRICS;
+            let id = match self.s.inputs.iter().position(|e| ours(e) && e.interp == mode) {
+                Some(id) => id,
+                None => {
+                    let index = self.s.inputs.iter().filter(|e| ours(e)).count() as u32;
+                    let Some(row) = self.emulated_row() else {
+                        return Val::Missing("no input row left for emulated barycentrics");
+                    };
+                    self.s.inputs.push(SigElement {
+                        name: EMULATED_BARYCENTRICS.into(),
+                        index,
+                        kind: 0,
+                        comp: 9,
+                        interp: mode,
+                        row: Some(row),
+                        col: 0,
+                        cols: 3,
+                        usage: 0,
+                        half: false,
+                    });
+                    self.s.inputs.len() - 1
+                }
+            };
+            return self.load_any_input(id, index + 1);
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -4613,6 +4657,11 @@ impl<'a> Lower<'a> {
         e.interp = mode;
         self.s.flags |= flags::BARYCENTRICS;
         self.load_any_input(id, index + 1)
+    }
+
+    fn emulated_row(&self) -> Option<u32> {
+        let free = self.s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+        (free < 32).then_some(free)
     }
 
     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
@@ -13325,7 +13374,7 @@ impl<'a> Lower<'a> {
                 ..
             } => {
                 let mode = interp_mode(barycentric).ok_or("pull-model interpolation")?;
-                let eval = if self.per_vertex(attribute.row) && !super::no_barycentrics() {
+                let eval = if self.per_vertex(attribute.row) && !approximate_barycentrics() {
                     // The element is read per vertex elsewhere, so it is
                     // constant: weigh its vertices with SV_Barycentrics.
                     let mut ij = [None; 2];
@@ -13505,7 +13554,7 @@ impl<'a> Lower<'a> {
             .find_input(row, ch)
             .ok_or("an input the signature lacks")?;
         let is_float = self.s.inputs[id].comp == 9;
-        let native_fallback = super::no_barycentrics();
+        let native_fallback = approximate_barycentrics();
         let native_mode = if native_fallback && is_float {
             self.x.io.interps.iter().find_map(|(_, i)| match *i {
                 Interp::Interpolated { attribute, barycentric, .. } if attribute.row == row => {
@@ -13522,7 +13571,7 @@ impl<'a> Lower<'a> {
                 else if native_fallback && self.per_vertex(row) { native_mode.unwrap_or(mode) }
                 else { mode }
             }
-            Eval::Weights { .. } if super::no_barycentrics() && is_float => native_mode.unwrap_or(2),
+            Eval::Weights { .. } if approximate_barycentrics() && is_float => native_mode.unwrap_or(2),
             Eval::Weights { .. } => 1,
         };
         let e = &mut self.s.inputs[id];
@@ -13546,12 +13595,12 @@ impl<'a> Lower<'a> {
                 Ok(self.s.m.i32(0))
             };
         }
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -13564,12 +13613,46 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
-        if super::no_barycentrics() {
-            return match self.load_any_input(id, col) {
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if barycentrics_emulated() {
+            let e = &self.s.inputs[id];
+            if e.kind != 0 {
+                return Err("emulated corner of a system value");
+            }
+            let name = format!("{EMULATED_CORNER}{k}_{}", e.name);
+            let index = e.index;
+            let same = |o: &SigElement| o.kind == 0 && o.name == name && o.index == index;
+            let at = match self.s.inputs.iter().position(same) {
+                Some(at) => at,
+                None => {
+                    let row = self
+                        .emulated_row()
+                        .ok_or("no input row left for an emulated corner")?;
+                    let copy = SigElement {
+                        name,
+                        interp: 1,
+                        row: Some(row),
+                        usage: 0,
+                        ..self.s.inputs[id].clone()
+                    };
+                    self.s.inputs.push(copy);
+                    self.s.inputs.len() - 1
+                }
+            };
+            return match self.load_any_input(at, col) {
+                Val::I32(x) => Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, x, self.s.t.f32)),
+                Val::Bit(x) => {
+                    let z = self.s.m.cast(self.s.entry, Cast::ZExt, x, self.s.t.i32);
+                    Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, z, self.s.t.f32))
+                }
+                Val::Missing(why) => Err(why),
+            };
+        }
+        if approximate_barycentrics() {
+            return Ok(match self.load_any_input(id, col) {
                 Val::I32(x) => self.s.m.cast(self.cur, Cast::Bitcast, x, self.s.t.f32),
                 _ => self.s.m.f32(0),
-            };
+            });
         }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
@@ -13595,11 +13678,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit

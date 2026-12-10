@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 
-use super::bitcode::{Attr, Bin, Term, pred};
+use super::bitcode::{Attr, Bin, Cast, Term, pred};
 use super::container::SigElement;
 use super::shader::Shader;
 use crate::ShaderError;
@@ -98,6 +98,8 @@ enum OutputSource {
     Vertex { dword_offset: u32, avail_cols: u8 },
     Prim { dword_offset: u32, avail_cols: u8 },
     Zero,
+    Weights,
+    Corner { k: u32, dword_offset: u32, avail_cols: u8 },
 }
 
 struct UnpackOutput {
@@ -219,7 +221,7 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         let mask4 = s.m.i8(15);
         let align4 = s.m.i32(4);
         let exp_mask = s.m.i32(0x7f80_0000);
-        for idx in indices {
+        for &idx in &indices {
             let rel = s.m.bin(guard_bb, Bin::Mul, idx, stride);
             let base = s.m.bin(guard_bb, Bin::Add, group_base, rel);
             let addr = s.m.bin(guard_bb, Bin::Add, base, offset);
@@ -305,10 +307,38 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         None
     };
 
+    let mut corners = [None; 3];
+    for k in 0..3 {
+        if !plan.iter().any(|o| matches!(o.src, OutputSource::Corner { k: c, .. } if c == k)) {
+            continue;
+        }
+        let stride = s.m.i32(emu.vertex_stride_bytes());
+        let rel = s.m.bin(draw_bb, Bin::Mul, indices[k as usize], stride);
+        let offset = s.m.i32(emu.vertex_offset_bytes());
+        let off = s.m.bin(draw_bb, Bin::Add, offset, rel);
+        corners[k as usize] = Some(s.m.bin(draw_bb, Bin::Add, group_base, off));
+    }
     let zero_f = s.m.f32(0);
     let align4 = s.m.i32(4);
     for (id, out) in plan.iter().enumerate() {
+        if let OutputSource::Weights = out.src {
+            for c in 0..out.sig.cols {
+                let ck = s.m.i32(u32::from(c));
+                let x = s.m.bin(draw_bb, Bin::Xor, corner, ck);
+                let one = s.m.i32(1);
+                let w = s.m.bin(draw_bb, Bin::LShr, one, x);
+                let f = s.m.cast(draw_bb, Cast::UiToFp, w, s.t.f32);
+                let id_k = s.m.i32(id as u32);
+                let col_k = s.m.i8(c);
+                s.op(draw_bb, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id_k, zero_i, col_k, f]);
+            }
+            continue;
+        }
         let (base, dword_offset, avail_cols) = match out.src {
+            OutputSource::Weights => unreachable!(),
+            OutputSource::Corner { k, dword_offset, avail_cols } => {
+                (corners[k as usize].expect("corner base"), dword_offset, avail_cols)
+            }
             OutputSource::Vertex {
                 dword_offset,
                 avail_cols,
@@ -419,6 +449,64 @@ fn build_output_plan(
         for pi in &ps_inputs {
             if !matches!(pi.kind, 0 | 3 | 4 | 5 | 6 | 7) {
                 continue;
+            }
+            if pi.kind == 0 && pi.row.is_some() {
+                let corner = pi
+                    .name
+                    .strip_prefix(super::lower::EMULATED_CORNER)
+                    .and_then(|rest| {
+                        let (k, name) = rest.split_once('_')?;
+                        let k: u32 = k.parse().ok().filter(|k| (0..=2).contains(k))?;
+                        Some((k, SigElement { name: name.into(), ..pi.clone() }))
+                    });
+                let src = if pi.name == super::lower::EMULATED_BARYCENTRICS {
+                    Some(OutputSource::Weights)
+                } else if let Some((k, of)) = corner {
+                    let original = ps_inputs.iter().find(|p| p.kind == 0 && p.name.eq_ignore_ascii_case(&of.name) && p.index == of.index && p.col == of.col && p.cols == of.cols).unwrap_or(&of);
+                    let Some((o, primitive, semantic)) = find_mesh_output(emu, original) else {
+                        return Err(ShaderError::Unsupported { offset: 0, what: "mesh barycentric corner without an output" });
+                    };
+                    if !semantic && !o.name.eq_ignore_ascii_case(&of.name) {
+                        return Err(ShaderError::Unsupported { offset: 0, what: "ambiguous mesh barycentric corner" });
+                    }
+                    let skip = if semantic { 0 } else { u32::from(original.col - o.col) };
+                    let avail_cols = o.cols - skip as u8;
+                    let dword_offset = o.dword_offset + skip;
+                    Some(if primitive {
+                        OutputSource::Prim { dword_offset, avail_cols }
+                    } else {
+                        OutputSource::Corner { k, dword_offset, avail_cols }
+                    })
+                } else {
+                    None
+                };
+                if let Some(src) = src {
+                    let row = pi.row.unwrap_or(next_row);
+                    let interp = match src {
+                        OutputSource::Weights => ps_interps
+                            .iter()
+                            .find(|&&(r, c, k, _)| r == row && c == pi.col && k == pi.kind)
+                            .map_or(pi.interp.max(2), |&(_, _, _, m)| m),
+                        _ => 1,
+                    };
+                    occupy(&mut occupied, &mut next_row, row, pi.col, pi.cols);
+                    plan.push(UnpackOutput {
+                        sig: SigElement {
+                            name: pi.name.clone(),
+                            index: pi.index,
+                            kind: 0,
+                            comp: pi.comp,
+                            interp,
+                            row: Some(row),
+                            col: pi.col,
+                            cols: pi.cols,
+                            usage: (1u8 << pi.cols) - 1,
+                            half: false,
+                        },
+                        src,
+                    });
+                    continue;
+                }
             }
             let (found, from_prim, semantic_match) = find_mesh_output(emu, pi)
                 .map_or((None, false, false), |(output, primitive, semantic)| {
@@ -582,7 +670,7 @@ fn find_mesh_output<'a>(emu: &'a MeshEmu, pi: &SigElement) -> Option<(&'a MeshOu
     positions.next().is_none().then_some((output, primitive, false))
 }
 
-fn psv_input_interps(psv: &[u8]) -> Vec<(u32, u8, u8, u8)> {
+pub(super) fn psv_input_interps(psv: &[u8]) -> Vec<(u32, u8, u8, u8)> {
     fn take_u32(data: &[u8], off: &mut usize) -> Option<usize> {
         let n = u32_at(data, *off).ok()? as usize;
         *off = off.checked_add(4)?;

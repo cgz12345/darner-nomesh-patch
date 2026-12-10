@@ -105,6 +105,9 @@ pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
+mod bary_gs;
+pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
+pub use lower::{barycentrics_emulated, set_emulate_barycentrics};
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;

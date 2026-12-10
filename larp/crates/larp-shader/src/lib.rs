@@ -118,6 +118,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// DXIL validator wrapper, and the synthetic geometry shader `rect_list_gs`.
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/bary_gs.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/rect.rs"),
@@ -128,6 +129,7 @@ pub fn aux_sources() -> &'static [&'static str] {
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
+    "LARP_EMULATE_BARYCENTRICS",
     "LARP_COHERENT_VIEWS",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HEAP_NONUNIFORM",

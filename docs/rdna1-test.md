@@ -68,3 +68,9 @@ Remove-Item Env:LARP_MAX_INFLIGHT_LISTS
 The default is 256; valid overrides are 1–256. The threshold triggers waiting after a submission, so a single large submission can exceed it. It does not split submissions or change shader output. If 64 still hangs, repeat with 32. A different stall or degraded throughput must also be reported; do not treat this experiment as a confirmed fix.
 
 Report the effective wave, batch and in-flight limit lines, first-scene survival time, latest DRED breadcrumbs and debug-layer errors, frame rate and whether ownership warnings remain. Keep these switches diagnostic only until A/B results support a narrowly scoped default fix. Do not mix binaries or shader replacements from different builds.
+
+## Experimental exact barycentrics
+
+Set `$env:LARP_EMULATE_BARYCENTRICS='1'` before starting the launcher on a device reporting neither native mesh shaders nor barycentrics. The default remains the existing approximation; clear the switch for A/B testing. This experimental port follows the Carl-Llewellyn/Imontlaji barycentric approach (upstream PR #4740 and mesh unpack path), with existing finite-position and index guards retained. Ordinary triangles use an injected geometry shader; mesh triangles use unpack vertex output. Nontriangle draws requiring these special inputs are currently unsupported. Shader and pipeline cache keys separate the modes. Compare skin, hair, material boundaries, and crash logs. Shared output regions and index-only mesh paths remain separate research items.
+
+The experimental change is maintained as a separate incremental patch (`patches/larp-nomesh-barycentrics-experimental.patch`). Apply `larp-nomesh-compat.patch` first to pinned upstream, then apply this incremental patch from the same repository root with `git apply --check` followed by `git apply`. The base patch is unchanged. The CI regression checks both patches in sequence and compares the affected files with the vendored source.

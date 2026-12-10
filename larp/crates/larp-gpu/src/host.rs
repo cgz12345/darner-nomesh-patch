@@ -3310,6 +3310,11 @@ fn create() -> windows::core::Result<Host> {
         }
         let is_amd = vendor_id == Some(0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        let emulate_barycentrics = barycentrics_supported(&device) == Some(false)
+            && mesh_shaders_supported(&device) == Some(false)
+            && std::env::var("LARP_EMULATE_BARYCENTRICS").ok().as_deref() == Some("1");
+        larp_shader::emit::set_emulate_barycentrics(emulate_barycentrics);
+        tracing::info!(emulated = emulate_barycentrics, "host device: barycentrics emulation");
         let ps_keep_waterfall_default =
             is_amd && !on_wine() && barycentrics_supported(&device) == Some(false);
         larp_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);

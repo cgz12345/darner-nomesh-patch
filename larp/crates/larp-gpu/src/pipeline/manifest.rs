@@ -470,6 +470,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         u8::from(larp_shader::emit::host_uses_wave32()),
         if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
         u8::from(larp_shader::emit::no_barycentrics()),
+        u8::from(larp_shader::emit::barycentrics_emulated()),
         u8::from(larp_shader::emit::heap_first_lane_enabled()),
         u8::from(larp_shader::emit::coherent_views_enabled()),
         u8::from(larp_shader::emit::bvh_fences_enabled()),
