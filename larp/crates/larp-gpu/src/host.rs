@@ -2377,6 +2377,74 @@ pub(crate) fn private_resident() -> u64 {
     c.pagefile as u64
 }
 
+static DRED_REPORT: Mutex<()> = Mutex::new(());
+
+fn dred_read_bytes(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if src.is_null() || len == 0 {
+        return false;
+    }
+    let mut done = 0;
+    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 && done == len }
+}
+
+unsafe fn dred_read<T>(src: *const T) -> Option<std::mem::ManuallyDrop<T>> {
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    if !dred_read_bytes(src.cast(), value.as_mut_ptr().cast(), size_of::<T>()) {
+        return None;
+    }
+    Some(std::mem::ManuallyDrop::new(unsafe { value.assume_init() }))
+}
+
+fn dred_name(src: *const u16) -> String {
+    if src.is_null() {
+        return "unnamed".to_owned();
+    }
+    let mut name = Vec::new();
+    for i in 0..256 {
+        let Some(ch) = (unsafe { dred_read(src.wrapping_add(i)) }) else { break };
+        if *ch == 0 {
+            break;
+        }
+        name.push(*ch);
+    }
+    String::from_utf16_lossy(&name)
+}
+
+const DRED_MAX_NODES: usize = 4096;
+const DRED_MAX_HISTORY: usize = 1 << 20;
+
+fn dred_history(src: *const D3D12_AUTO_BREADCRUMB_OP, count: usize) -> Option<Vec<D3D12_AUTO_BREADCRUMB_OP>> {
+    if count == 0 || count > DRED_MAX_HISTORY || src.is_null() {
+        return None;
+    }
+    let mut values = vec![D3D12_AUTO_BREADCRUMB_OP(0); count];
+    dred_read_bytes(src.cast(), values.as_mut_ptr().cast(), count * size_of::<D3D12_AUTO_BREADCRUMB_OP>())
+        .then_some(values)
+}
+
+#[test]
+fn dred_reads_are_bounded_and_reject_invalid_addresses() {
+    let word = 41u32;
+    assert_eq!(unsafe { dred_read(&word) }.map(|v| *v), Some(41));
+    assert!(unsafe { dred_read::<u32>(std::ptr::null()) }.is_none());
+    assert!(unsafe { dred_read(1usize as *const u32) }.is_none());
+    assert!(dred_history(std::ptr::null(), 1).is_none());
+    assert!(dred_history(1usize as *const _, DRED_MAX_HISTORY + 1).is_none());
+    let ops = [D3D12_AUTO_BREADCRUMB_OP(1), D3D12_AUTO_BREADCRUMB_OP(5)];
+    assert_eq!(dred_history(ops.as_ptr(), ops.len()).unwrap(), ops);
+}
+
+pub(crate) fn poll_stalled_device_removal() -> bool {
+    let Some(Some(host)) = HOST.get() else { return false };
+    let Err(error) = (unsafe { host.device.GetDeviceRemovedReason() }) else { return false };
+    tracing::error!("stall: device removed before title watchdog: {error}; {}", submitting_now());
+    let report = host.removal_data(&[]);
+    tracing::error!("stall: early DRED{report}");
+    true
+}
+
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
@@ -2438,6 +2506,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            tracing::error!("{text}");
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
@@ -3224,7 +3293,11 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         // NVIDIA's graphics stages read user data at rows the driver cannot know
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
-        let vendor_id = adapter.as_ref().and_then(|a| a.GetDesc1().ok()).map(|d| d.VendorId);
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let vendor_id = adapter_desc.as_ref().map(|d| d.VendorId);
+        crate::wcheap::set_host_mirror_default(adapter_desc.as_ref().is_some_and(|d|
+            d.VendorId == 0x1002 && d.DeviceId == 0x731f && !on_wine()
+        ));
         let nvidia = vendor_id == Some(0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
@@ -10969,7 +11042,9 @@ impl Host {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+            if let Err(e) = self.queues[crate::queues::GRAPHICS].Signal(fence, value) {
+                fail(format_args!("frame generation: submitted list but fence signal failed ({e})"));
+            }
         }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
@@ -11813,6 +11888,10 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        let Ok(_report) = DRED_REPORT.try_lock() else {
+            return "; DRED report already in progress".to_owned();
+        };
+        tracing::error!("device removal: collecting DRED data");
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
@@ -11842,14 +11921,9 @@ impl Host {
                 ] {
                     let mut names = Vec::new();
                     let mut node = head;
-                    while let Some(n) = node.as_ref()
-                        && names.len() < 8
-                    {
-                        let name = if n.ObjectNameW.is_null() {
-                            "unnamed".to_owned()
-                        } else {
-                            n.ObjectNameW.to_string().unwrap_or_default()
-                        };
+                    while names.len() < 8 {
+                        let Some(n) = dred_read(node) else { break };
+                        let name = dred_name(n.ObjectNameW.0);
                         names.push(format!("{name} (type {})", n.AllocationType.0));
                         node = n.pNext;
                     }
@@ -11857,6 +11931,7 @@ impl Host {
                         text.push_str(&format!("; {what} {names:?}"));
                     }
                 }
+                tracing::error!("DRED fault{text}");
                 text.push_str(&crate::shadow::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
             }
@@ -11881,14 +11956,22 @@ impl Host {
             // Every list's progress (done/count), in the runtime's order.
             let mut progress = Vec::new();
             let mut node = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = node.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
+            while !node.is_null() && progress.len() < DRED_MAX_NODES {
+                let Some(p) = dred_read(node) else {
+                    text.push_str("; unreadable DRED breadcrumb node");
+                    break;
+                };
+                let done = dred_read(p.pLastBreadcrumbValue).map_or(0, |v| *v);
                 let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
                 let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
+            if !node.is_null() && progress.len() == DRED_MAX_NODES {
+                text.push_str("; DRED breadcrumb node limit reached");
+            }
             text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
+            tracing::error!("DRED progress: {progress:?}");
             // No list in flight and no faulting address: the GPU was not
             // stopped in a command of ours. The removal came from outside the
             // lists (the driver itself, e.g. NVIDIA's shader heap filled, or
@@ -11900,11 +11983,19 @@ impl Host {
                 );
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = plain.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
-                    let history =
-                        std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
+            for _ in 0..progress.len() {
+                let Some(p) = dred_read(plain) else { break };
+                let Some(done) = dred_read(p.pLastBreadcrumbValue).map(|v| *v) else {
+                    text.push_str("; unreadable DRED progress counter");
+                    plain = p.pNext;
+                    continue;
+                };
+                if done < p.BreadcrumbCount {
+                    let Some(history) = dred_history(p.pCommandHistory, p.BreadcrumbCount as usize) else {
+                        text.push_str("; unreadable or oversized DRED command history");
+                        plain = p.pNext;
+                        continue;
+                    };
                     text.push_str(&format!(
                         "; a list stopped at command {done} of {} (op {})",
                         p.BreadcrumbCount, history[done as usize].0
@@ -11913,7 +12004,7 @@ impl Host {
                     let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
                     // The k-th marker command is the k-th note.
                     let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
+                        let Ok(notes) = r.notes.try_lock() else { return Vec::new() };
                         history
                             .iter()
                             .enumerate()
@@ -11926,10 +12017,11 @@ impl Host {
                             .collect()
                     });
                     if done > 0 {
-                        text.push_str(&in_flight(history, &markers, done as usize));
+                        text.push_str(&in_flight(&history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
+                        if let Ok(pipelines) = r.pipelines.try_lock() {
+                            text.push_str(&format!(", its pipelines {pipelines:?}"));
+                        }
                     }
                 }
                 plain = p.pNext;

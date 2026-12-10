@@ -1378,6 +1378,30 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
+fn completed_fence(value: u64) -> Option<u64> {
+    (value != u64::MAX).then_some(value)
+}
+
+#[test]
+fn frame_generation_fence_removal_is_not_completion() {
+    assert_eq!(completed_fence(0), Some(0));
+    assert_eq!(completed_fence(42), Some(42));
+    assert_eq!(completed_fence(u64::MAX), None);
+}
+
+fn matching_hudless(picture: InputShape, hudless: InputShape) -> bool {
+    picture == hudless && picture.samples == 1 && picture.array_or_depth == 1 && picture.mips == 1
+}
+
+#[test]
+fn frame_generation_hudless_rejects_stale_shape() {
+    let original = InputShape { width: 1920, height: 1080, format: 28, dimension: 3, array_or_depth: 1, mips: 1, samples: 1, quality: 0 };
+    assert!(matching_hudless(original, original));
+    assert!(!matching_hudless(original, InputShape { width: 1280, ..original }));
+    assert!(!matching_hudless(original, InputShape { format: 10, ..original }));
+    assert!(!matching_hudless(original, InputShape { samples: 4, ..original }));
+}
+
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
@@ -1406,12 +1430,18 @@ impl Presenting {
     /// With the card's time summed (`crate::cardzones::times`): every list
     /// of ours that has run lands its marks, in the order the lists ran.
     /// (A list landed already lands nothing.)
+    fn completed(&self) -> u64 {
+        completed_fence(unsafe { self.fence.GetCompletedValue() }).unwrap_or_else(|| {
+            crate::host::fail(format_args!("frame generation: fence reports device removal"));
+        })
+    }
+
     fn land(&mut self) {
         if !crate::cardzones::times() {
             return;
         }
         // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = self.completed();
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -1429,7 +1459,7 @@ impl Presenting {
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
         // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = self.completed();
         self.retiring.retain(|(value, _)| *value > finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -1587,9 +1617,15 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + Duration::from_secs(10);
         // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        while self.completed() < self.sent {
+            if Instant::now() >= until {
+                crate::host::fail(format_args!(
+                    "frame generation: timed out waiting for fence {}; context and textures still in use",
+                    self.sent
+                ));
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -2146,6 +2182,11 @@ pub(crate) fn present(
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
+        p.wait();
+        p.waiting.clear();
+        p.anchor = None;
+        p.feature = None;
+        p.refused = None;
         p.swap_chain = swap_chain.clone();
         p.anew = true;
         p.earlier = None;
@@ -2240,10 +2281,14 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let frame_ms = clamp_step(p.step).as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
-    let hudless = if over.is_empty() { hudless } else { None };
+    let hudless = if over.is_empty() {
+        hudless.filter(|h| matching_hudless(describe(&pictures.kept).1, describe(h).1))
+    } else {
+        None
+    };
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2413,6 +2458,9 @@ pub(crate) fn present(
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
+            if let Some(old) = p.feature.take() {
+                p.retire(Box::new(old));
+            }
             static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
@@ -2473,6 +2521,10 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    p.feature = None;
+    p.refused = None;
+    p.pictures = None;
+    p.retiring.clear();
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -2520,7 +2572,7 @@ fn pacer() {
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let made = p.completed() >= value;
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);

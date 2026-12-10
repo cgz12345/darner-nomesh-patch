@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - fix/rdna1-barriers-rendering
+      - fix/rdna1-diagnostics-fg-ownership
     paths:
       - tests/d3d12-repro/**
       - tools/calibrate-lighting.py
@@ -177,6 +178,12 @@ jobs:
           cargo test --locked -p larp-gpu --lib 'shader_replace::tests::no_ray_variant'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'dlssfg::frame_inputs_reject'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'host::dred_reads_are_bounded'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'dlssfg::frame_generation_'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'wcheap::mirror_mode_tests'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'copyheaps::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
