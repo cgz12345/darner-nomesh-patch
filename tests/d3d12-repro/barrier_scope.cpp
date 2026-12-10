@@ -107,7 +107,7 @@ static bool run(const char* name, bool separate, bool fixed) {
     barrier.AccessAfter = fixed ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_NO_ACCESS;
     barrier.LayoutBefore = barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_DEST;
     barrier.pResource = texture.Get();
-    barrier.Subresources.IndexOrFirstMipLevel = D3D12_BARRIER_ALL_SUBRESOURCES;
+    barrier.Subresources.IndexOrFirstMipLevel = 0xffffffffu;
     D3D12_BARRIER_GROUP group{};
     group.Type = D3D12_BARRIER_TYPE_TEXTURE;
     group.NumBarriers = 1;
@@ -143,8 +143,8 @@ static bool run(const char* name, bool separate, bool fixed) {
     for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
         SIZE_T size = 0;
         check(info->GetMessage(i, nullptr, &size), "GetMessage size");
-        std::vector<unsigned char> bytes(size);
-        auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+        std::vector<unsigned char> message_bytes(size);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(message_bytes.data());
         check(info->GetMessage(i, message, &size), "GetMessage");
         std::printf("[%s] id=%u severity=%u %s\n", name, unsigned(message->ID), unsigned(message->Severity), message->pDescription);
         if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) {
