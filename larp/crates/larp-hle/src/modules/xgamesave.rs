@@ -1123,6 +1123,7 @@ extern "system" fn write_blob(
         return E_INVALIDARG;
     }
     if size > MAX_UPDATE {
+        tracing::warn!(size, limit = MAX_UPDATE, "game save: blob too large");
         return UPDATE_TOO_BIG;
     }
     let data = if size == 0 {
@@ -1148,6 +1149,9 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
 
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
     let hr = get(update).map_or(E_INVALIDARG, Update::submit);
+    if hr != S_OK {
+        tracing::warn!(error = format_args!("{hr:#010x}"), "game save: submit failed");
+    }
     xasync::finished(block, (&raw const SUBMIT).cast(), hr)
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
