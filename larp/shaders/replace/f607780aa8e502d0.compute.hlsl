@@ -41,6 +41,7 @@
 //   first hit and t min 0 as the near walk.
 
 #include "view_heap_layout.hlsli"
+#include "no_ray_query.hlsli"
 
 static uint _162;
 
@@ -52,9 +53,9 @@ cbuffer _36_38 : register(b0, space0)
 };
 
 // The host top level of structure view 0 (table at root parameter 1, dword 32; site 1).
-uniform RaytracingAccelerationStructure _31 : register(t248, space1);
+LARP_RAY_SCENE(_31, t248);
 // The host top level of structure view 1 (table at root parameter 1, dword 24; site 2).
-uniform RaytracingAccelerationStructure _32 : register(t249, space1);
+LARP_RAY_SCENE(_32, t249);
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -70,8 +71,8 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _42[512];
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH> _619;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES> _715;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) _619;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES) _715;
 
 void comp_main()
 {

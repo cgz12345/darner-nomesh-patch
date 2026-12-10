@@ -108,6 +108,14 @@ struct UnpackOutput {
 /// Generates a `vs_6_6` DXIL container that unpacks `emu`'s raw buffer (`t0,
 /// space 3`) by `SV_VertexID` into the input signature expected by `ps_dxil`
 /// (or rasterizer system values only for depth-only pipelines).
+pub fn mesh_position_guard_enabled() -> bool {
+    match std::env::var("LARP_MESH_EMU_GUARD_POS").ok().as_deref().map(str::trim) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => super::lower::host_is_amd() && !super::on_wine(),
+    }
+}
+
 pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
     if emu.max_vertices == 0 || emu.max_primitives == 0 {
         return Err(ShaderError::Unsupported {
@@ -187,7 +195,7 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
     let mut culled = s.m.cmp(e, pred::SLT, packed, zero_i);
     let mask = s.m.i32(0x1ff);
     let max_vertices = s.m.i32(emu.max_vertices);
-    let guard_pos = std::env::var_os("LARP_MESH_EMU_GUARD_POS").is_some_and(|v| v == "1");
+    let guard_pos = mesh_position_guard_enabled();
     for k in 0..3 {
         let shift = s.m.i32(k * 10);
         let bits = s.m.bin(e, Bin::LShr, packed, shift);

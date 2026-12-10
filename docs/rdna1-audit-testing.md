@@ -1,6 +1,6 @@
 # RDNA1 stability audit — experimental branch
 
-Base: repository commit `9d3f5f4dd7e2a6c2440b1ee9f533a2bf6ddbaf83`, upstream LARP `038c34ec15f6b2d7be508ca55ac2107bce38ffdd`. This is an experimental source branch, not a release. The underlying RDNA1 hang is not yet proven fixed.
+Base: repository commit `9d3f5f4dd7e2a6c2440b1ee9f533a2bf6ddbaf83`, upstream LARP `f2d29fea48a920b608c2e750d25ebfe06e0288c2`. This is an experimental source branch, not a release. The underlying RDNA1 hang is not yet proven fixed.
 
 ## Default correctness changes
 
@@ -50,7 +50,7 @@ The existing corpus results do not validate generated unpack VS or gfx1010 drive
 
 ## Verification performed in the cloud
 
-Source diff review and patch round-trip against a clean checkout of upstream `038c34ec15f6b2d7be508ca55ac2107bce38ffdd`. This environment lacks the Rust/MSVC toolchain and a D3D12 GPU; Rust compilation and GPU execution are pending local verification.
+Source diff review and patch round-trip against a clean checkout of upstream `f2d29fea48a920b608c2e750d25ebfe06e0288c2`. This environment lacks the Rust/MSVC toolchain and a D3D12 GPU; Rust compilation and GPU execution are pending local verification.
 
 
 ## Follow-up: #12 GTX 1070 and #14 RX 5700 XT
@@ -103,3 +103,12 @@ Additional tests: `cargo test -p larp-shader --lib ps_color_scale_requires_exact
 ### Nonempty GPU draw and compaction regression
 
 The test report at `f0a4157` predates this test correction: its original GPU E2E test used uninitialized argument/output buffers, did not assert the debug-layer result, and did not select the compact pipelines when COMPACT was enabled. Do not treat that report as proof of nonempty or compact draws. Rerun the same E2E command in separate processes with COMPACT off and on. The updated test initializes two indirect records and five groups of mesh output, runs 128 nonempty draws including ring reuse, verifies indirect counts and compacted index values by GPU readback, checks device removal and debug errors, and times out on a stalled fence. It exercises the individual GPU pipelines, not the title's complete batching/translation pipeline. No runtime defaults are changed by this test correction.
+
+
+## LARP 1.3.0 integration
+
+The base is the official stable release, with the newer NVIDIA USER_ZERO flicker workaround retained from the former base. Selected upstream AMD 1.3.0 changes include small shadow-copy buffer packing on native Windows AMD cards below a 10 GiB budget, the AMD default pipeline compiler worker cap of eight (explicit settings still win), AMD-only UAV fences before spilled BVH builder atomics, and cache digests that include the forced-wave32 fallback rules and effective coherent-view/BVH settings. This is not a wholesale merge of AMD experimental version overrides or pipeline-skipping behavior.
+
+The render CI job creates a synthetic 64 x 64 floating-point offscreen image on Microsoft's WARP adapter for three camera offsets, comparing the actual generated unpack VS against a DXC-compiled reference VS under the same pixel shader. It checks perspective color, screen-linear UV, per-primitive material, clip-space depth, multiple groups, cull-bit and invalid-index triangles. Non-finite pixels, numerical mismatches, device errors, timeouts and D3D12 debug-layer errors fail the test. No game files or real AMD hardware are required. This does not validate RDNA1 driver execution, FSR frame generation or the game's phone material/exposure path.
+
+The CPU reproduction can also run without Windows: compile the fixture pixel shader using DXC, run the Rust render_fixture example against it, validate the resulting unpack VS with DXV, then run render_cpu.py on the DXC disassembly. The interpreter intentionally supports only the emitted operations used by this fixture; the rasterizer compares synthetic pixels, not the actual AMD driver.

@@ -28,7 +28,9 @@ static uint _4179;
 static bool _18858;
 
 ByteAddressBuffer _54 : register(t252, space1);
+#ifndef LARP_NO_RAY_TRACING
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
+#endif
 ByteAddressBuffer _62 : register(t255, space1);
 cbuffer _69_71 : register(b0, space0)
 {
@@ -2898,7 +2900,9 @@ void comp_main()
                         ShadowRaysHit _rhH = shadow_rays_miss(asfloat(_2899));
                         if (shows_structure(_rsH))
                         {
+#ifndef LARP_NO_RAY_TRACING
                             RaytracingAccelerationStructure _rsS = ResourceDescriptorHeap[_rsH];
+#endif
                             _rhH = shadow_rays_trace(_rsS, float3(asfloat(_2836), asfloat(_2837), asfloat(_2838)), _2878, float3(_2725, _2727, _2729), asfloat(_2899), _rpH, _74);
                         }
                         uint _8330 = asuint(_rhH.t); // t, else t max

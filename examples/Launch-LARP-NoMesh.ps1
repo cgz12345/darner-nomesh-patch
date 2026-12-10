@@ -25,6 +25,8 @@ param(
     [ValidateSet('auto', 'xbox', 'ps', 'keys')]
     [string]$Prompts = '',
     [string]$Resolution = '',
+    [ValidateSet('windowed', 'borderless')]
+    [string]$DisplayMode = '',
     [int]$StreamBudget = 0,
     [switch]$DebugDred,
     [switch]$Reconfigure
@@ -100,14 +102,14 @@ if (-not $resolvedGame) {
     if (-not $ShadowMode) {
         Write-Host ""
         Write-Host "Shadow quality preset:" -ForegroundColor Yellow
-        Write-Host "  [1] far  (Recommended: keeps near character/vehicle shadows, skips distant cascades for +25-30% FPS)"
-        Write-Host "  [2] 0    (Full stock shadows, slower)"
+        Write-Host "  [1] 0    (Full shadows, recommended for correct lighting)"
+        Write-Host "  [2] far  (Performance: skips distant cascades; may produce missing shadows)"
         Write-Host "  [3] 1    (Skip all shadow meshes, fastest)"
         $sChoice = (Read-Host "Choose 1/2/3 [default: 1]").Trim()
         $ShadowMode = switch ($sChoice) {
-            '2' { '0' }
+            '2' { 'far' }
             '3' { '1' }
-            default { 'far' }
+            default { '0' }
         }
     }
 
@@ -130,6 +132,7 @@ if (-not $resolvedGame) {
         shadowMode   = $ShadowMode
         resolution   = $Resolution
         streamBudget = $StreamBudget
+        displayMode  = $DisplayMode
         prompts      = $Prompts
         console      = $Console
     }
@@ -139,8 +142,9 @@ if (-not $resolvedGame) {
     Write-Host "(You can edit resolution/streamBudget anytime in that JSON file, or run with -Reconfigure.)" -ForegroundColor Gray
     Write-Host ""
 } else {
-    if (-not $ShadowMode) { $ShadowMode = if ($saved -and $saved.shadowMode) { [string]$saved.shadowMode } else { 'far' } }
+    if (-not $ShadowMode) { $ShadowMode = if ($saved -and $saved.shadowMode) { [string]$saved.shadowMode } else { '0' } }
     if (-not $Prompts)    { $Prompts    = if ($saved -and $saved.prompts)    { [string]$saved.prompts }    else { 'auto' } }
+    if (-not $DisplayMode -and $saved -and $saved.displayMode -in @('windowed', 'borderless')) { $DisplayMode = [string]$saved.displayMode }
     if (-not $Resolution -and $saved -and $saved.resolution) { $Resolution = [string]$saved.resolution }
     if ($StreamBudget -le 0 -and $saved -and $saved.streamBudget) { $StreamBudget = [int]$saved.streamBudget }
 }
@@ -167,11 +171,11 @@ if (Test-Path $fsrDir) { $env:LARP_FSR_PATH = $fsrDir }
 
 if ($Adapter) { $env:LARP_ADAPTER = $Adapter }
 if ($Resolution) { $env:LARP_RESOLUTION = $Resolution }
+if ($DisplayMode) { $env:LARP_DISPLAY_MODE = $DisplayMode }
 $env:LARP_MESH_EMULATION = '1'
 $env:LARP_NO_BARYCENTRICS = '1'
 $env:LARP_ALLOW_NO_RT = '1'
 $env:LARP_RT_MISS = '1'
-$env:LARP_SKIP_PIPELINES = 'f22a76fcb967ee59,b58eb3ca6ee46427,f607780aa8e502d0'
 $env:LARP_MESH_EMU_BATCH = '1'
 $env:LARP_AMBIENT_SPECULAR = '0.75,0.12'
 $env:LARP_SKIP_SHADOW_MESH = $ShadowMode
@@ -209,7 +213,7 @@ Write-Host "  Saves   : $dataDir"
 Write-Host "  Cache   : $cacheDir"
 Write-Host "  Log     : $logFile"
 Write-Host "  Shadows : $ShadowMode | Console: $Console | StreamBudget: $(if ($StreamBudget -gt 0) { "$StreamBudget MB" } else { 'auto' })"
-Write-Host "  Keys    : F10=Settings, F9=FPS Overlay, F7=First-Person"
+Write-Host "  Keys    : F10=Settings, F9=FPS Overlay, F7=First-Person; Alt+Enter=Fullscreen"
 Write-Host "============================================================" -ForegroundColor Cyan
 
 # Always record stderr/stdout to logs\ so crashes never leave an empty logs folder (#13)

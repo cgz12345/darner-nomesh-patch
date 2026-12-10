@@ -1,4 +1,4 @@
-name: D3D12 barrier scope reproduction
+name: D3D12 compatibility regression
 on:
   push:
     branches:
@@ -6,8 +6,10 @@ on:
     paths:
       - tests/d3d12-repro/**
       - .github/workflows/d3d12-barrier-scope.yml
-      - larp/crates/larp-gpu/src/barriers.rs
-      - larp/crates/larp-gpu/src/barriers/scope.rs
+      - larp/crates/larp-gpu/**
+      - larp/crates/larp-shader/**
+      - larp/shaders/replace/**
+      - larp/apps/larp/build.rs
       - patches/larp-nomesh-compat.patch
   workflow_dispatch:
 permissions:
@@ -51,6 +53,60 @@ jobs:
           }
           if ($failed) { exit 1 }
 
+  render:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install matching DirectX Agility SDK
+        shell: pwsh
+        run: nuget install Microsoft.Direct3D.D3D12 -Version 1.620.2 -OutputDirectory packages -NonInteractive
+      - name: Build reference and production vertex shaders
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter dxc.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dxc) { throw 'Windows SDK DXC unavailable' }
+          & $dxc.FullName -T ps_6_6 -E pixel -Fo pixel.dxil tests/d3d12-repro/render_compare.hlsl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc.FullName -T vs_6_6 -E reference_vs -Fo reference_vs.dxil tests/d3d12-repro/render_compare.hlsl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location larp
+          cargo run --locked -p larp-shader --example render_fixture -- ../pixel.dxil ../unpack_vs.dxil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo run --locked -p larp-shader --example render_fixture -- ../pixel.dxil ../unpack_vs_amd.dxil --amd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          & $dxc.FullName -dumpbin unpack_vs.dxil | Out-File -Encoding utf8 unpack_vs.ll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/d3d12-repro/render_cpu.py unpack_vs.ll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc.FullName -dumpbin unpack_vs_amd.dxil | Out-File -Encoding utf8 unpack_vs_amd.ll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/d3d12-repro/render_cpu.py unpack_vs_amd.ll --amd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Validate shadow passes without DXR
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter dxc.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dxc) { throw 'Windows SDK DXC unavailable' }
+          python tests/d3d12-repro/shadow_no_ray.py $dxc.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile and compare offscreen WARP images
+        shell: pwsh
+        run: |
+          $sdk = Resolve-Path packages/Microsoft.Direct3D.D3D12.1.620.2/build/native
+          New-Item -ItemType Directory -Force D3D12 | Out-Null
+          Copy-Item "$sdk/bin/x64/D3D12Core.dll", "$sdk/bin/x64/d3d12SDKLayers.dll" D3D12/
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC unavailable' }
+          $command = 'call "{0}\Common7\Tools\VsDevCmd.bat" -arch=x64 && cl /nologo /std:c++17 /EHsc /W4 /I"{1}\include" tests\d3d12-repro\render_compare.cpp /Fe:render_compare.exe /link d3d12.lib dxgi.lib' -f $vs,$sdk
+          cmd /d /c $command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\render_compare.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\render_compare.exe --amd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   larp:
     runs-on: windows-2025
     timeout-minutes: 25
@@ -61,13 +117,26 @@ jobs:
         shell: pwsh
         run: |
           cargo test --locked -p larp-gpu --lib 'barriers::'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'fsr::history::'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'shader_replace::tests::no_ray_variant'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'dlssfg::frame_inputs_reject'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'copyheaps::'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-shader --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-shader --test sources_completeness
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check unified patch against pinned upstream
         if: always()
         shell: pwsh
         run: |
           git init upstream
           git -C upstream remote add origin https://github.com/larpcity/larp.git
-          git -C upstream fetch --depth=1 origin 038c34ec15f6b2d7be508ca55ac2107bce38ffdd
+          git -C upstream fetch --depth=1 origin f2d29fea48a920b608c2e750d25ebfe06e0288c2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C upstream checkout --detach FETCH_HEAD
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -166,6 +166,7 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    no_ray: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -217,7 +218,7 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "no-ray", "no-ray/heap-2097152"] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -264,6 +265,14 @@ fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(hash, stage))
 }
 
+fn pick_rt_variant(file: &File, missed: bool) -> Option<&File> {
+    if missed && (!file.views.is_empty() || file.heap) {
+        file.no_ray.as_deref()
+    } else {
+        Some(file)
+    }
+}
+
 fn pick_heap_variant(file: &File) -> Option<&File> {
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
         return file.wide.as_deref();
@@ -273,7 +282,7 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(pick_heap_variant)
+    entry(hash, stage).and_then(|file| pick_rt_variant(file, larp_shader::emit::sites::missed())).and_then(pick_heap_variant)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -529,6 +538,22 @@ fn load_variant(path: &Path, base: &File, label: &str, refused: &mut u64) -> Opt
     }
 }
 
+fn load_no_ray(path: &Path, base: &File, refused: &mut u64) -> Option<File> {
+    let mut variant = load_variant(path, base, "no-ray", refused)?;
+    let container = Container::parse(&variant.bytes).ok()?;
+    let features = container.part(FourCC::SFI0)
+        .and_then(|part| <[u8; 8]>::try_from(part.data).ok())
+        .map(u64::from_le_bytes);
+    if features.is_none_or(|f| f & 0x10_0000 != 0) || variant.bindings.iter().any(|b| b.structure) {
+        *refused += 1;
+        tracing::warn!(file = %path.display(), "no-ray shader replacement still requires acceleration structures");
+        return None;
+    }
+    variant.views.clear();
+    variant.heap = false;
+    Some(variant)
+}
+
 fn compact(
     files: HashMap<(String, &'static str), File>,
 ) -> HashMap<(ReplacementHash, &'static str), File> {
@@ -551,6 +576,12 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .file_name()
             .expect("loaded from the folder")
             .to_owned();
+        if matches!(fname.to_str(), Some("07c93bfb77fecebb.compute.dxil") | Some("002e93a6cc2aa355.compute.dxil") | Some("0e64f14fae060d04.compute.dxil") | Some("96ccb14ef981fd85.compute.dxil") | Some("dbdbf36298727135.compute.dxil") | Some("f22a76fcb967ee59.compute.dxil") | Some("b58eb3ca6ee46427.compute.dxil") | Some("f607780aa8e502d0.compute.dxil")) {
+            if let Some(mut no_ray) = load_no_ray(&dir.join("no-ray").join(&fname), file, refused) {
+                no_ray.wide = load_no_ray(&dir.join("no-ray").join("heap-2097152").join(&fname), file, refused).map(Box::new);
+                file.no_ray = Some(Box::new(no_ray));
+            }
+        }
         file.wide = load_variant(&dir.join("heap-2097152").join(&fname), file, "wide", refused).map(Box::new);
         if let Some(mut od) = load_variant(&dir.join("nvidia-od").join(&fname), file, "-Od", refused) {
             od.wide = load_variant(
@@ -775,6 +806,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        no_ray: None,
     };
     Ok(((hash, stage), file))
 }
@@ -991,8 +1023,11 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_heap_variant(base);
-    let od_variant = base.od.as_deref().and_then(pick_heap_variant);
+    let o3_variant = pick_rt_variant(base, larp_shader::emit::sites::missed()).and_then(pick_heap_variant);
+    if o3_variant.is_none() && larp_shader::emit::sites::missed() && (!base.views.is_empty() || base.heap) {
+        tracing::info!(hash, stage, "shader replacement passed over: matching no-ray variant unavailable, using translator clean misses");
+    }
+    let od_variant = base.od.as_deref().and_then(|file| pick_rt_variant(file, larp_shader::emit::sites::missed())).and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
     let file = if stage == "compute" && hash == "191ecaed66eea3b1" {
         let (ver, blackwell) = initialized_nvidia_shadow_info(crate::host::host_cell(), |h| {
@@ -1293,6 +1328,31 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
+
+    #[test]
+    fn no_ray_variant_is_only_selected_for_clean_miss_hosts() {
+        use super::{File, pick_rt_variant};
+        let make = |heap| File {
+            path: std::path::PathBuf::new(),
+            bytes: vec![],
+            digest_set: false,
+            bindings: vec![],
+            views: vec![],
+            heap,
+            interface: None,
+            wide: None,
+            od: None,
+            no_ray: None,
+        };
+        let mut base = make(true);
+        assert!(std::ptr::eq(pick_rt_variant(&base, false).unwrap(), &base));
+        assert!(pick_rt_variant(&base, true).is_none());
+        base.no_ray = Some(Box::new(make(false)));
+        assert!(std::ptr::eq(pick_rt_variant(&base, true).unwrap(), base.no_ray.as_deref().unwrap()));
+        assert!(std::ptr::eq(pick_rt_variant(&base, false).unwrap(), &base));
+        let plain = make(false);
+        assert!(std::ptr::eq(pick_rt_variant(&plain, true).unwrap(), &plain));
+    }
 
     #[test]
     fn replacement_folder_is_looked_for_beside_the_exe_then_in_both_build_tree_layouts() {

@@ -36,6 +36,9 @@ use windows::core::Interface;
 use crate::ffx::{self, Header};
 use crate::object::This;
 
+mod history;
+use history::History;
+
 /// `ffxCreateContextDescUpscale`.
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -180,6 +183,7 @@ struct Runtime {
     library: ffx::Library,
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
+    history: Mutex<History>,
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -324,7 +328,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context), history: Mutex::new(History::default()) })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -406,6 +410,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
     let mut code = ffx::ERROR;
     let mut ran = false;
+    let mut temporal_reset = title.reset != 0;
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
@@ -451,9 +456,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 }
             }
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+            let mut history = runtime.history.lock().unwrap_or_else(|e| e.into_inner());
+            temporal_reset = history.reset(title.render, title.upscale, temporal_reset);
+            d.reset = u8::from(temporal_reset);
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
-            result = Some(unsafe { (api.dispatch)(&mut *context, &d.header) });
+            let dispatched = unsafe { (api.dispatch)(&mut *context, &d.header) };
+            history.record(title.render, title.upscale, dispatched == ffx::OK);
+            result = Some(dispatched);
         } else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -468,12 +478,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in &moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
-        let Some(result) = result else { return };
+        let Some(result) = result else {
+            runtime.history.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+            crate::dlssfg::missing(title_list);
+            return;
+        };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
+            crate::dlssfg::missing(title_list);
             once_failed("dispatching", result);
             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
@@ -492,7 +507,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 upscale: title.upscale,
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
-                reset: title.reset != 0,
+                reset: temporal_reset,
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
@@ -503,6 +518,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
+        runtime.history.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+        crate::dlssfg::missing(title_list);
         SKIPPED.fetch_add(1, Relaxed);
     }
     code

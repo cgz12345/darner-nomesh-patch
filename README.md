@@ -62,8 +62,9 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
 
 ### Step 2: Launch the Game (Just Double-Click!)
 1. Double-click **`Play-LARP-NoMesh.cmd`** inside `D:\larp-nomesh\`.
-2. On first run, **drag and drop your game folder** (or `game_scarlett_master.exe`) into the terminal window and press **Enter**, then choose your shadow preset and 6 GB VRAM option if applicable.
+2. On first run, **drag and drop your game folder** (or `game_scarlett_master.exe`) into the terminal window and press **Enter**, then choose your shadow preset and 6 GB VRAM option if applicable. Full shadows are recommended for correct lighting.
    - Your settings are saved in `larp-nomesh-config.json` — next time, just double-click `Play-LARP-NoMesh.cmd` to launch directly! (Delete `larp-nomesh-config.json` to run setup again.)
+   - For a source build or updated executable, copy the entire matching `target/shader-replace/` tree, including `no-ray/`, `heap-2097152/` and other sidecars.
    - Persistent `data\`, `cache\`, and `logs\` folders are created automatically beside `larp.exe`.
 
 <details>
@@ -75,6 +76,9 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
 
 # Capture a DRED + D3D12 Debug log (saved automatically to logs\dred-*.log)
 .\Launch-LARP-NoMesh.ps1 -DebugDred
+
+# Borderless fullscreen (Alt+Enter toggles in-game)
+.\Launch-LARP-NoMesh.ps1 -DisplayMode borderless
 
 # Re-run first-time setup wizard
 .\Launch-LARP-NoMesh.ps1 -Reconfigure
@@ -127,7 +131,7 @@ I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. Earlier rele
   2. **`LARP_NO_LIVE_QUADS=all`**: exits discarded pixels at the `discard` instead of keeping dead lanes live across 2×2 quads (`amdxc64.dll` pixel shader hang fix).
 - Because remote blind-debugging without the hardware is slow, **if you own an RDNA 1 (or Pascal) GPU, please test `v0.3.1+` and report back (or debug locally with AI and open a Pull Request)!**
 
-- **If you want to debug & contribute a fix**: Clone upstream LARP `038c34e`, apply `patches/larp-nomesh-compat.patch`, reproduce with `LARP_D3D12_DEBUG=1` + `LARP_D3D12_DRED=1`, iterate locally (with AI if helpful), export the updated patch (`git diff --binary 038c34e..HEAD`), and open a **PR**.
+- **If you want to debug & contribute a fix**: Clone upstream LARP `f2d29fe`, apply `patches/larp-nomesh-compat.patch`, reproduce with `LARP_D3D12_DEBUG=1` + `LARP_D3D12_DRED=1`, iterate locally (with AI if helpful), export the updated patch (`git diff --binary f2d29fe..HEAD`), and open a **PR**.
 - **If you just want to share a test result** (both working runs and crashes help!): Reply to the matching issue or open a new one with your GPU model, driver version, Windows version, release tag, how far you got, and a DRED + Debug Layer log (with personal paths removed):
   ```powershell
   $env:LARP_D3D12_DEBUG = '1'
@@ -143,13 +147,13 @@ I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. Earlier rele
 larp-nomesh-patch/
   ├── README.md                              # This guide
   ├── AGENTS.md                              # AI assistant guide (Antigravity / Claude Code / Codex / Cursor)
-  ├── larp/                                  # Full patched LARP source tree (based on 038c34e, ready to cargo build!)
+  ├── larp/                                  # Full patched LARP source tree (based on f2d29fe, ready to cargo build!)
   ├── apply.ps1                              # Optional: applies patch to a separate upstream LARP clone
   ├── examples/
   │     ├── Play-LARP-NoMesh.cmd           # Double-click launcher (drag & drop first-time setup)
   │     └── Launch-LARP-NoMesh.ps1         # Auto-configured PowerShell launcher (+ -DebugDred)
   └── patches/
-        ├── larp-nomesh-compat.patch         # Unified diff against upstream LARP 038c34e
+        ├── larp-nomesh-compat.patch         # Unified diff against upstream LARP f2d29fe
         └── legacy/
               └── darner-nomesh-compat.patch # Archived legacy Darner patch (c8258f9)
 ```
@@ -158,7 +162,7 @@ larp-nomesh-patch/
 
 ## Build From Source (For Developers / AI Agents)
 
-This repository now includes the **full patched LARP source tree** under [`larp/`](larp/) (based on upstream `038c34ec15f6b2d7be508ca55ac2107bce38ffdd`), so you can clone, edit, build, and open PRs directly without fetching from a separate remote:
+This repository now includes the **full patched LARP source tree** under [`larp/`](larp/) (based on upstream `f2d29fea48a920b608c2e750d25ebfe06e0288c2`), so you can clone, edit, build, and open PRs directly without fetching from a separate remote:
 
 ```powershell
 # 1. Clone this repository
@@ -174,13 +178,13 @@ cargo build --release -p larp
 
 | Patch File | Upstream Repository | Exact Base Commit | Status |
 | --- | --- | --- | --- |
-| `patches/larp-nomesh-compat.patch` | `https://git.gtahub.st/gamingwithhomie69/larp.git` | `038c34ec15f6b2d7be508ca55ac2107bce38ffdd` | **Active** |
+| `patches/larp-nomesh-compat.patch` | `https://git.gtahub.st/gamingwithhomie69/larp.git` | `f2d29fea48a920b608c2e750d25ebfe06e0288c2` | **Active** |
 | `patches/legacy/darner-nomesh-compat.patch` | `https://git.gtahub.st/TrustNo1/Darner.git` | `c8258f95569c10fe75b5bfb785d3865b5deeefd9` | Legacy |
 
 ```powershell
 git clone https://git.gtahub.st/gamingwithhomie69/larp.git larp-src
 Set-Location larp-src
-git checkout 038c34ec15f6b2d7be508ca55ac2107bce38ffdd
+git checkout f2d29fea48a920b608c2e750d25ebfe06e0288c2
 ..\larp-nomesh-patch\apply.ps1 -RepoDir . -Target larp
 cargo build --release -p larp
 ```

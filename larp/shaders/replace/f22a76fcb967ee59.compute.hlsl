@@ -177,6 +177,7 @@
 //   kind v52, the bit v54 (0), triangle pointer v31.
 
 #include "view_heap_layout.hlsli"
+#include "no_ray_query.hlsli"
 
 static uint _587;
 
@@ -188,11 +189,11 @@ cbuffer _42_44 : register(b0, space0)
 };
 
 // The host top level of structure view 0 (table at root parameter 1, dword 8; sites 1, 3).
-uniform RaytracingAccelerationStructure _36 : register(t248, space1);
+LARP_RAY_SCENE(_36, t248);
 // The host top level of structure view 1 (table at root parameter 1, dword 24; site 2).
-uniform RaytracingAccelerationStructure _37 : register(t249, space1);
+LARP_RAY_SCENE(_37, t249);
 // The host top level of structure view 2 (table at root parameter 1, dword 48; sites 4, 5).
-uniform RaytracingAccelerationStructure _38 : register(t250, space1);
+LARP_RAY_SCENE(_38, t250);
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
 Buffer<float4> heap_Buffer_float4(uint i) { Buffer<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -209,11 +210,11 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _48[512];
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1183;
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1492;
-static RayQuery<RAY_FLAG_CULL_BACK_FACING_TRIANGLES> _1618;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1984;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _2174;
+static LARP_RAY_QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) _1183;
+static LARP_RAY_QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) _1492;
+static LARP_RAY_QUERY(RAY_FLAG_CULL_BACK_FACING_TRIANGLES) _1618;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) _1984;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) _2174;
 
 void comp_main()
 {

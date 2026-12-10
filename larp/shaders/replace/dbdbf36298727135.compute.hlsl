@@ -52,7 +52,9 @@ static uint _141;
 static bool _35296;
 
 ByteAddressBuffer table_lists : register(t252, space1);
+#ifndef LARP_NO_RAY_TRACING
 RaytracingAccelerationStructure scene0 : register(t248, space1); // structure view 0 (.views): the pass's fixed view
+#endif
 ByteAddressBuffer view_strides : register(t255, space1);
 cbuffer _67_69 : register(b0, space0)
 {
@@ -3372,7 +3374,9 @@ void comp_main()
                         ShadowRaysHit _rh1 = shadow_rays_miss(asfloat(_3328));
                         if (shows_structure(_rs1))
                         {
+#ifndef LARP_NO_RAY_TRACING
                             RaytracingAccelerationStructure _rs1S = ResourceDescriptorHeap[_rs1];
+#endif
                             _rh1 = shadow_rays_trace(_rs1S, float3(asfloat(_3261), asfloat(_3262), asfloat(_3263)), _3306, float3(_3107, _3101, _3103), asfloat(_3328), _rp1, _72);
                         }
                         uint _9473 = _rh1.kind;          // hit kind (v14): 0 at E, the commit's kind
@@ -7032,7 +7036,9 @@ void comp_main()
                                     uint _rs3 = asuint(asfloat(heap_ByteAddressBuffer(_19690).Load<uint>((min(((_19734 < _19699) ? _19701 : _19734), 2147483584u) >> 2u) * 4 + 0))) & 16777215u;
                                     if (shows_structure(_rs3))
                                     {
+#ifndef LARP_NO_RAY_TRACING
                                         RaytracingAccelerationStructure _rs3S = ResourceDescriptorHeap[_rs3];
+#endif
                                         _rh3 = shadow_rays_trace_at(_rs3S, float3(asfloat(_20789), asfloat(_20790), asfloat(_20791)), _20832, float3(_20608, _20610, _20612), asfloat(_20853), _rp3, _72, _17453, _20854);
                                     }
                                     _25514 = asuint(_rh3.t);          // t, else t max

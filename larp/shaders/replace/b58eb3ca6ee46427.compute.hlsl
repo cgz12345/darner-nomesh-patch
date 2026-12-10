@@ -185,6 +185,7 @@
 //   reads the candidate instance's +52, +60 and +48 and its triangle's +48.
 
 #include "view_heap_layout.hlsli"
+#include "no_ray_query.hlsli"
 
 static uint _491;
 
@@ -197,11 +198,11 @@ cbuffer _58_60 : register(b0, space0)
 };
 
 // The host top level of structure view 0 (table at root parameter 1, dword 32; sites 1, 4, 5).
-uniform RaytracingAccelerationStructure _48 : register(t248, space1);
+LARP_RAY_SCENE(_48, t248);
 // The host top level of structure view 1 (table at root parameter 1, dword 16; sites 2, 3, 6, 8).
-uniform RaytracingAccelerationStructure _49 : register(t249, space1);
+LARP_RAY_SCENE(_49, t249);
 // The host top level of structure view 2 (table at root parameter 1, dword 48; site 7).
-uniform RaytracingAccelerationStructure _54 : register(t250, space1);
+LARP_RAY_SCENE(_54, t250);
 SamplerState _63 : register(s0, space0);
 
 // The views the code takes from the view heap by index, typed as the translation's handles.
@@ -222,14 +223,14 @@ struct SPIRV_Cross_Input
 };
 
 groupshared uint _67[512];
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1058;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1198;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _1845;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _2284;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _2912;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _3431;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _3569;
-static RayQuery<RAY_FLAG_FORCE_NON_OPAQUE> _5707;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) _1058;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) _1198;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) _1845;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) _2284;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) _2912;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) _3431;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) _3569;
+static LARP_RAY_QUERY(RAY_FLAG_FORCE_NON_OPAQUE) _5707;
 
 uint spvTextureSize(Texture1D<float4> Tex, uint Level, out uint Param)
 {

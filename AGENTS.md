@@ -5,7 +5,7 @@ This repository (`cgz12345/larp-nomesh-patch`) is **100% AI-built** and designed
 ## 1. Repository Layout & Upstream Base
 
 - **Full patched source**: `larp/` (ready to edit, test, and `cargo build --release -p larp` directly!)
-- **Unified patch (optional)**: `patches/larp-nomesh-compat.patch` (diff against upstream LARP `038c34ec15f6b2d7be508ca55ac2107bce38ffdd`)
+- **Unified patch (optional)**: `patches/larp-nomesh-compat.patch` (diff against upstream LARP `f2d29fea48a920b608c2e750d25ebfe06e0288c2`)
 - **Apply helper**: `.\apply.ps1 -RepoDir "<path-to-larp-src>" -Target larp`
 - **Player launchers**: `examples/Play-LARP-NoMesh.cmd` + `examples/Launch-LARP-NoMesh.ps1`
 
@@ -32,7 +32,7 @@ This repository (`cgz12345/larp-nomesh-patch`) is **100% AI-built** and designed
 4. **Always verify D3D12 changes with Debug Layer**:
    - Run `LARP_D3D12_DEBUG=1 cargo test -p larp-gpu --lib v100_mesh_emu_full_e2e_test` (and `ambient::tests`, `sparse_tile_mappings`, `cargo test -p larp-shader --lib`).
 5. **Preserve line endings when exporting `.patch` files**:
-   - Always export with `git diff --binary --output=patches/larp-nomesh-compat.patch 038c34ec15f6b2d7be508ca55ac2107bce38ffdd..HEAD` and verify with `git apply --check` on a clean `038c34e` worktree.
+   - Always export with `git diff --binary --output=patches/larp-nomesh-compat.patch f2d29fea48a920b608c2e750d25ebfe06e0288c2..HEAD` and verify with `git apply --check` on a clean `f2d29fe` worktree.
 
 ## 4. Debugging a GPU Crash (`0x887A0006` / `DEVICE_HUNG`)
 
