@@ -1,5 +1,8 @@
 #include <windows.h>
 #include <d3d12.h>
+#include <d3dcompiler.h>
+#include <algorithm>
+#include <random>
 #include <d3d12sdklayers.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -74,6 +77,121 @@ static std::array<UINT, 56> packed(UINT frame) {
     }
     return data;
 }
+static int compact_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
+    const auto source = read("compact.hlsl");
+    ComPtr<ID3DBlob> code, errors, sig;
+    HRESULT compiled = D3DCompile(source.data(), source.size(), "compact", nullptr, nullptr,
+                                  "main", "cs_5_1", 0, 0, &code, &errors);
+    if (errors) std::fprintf(stderr, "%s", static_cast<const char*>(errors->GetBufferPointer()));
+    check(compiled, "production compaction cs_5_1");
+    D3D12_ROOT_PARAMETER params[3]{};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants = {0, 0, 4};
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[1].Descriptor = {0, 0};
+    params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[2].Descriptor = {0, 0};
+    D3D12_ROOT_SIGNATURE_DESC rs{3, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &errors), "compact root");
+    ComPtr<ID3D12RootSignature> root;
+    check(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&root)), "compact signature");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = root.Get();
+    desc.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+    ComPtr<ID3D12PipelineState> pso;
+    check(dev->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pso)), "compact PSO");
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    ComPtr<ID3D12CommandQueue> queue;
+    check(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)), "compact queue");
+    ComPtr<ID3D12Fence> fence;
+    check(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "compact fence");
+    HANDLE event = CreateEvent(nullptr, FALSE, FALSE, nullptr);
+    if (!event) throw std::runtime_error("CreateEvent");
+    std::mt19937 rng(128);
+    for (UINT test = 0; test < 12; ++test) {
+        const UINT total = test == 0 ? 1 : test == 1 ? 127 : test == 2 ? 128 : test == 3 ? 129 : test == 4 ? 391 : test == 11 ? 128 : 257;
+        const UINT limit = test == 11 ? 17 : total * 3;
+        const UINT capacity = limit / 3 * 3;
+        const UINT max_prims = 17, group_words = 23;
+        std::vector<UINT> mesh(((total + max_prims - 1) / max_prims) * group_words, 0x80000000u);
+        std::vector<UINT> expected;
+        for (UINT i = 0; i < total; ++i) {
+            bool live = test == 0 || test == 2 || test == 11 || (test != 1 && rng() % 100 < test * 9);
+            if (live) {
+                mesh[(i / max_prims) * group_words + i % max_prims] = 0u;
+                expected.push_back(i);
+            }
+        }
+        if (expected.size() * 3 > capacity) expected.resize(capacity / 3);
+        std::vector<UINT> initial(8 + limit, 0xcdcdcdcdu);
+        initial[0] = 0; initial[1] = 1; initial[2] = initial[3] = initial[4] = 0; initial[5] = total;
+        const UINT64 bytes = initial.size() * sizeof(UINT);
+        auto input = make(dev, D3D12_HEAP_TYPE_UPLOAD, buffer(mesh.size() * sizeof(UINT)), D3D12_RESOURCE_STATE_GENERIC_READ);
+        auto upload = make(dev, D3D12_HEAP_TYPE_UPLOAD, buffer(bytes), D3D12_RESOURCE_STATE_GENERIC_READ);
+        auto storage = buffer(bytes);
+        storage.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        auto output = make(dev, D3D12_HEAP_TYPE_DEFAULT, storage, D3D12_RESOURCE_STATE_COPY_DEST);
+        auto readback = make(dev, D3D12_HEAP_TYPE_READBACK, buffer(bytes), D3D12_RESOURCE_STATE_COPY_DEST);
+        void* data = nullptr;
+        check(input->Map(0, nullptr, &data), "mesh map");
+        std::memcpy(data, mesh.data(), mesh.size() * sizeof(UINT)); input->Unmap(0, nullptr);
+        check(upload->Map(0, nullptr, &data), "compact upload map");
+        std::memcpy(data, initial.data(), static_cast<size_t>(bytes)); upload->Unmap(0, nullptr);
+        ComPtr<ID3D12CommandAllocator> alloc;
+        check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)), "compact alloc");
+        ComPtr<ID3D12GraphicsCommandList> list;
+        check(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), pso.Get(), IID_PPV_ARGS(&list)), "compact list");
+        auto transition = [&](D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {output.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+            list->ResourceBarrier(1, &barrier);
+        };
+        list->CopyBufferRegion(output.Get(), 0, upload.Get(), 0, bytes);
+        transition(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const UINT constants[4] = {max_prims, group_words * 4, limit, 0};
+        list->SetComputeRootSignature(root.Get());
+        list->SetComputeRoot32BitConstants(0, 4, constants, 0);
+        list->SetComputeRootShaderResourceView(1, input->GetGPUVirtualAddress());
+        list->SetComputeRootUnorderedAccessView(2, output->GetGPUVirtualAddress());
+        list->Dispatch((total + 127) / 128, 1, 1);
+        transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyBufferRegion(readback.Get(), 0, output.Get(), 0, bytes);
+        check(list->Close(), "compact close");
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        check(queue->Signal(fence.Get(), test + 1), "compact signal");
+        check(fence->SetEventOnCompletion(test + 1, event), "compact completion");
+        if (WaitForSingleObject(event, 30000) != WAIT_OBJECT_0) throw std::runtime_error("compaction timeout");
+        check(readback->Map(0, nullptr, &data), "compact readback");
+        const UINT* result = static_cast<const UINT*>(data);
+        if (result[0] != expected.size() * 3 || result[1] != 1 || result[5] != total) throw std::runtime_error("compaction counter");
+        std::vector<UINT> actual;
+        for (UINT i = 0; i < result[0]; i += 3) {
+            const UINT* v = result + 8 + i;
+            if (v[0] % 3 || v[1] != v[0] + 1 || v[2] != v[0] + 2) throw std::runtime_error("compaction triangle");
+            actual.push_back(v[0] / 3);
+        }
+        for (UINT i = result[0]; i < limit; ++i) if (result[8 + i] != 0xcdcdcdcdu) throw std::runtime_error("compaction overwrite");
+        readback->Unmap(0, nullptr);
+        std::sort(actual.begin(), actual.end());
+        if (actual != expected) throw std::runtime_error("compaction output");
+        std::printf("WARP compaction case %u: %zu triangles match\n", test, actual.size());
+    }
+    CloseHandle(event);
+    for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
+        SIZE_T len = 0;
+        info->GetMessage(i, nullptr, &len);
+        std::vector<char> raw(len);
+        auto* msg = reinterpret_cast<D3D12_MESSAGE*>(raw.data());
+        check(info->GetMessage(i, msg, &len), "debug message");
+        if (msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR || msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+            std::fprintf(stderr, "%s\n", msg->pDescription);
+            return 1;
+        }
+    }
+    return 0;
+}
 int main(int argc, char** argv) {
     try {
         ComPtr<ID3D12Debug> debug;
@@ -87,6 +205,7 @@ int main(int argc, char** argv) {
         check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)), "WARP device");
         ComPtr<ID3D12InfoQueue> info;
         check(dev.As(&info), "info queue");
+        if (argc == 2 && std::strcmp(argv[1], "--compact") == 0) return compact_test(dev.Get(), info.Get());
         const bool scene = argc == 2 && (std::strcmp(argv[1], "--scene") == 0 || std::strcmp(argv[1], "--scene-amd") == 0);
         const bool guarded = argc == 2 && (std::strcmp(argv[1], "--amd") == 0 || std::strcmp(argv[1], "--scene-amd") == 0);
         if (scene) { W = 256; H = 192; }

@@ -195,40 +195,50 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
     let mut culled = s.m.cmp(e, pred::SLT, packed, zero_i);
     let mask = s.m.i32(0x1ff);
     let max_vertices = s.m.i32(emu.max_vertices);
-    let guard_pos = mesh_position_guard_enabled();
+    let guard_pos = mesh_position_guard_enabled()
+        .then(|| emu.vertex_outputs.iter().find(|o| o.kind == 3 && o.cols == 4))
+        .flatten();
+    let mut indices = Vec::with_capacity(3);
     for k in 0..3 {
         let shift = s.m.i32(k * 10);
         let bits = s.m.bin(e, Bin::LShr, packed, shift);
         let idx = s.m.bin(e, Bin::And, bits, mask);
         let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
         culled = s.m.bin(e, Bin::Or, culled, past);
-        if guard_pos {
-            if let Some(pos) = emu.vertex_outputs.iter().find(|o| o.kind == 3 && o.cols == 4) {
-                let last = s.m.i32(emu.max_vertices - 1);
-                let safe = s.m.select(e, past, last, idx);
-                let stride = s.m.i32(emu.vertex_stride_bytes());
-                let offset = s.m.i32(emu.vertex_offset_bytes() + pos.dword_offset * 4);
-                let rel = s.m.bin(e, Bin::Mul, safe, stride);
-                let base = s.m.bin(e, Bin::Add, group_base, rel);
-                let addr = s.m.bin(e, Bin::Add, base, offset);
-                let mask4 = s.m.i8(15);
-                let align4 = s.m.i32(4);
-                let load = s.op(e, "rawBufferLoad.i32", Attr::ReadOnly, int_ret, 139,
-                    &[buf, addr, undef_i32, mask4, align4]);
-                let exp_mask = s.m.i32(0x7f80_0000);
-                for channel in 0..4 {
-                    let bits = s.m.extract(e, load, channel);
-                    let exp = s.m.bin(e, Bin::And, bits, exp_mask);
-                    let bad = s.m.cmp(e, pred::EQ, exp, exp_mask);
-                    culled = s.m.bin(e, Bin::Or, culled, bad);
-                }
-            }
-        }
+        indices.push(idx);
     }
 
+    let guard_bb = guard_pos.map(|_| s.m.new_block());
     let cull_bb = s.m.new_block();
     let draw_bb = s.m.new_block();
-    s.m.terminate(e, Term::CondBr(culled, cull_bb, draw_bb));
+    if let (Some(pos), Some(guard_bb)) = (guard_pos, guard_bb) {
+        s.m.terminate(e, Term::CondBr(culled, cull_bb, guard_bb));
+        let mut bad_position = None;
+        let stride = s.m.i32(emu.vertex_stride_bytes());
+        let offset = s.m.i32(emu.vertex_offset_bytes() + pos.dword_offset * 4);
+        let mask4 = s.m.i8(15);
+        let align4 = s.m.i32(4);
+        let exp_mask = s.m.i32(0x7f80_0000);
+        for idx in indices {
+            let rel = s.m.bin(guard_bb, Bin::Mul, idx, stride);
+            let base = s.m.bin(guard_bb, Bin::Add, group_base, rel);
+            let addr = s.m.bin(guard_bb, Bin::Add, base, offset);
+            let load = s.op(guard_bb, "rawBufferLoad.i32", Attr::ReadOnly, int_ret, 139,
+                &[buf, addr, undef_i32, mask4, align4]);
+            for channel in 0..4 {
+                let bits = s.m.extract(guard_bb, load, channel);
+                let exp = s.m.bin(guard_bb, Bin::And, bits, exp_mask);
+                let bad = s.m.cmp(guard_bb, pred::EQ, exp, exp_mask);
+                bad_position = Some(match bad_position {
+                    Some(prev) => s.m.bin(guard_bb, Bin::Or, prev, bad),
+                    None => bad,
+                });
+            }
+        }
+        s.m.terminate(guard_bb, Term::CondBr(bad_position.unwrap(), cull_bb, draw_bb));
+    } else {
+        s.m.terminate(e, Term::CondBr(culled, cull_bb, draw_bb));
+    }
 
     // Culled primitive: write a finite, identical off-screen degenerate position
     // (-2, -2, -2, 1) to SV_Position so every corner lies strictly outside the

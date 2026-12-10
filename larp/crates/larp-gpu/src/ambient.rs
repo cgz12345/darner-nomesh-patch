@@ -721,6 +721,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         }
         open = max(saturate(1.0 - strength * 2.0 * sum / N), 0.55);
     }
+    open = isnan(open) || isinf(open) ? 1.0 : saturate(open);
     float3 found;
     if (constant > 0.0) {
         found = float3(1.0, 0.98, 0.94) * constant * open;
@@ -750,22 +751,25 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
-    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
+    float3 room = cells[CELLS].rgb;
+    room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
+    found = lerp(found, room, MEAN_SHARE) * level * open;
     // Indoor dark-scene safety floor: when no direct light/sun is visible on screen
     // (e.g., interior cutscene close-ups), screen-space radiance decays toward 0.
     // Keep a gentle room-tinted GI floor (modulated by depth AO `open`) so faces
     // and rooms never collapse to pitch black, while bright outdoors (found >> 1.0)
     // stays completely untouched.
     float3 floor_tint = float3(1.0, 0.96, 0.92);
-    float room_luma = dot(cells[CELLS].rgb, LUMA);
+    float room_luma = dot(room, LUMA);
+    room_luma = isnan(room_luma) || isinf(room_luma) ? 0.0 : room_luma;
     if (room_luma > 1e-4) {
-        float3 room_chroma = clamp(cells[CELLS].rgb / room_luma, 0.65, 1.45);
+        float3 room_chroma = clamp(room / room_luma, 0.65, 1.45);
         floor_tint = lerp(floor_tint, room_chroma, 0.35);
     }
     // Minimal non-RT dark-cutscene safety floor: scales proportionally with
     // `room_luma` (capped at `FLOOR`, default 0.15) with a tiny 0.02 minimum so
     // pitch-black non-RT interior cutscenes never collapse to 0.0, while daytime,
-    // indoor, and night lighting stay faithful to the original game's auto-exposure.
+    // indoor, and night lighting retain their scene-dependent variation.
     float adaptive_floor = (FLOOR > 0.0)
         ? min(FLOOR, max(min(FLOOR, 0.02), room_luma * 0.25))
         : 0.0;
@@ -838,7 +842,7 @@ const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 /// dheerajc8073's fork commit 23e8243c3, where it was unconditional.
 /// Minimum indirect GI floor for non-RT dark cutscenes (`LARP_AMBIENT_FLOOR`;
 /// defaults to 0.15 when ray tracing is off, scaled by scene luminance so
-/// daytime/night lighting and auto-exposure stay faithful to stock).
+/// the floor varies with the estimated scene luminance).
 fn floor_level() -> f32 {
     static FLOOR: OnceLock<f32> = OnceLock::new();
     *FLOOR.get_or_init(|| {

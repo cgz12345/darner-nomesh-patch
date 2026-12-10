@@ -9,7 +9,7 @@ def f32(x):
     return struct.unpack("<f", struct.pack("<f", x))[0]
 
 
-def execute(ir, buffer, vertex_id):
+def execute(ir, buffer, vertex_id, reads=None):
     blocks = {"0": []}
     current = blocks["0"]
     for raw in ir.splitlines():
@@ -49,6 +49,8 @@ def execute(ir, buffer, vertex_id):
                     elif op.startswith("rawBufferLoad."):
                         _, _, offset, _, mask, alignment = args
                         assert offset % alignment == 0
+                        if reads is not None:
+                            reads.append((offset, mask))
                         fmt = "<f" if op.endswith("f32") else "<I"
                         result = [struct.unpack_from(fmt, buffer, offset + i * 4)[0] if mask & (1 << i) else None for i in range(4)]
                     elif op.startswith("storeOutput."):
@@ -151,7 +153,11 @@ def main():
             struct.pack_into("<I", packed, 112 + 8 + 64 + 12, 0x7f800000)
             bad_vertex = ((-2., -2., -2., 1.), (0., 0., 0.), 0., 0)
             reference = [bad_vertex] * 12
-        actual = [decode(execute(ir, packed, i)) for i in range(12)]
+        reads = [[] for _ in range(12)]
+        actual = [decode(execute(ir, packed, i, reads[i])) for i in range(12)]
+        if guarded:
+            for i in (3, 4, 5, 9, 10, 11):
+                assert len(reads[i]) == 1, (i, reads[i])
         assert actual == reference, (frame, actual, reference)
         a, b = raster(actual), raster(reference)
         lit = sum(p[3] > 0 for p in b)

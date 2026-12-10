@@ -1121,7 +1121,7 @@ cbuffer CompactArgs : register(b0) {
 ByteAddressBuffer mesh_out   : register(t0);
 RWByteAddressBuffer out_comp : register(u0);
 
-groupshared uint sh_scan[128];
+groupshared uint sh_bits[4];
 groupshared uint sh_base;
 
 [numthreads(128, 1, 1)]
@@ -1136,17 +1136,18 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
         int packed = asint(mesh_out.Load(g * group_bytes + p * 4u));
         active = (packed >= 0) ? 1u : 0u;
     }
-    sh_scan[tid] = active;
+    if (tid < 4u) sh_bits[tid] = 0u;
     GroupMemoryBarrierWithGroupSync();
-    [unroll]
-    for (uint offset = 1u; offset < 128u; offset <<= 1) {
-        uint add_val = (tid >= offset) ? sh_scan[tid - offset] : 0u;
-        GroupMemoryBarrierWithGroupSync();
-        sh_scan[tid] += add_val;
-        GroupMemoryBarrierWithGroupSync();
+    uint word = tid >> 5u;
+    uint bit = 1u << (tid & 31u);
+    if (active != 0u) {
+        uint ignored;
+        InterlockedOr(sh_bits[word], bit, ignored);
     }
-    if (tid == 127u) {
-        uint total = sh_scan[127];
+    GroupMemoryBarrierWithGroupSync();
+    if (tid == 0u) {
+        uint total = countbits(sh_bits[0]) + countbits(sh_bits[1])
+                   + countbits(sh_bits[2]) + countbits(sh_bits[3]);
         sh_base = 0u;
         if (total > 0u) {
             out_comp.InterlockedAdd(0, total * 3u, sh_base);
@@ -1158,7 +1159,11 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     if (active != 0u) {
-        uint local_off = sh_scan[tid] - 1u;
+        uint local_off = countbits(sh_bits[word] & (bit - 1u));
+        [unroll]
+        for (uint i = 0u; i < 3u; ++i) {
+            if (i < word) local_off += countbits(sh_bits[i]);
+        }
         uint dst = sh_base + local_off * 3u;
         if (dst + 3u <= limit) {
             uint v0 = tri * 3u;

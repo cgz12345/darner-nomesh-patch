@@ -114,6 +114,9 @@ jobs:
           if (-not $dxc) { throw 'Windows SDK DXC unavailable' }
           python tests/d3d12-repro/shadow_no_ray.py $dxc.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify compact prefix ranks
+        shell: pwsh
+        run: python tests/d3d12-repro/compact_source.py
       - name: Compile and compare offscreen WARP images
         shell: pwsh
         run: |
@@ -122,8 +125,10 @@ jobs:
           Copy-Item "$sdk/bin/x64/D3D12Core.dll", "$sdk/bin/x64/d3d12SDKLayers.dll" D3D12/
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           if (-not $vs) { throw 'MSVC unavailable' }
-          $command = 'call "{0}\Common7\Tools\VsDevCmd.bat" -arch=x64 && cl /nologo /std:c++17 /EHsc /W4 /I"{1}\include" tests\d3d12-repro\render_compare.cpp /Fe:render_compare.exe /link d3d12.lib dxgi.lib' -f $vs,$sdk
+          $command = 'call "{0}\Common7\Tools\VsDevCmd.bat" -arch=x64 && cl /nologo /std:c++17 /EHsc /W4 /I"{1}\include" tests\d3d12-repro\render_compare.cpp /Fe:render_compare.exe /link d3d12.lib dxgi.lib d3dcompiler.lib' -f $vs,$sdk
           cmd /d /c $command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\render_compare.exe --compact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\render_compare.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -161,6 +166,8 @@ jobs:
           cargo test --locked -p larp-gpu --lib 'dlssfg::frame_inputs_reject'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'copyheaps::'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib ambient::tests::the_passes_compile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-shader --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -558,7 +558,7 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
 /// alpha-tested surface can differ.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NoLiveQuads {
-    /// Not set, or not readable: every such program on an AMD host under Windows, none on another
+    /// Not set, or not readable: the known failing programs on an AMD host under Windows, none on another
     /// (nor under Wine, [`live_quads_host`]).
     ByHost,
     /// `0`, `off`, `none`, `false`, `no`.
@@ -572,6 +572,13 @@ enum NoLiveQuads {
 /// The words for every program and for none, as `LARP_NO_LIVE_QUADS` takes them (case aside).
 const NO_LIVE_QUADS_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
 const NO_LIVE_QUADS_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
+const AMD_NO_LIVE_QUADS: [u64; 5] = [
+    0x35df_f737_5942_8365,
+    0x43fc_2af1_f709_20f1,
+    0x59b1_ba49_4f18_c894,
+    0xb375_6505_5f2f_7d3b,
+    0xc10e_7d95_d826_6d2a,
+];
 
 #[cfg(test)]
 fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
@@ -624,7 +631,7 @@ impl NoLiveQuads {
     /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
     fn takes(&self, host_amd: bool, hash: u64) -> bool {
         match self {
-            NoLiveQuads::ByHost => host_amd,
+            NoLiveQuads::ByHost => host_amd && AMD_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
             NoLiveQuads::None => false,
             NoLiveQuads::All => true,
             NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -635,7 +642,7 @@ impl NoLiveQuads {
     /// the hosts and runs it changes nothing for stay as they were.
     fn key(&self, host_amd: bool) -> Option<String> {
         match self {
-            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
+            NoLiveQuads::ByHost => host_amd.then(|| AMD_NO_LIVE_QUADS.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")),
             NoLiveQuads::None => None,
             NoLiveQuads::All => Some("all".to_owned()),
             NoLiveQuads::Named(named) => {
@@ -1606,18 +1613,22 @@ mod tests {
 
 #[cfg(test)]
 mod no_live_quads_tests {
-    use super::{NoLiveQuads, parse_no_live_quads, read_no_live_quads};
+    use super::{AMD_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads, read_no_live_quads};
 
     const A: u64 = 0xc10e_7d95_d826_6d2a;
     const B: u64 = 0x43fc_2af1_f709_20f1;
 
     #[test]
-    fn unset_takes_every_program_on_an_amd_host_and_none_on_another() {
+    fn unset_takes_known_programs_on_an_amd_host_and_none_on_another() {
         for unset in [None, Some(""), Some("  ")] {
             let asked = parse_no_live_quads(unset);
             assert_eq!(asked, NoLiveQuads::ByHost);
-            assert!(asked.takes(true, A));
-            assert!(!asked.takes(false, A));
+            for hash in AMD_NO_LIVE_QUADS {
+                assert!(asked.takes(true, hash));
+                assert!(!asked.takes(false, hash));
+            }
+            assert!(!asked.takes(true, A + 1));
+            assert!(!asked.takes(true, 0));
         }
     }
 
@@ -1694,12 +1705,15 @@ mod no_live_quads_tests {
         assert_eq!(key(None, false), None);
         assert_eq!(key(Some("0"), false), None);
         assert_eq!(key(Some("0"), true), None);
-        // An AMD host's default is `all`, and is keyed as `all` asked for is.
-        assert_eq!(key(None, true).as_deref(), Some("all"));
-        assert_eq!(key(Some("ALL"), false), key(None, true));
-        assert_eq!(key(Some("1"), true), key(None, true));
-        assert_eq!(key(Some("yes"), false), key(None, true));
-        assert_eq!(key(Some("all,c10e7d95d8266d2a"), false), key(None, true));
+        let defaults = "35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a";
+        assert_eq!(key(None, true).as_deref(), Some(defaults));
+        assert_eq!(key(Some(defaults), false), key(None, true));
+        let all = key(Some("all"), true);
+        assert_ne!(all, key(None, true));
+        assert_eq!(key(Some("ALL"), false), all);
+        assert_eq!(key(Some("1"), true), all);
+        assert_eq!(key(Some("yes"), false), all);
+        assert_eq!(key(Some("all,c10e7d95d8266d2a"), false), all);
         // A list is keyed by its programs, however it is written.
         let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
         assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));

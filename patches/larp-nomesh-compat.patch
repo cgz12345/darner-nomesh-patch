@@ -78,10 +78,10 @@ index 813e4cf..d284dfa 100644
                      }
 diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
 new file mode 100644
-index 0000000..4ac5352
+index 0000000..a88b497
 --- /dev/null
 +++ b/crates/larp-gpu/src/ambient.rs
-@@ -0,0 +1,1496 @@
+@@ -0,0 +1,1500 @@
 +#![allow(dead_code)]
 +//! A stand-in for the indirect light the title traces rays for.
 +//!
@@ -805,6 +805,7 @@ index 0000000..4ac5352
 +        }
 +        open = max(saturate(1.0 - strength * 2.0 * sum / N), 0.55);
 +    }
++    open = isnan(open) || isinf(open) ? 1.0 : saturate(open);
 +    float3 found;
 +    if (constant > 0.0) {
 +        found = float3(1.0, 0.98, 0.94) * constant * open;
@@ -834,22 +835,25 @@ index 0000000..4ac5352
 +    float3 all = float3(sr.w, sg.w, sb.w) / sum;
 +    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
 +    found = clamp(found, 0.2 * all, 2.5 * all);
-+    found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level * open;
++    float3 room = cells[CELLS].rgb;
++    room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
++    found = lerp(found, room, MEAN_SHARE) * level * open;
 +    // Indoor dark-scene safety floor: when no direct light/sun is visible on screen
 +    // (e.g., interior cutscene close-ups), screen-space radiance decays toward 0.
 +    // Keep a gentle room-tinted GI floor (modulated by depth AO `open`) so faces
 +    // and rooms never collapse to pitch black, while bright outdoors (found >> 1.0)
 +    // stays completely untouched.
 +    float3 floor_tint = float3(1.0, 0.96, 0.92);
-+    float room_luma = dot(cells[CELLS].rgb, LUMA);
++    float room_luma = dot(room, LUMA);
++    room_luma = isnan(room_luma) || isinf(room_luma) ? 0.0 : room_luma;
 +    if (room_luma > 1e-4) {
-+        float3 room_chroma = clamp(cells[CELLS].rgb / room_luma, 0.65, 1.45);
++        float3 room_chroma = clamp(room / room_luma, 0.65, 1.45);
 +        floor_tint = lerp(floor_tint, room_chroma, 0.35);
 +    }
 +    // Minimal non-RT dark-cutscene safety floor: scales proportionally with
 +    // `room_luma` (capped at `FLOOR`, default 0.15) with a tiny 0.02 minimum so
 +    // pitch-black non-RT interior cutscenes never collapse to 0.0, while daytime,
-+    // indoor, and night lighting stay faithful to the original game's auto-exposure.
++    // indoor, and night lighting retain their scene-dependent variation.
 +    float adaptive_floor = (FLOOR > 0.0)
 +        ? min(FLOOR, max(min(FLOOR, 0.02), room_luma * 0.25))
 +        : 0.0;
@@ -922,7 +926,7 @@ index 0000000..4ac5352
 +/// dheerajc8073's fork commit 23e8243c3, where it was unconditional.
 +/// Minimum indirect GI floor for non-RT dark cutscenes (`LARP_AMBIENT_FLOOR`;
 +/// defaults to 0.15 when ray tracing is off, scaled by scene luminance so
-+/// daytime/night lighting and auto-exposure stay faithful to stock).
++/// the floor varies with the estimated scene luminance).
 +fn floor_level() -> f32 {
 +    static FLOOR: OnceLock<f32> = OnceLock::new();
 +    *FLOOR.get_or_init(|| {
@@ -5061,10 +5065,10 @@ index 6c04ecd..4da3d90 100644
      /// named: its pages stay as shaders reach them.
 diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..f20d48d
+index 0000000..5734078
 --- /dev/null
 +++ b/crates/larp-gpu/src/mesh_emu.rs
-@@ -0,0 +1,2156 @@
+@@ -0,0 +1,2161 @@
 +﻿//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`larp_shader::emit::MeshEmu`).
 +//!
@@ -6188,7 +6192,7 @@ index 0000000..f20d48d
 +ByteAddressBuffer mesh_out   : register(t0);
 +RWByteAddressBuffer out_comp : register(u0);
 +
-+groupshared uint sh_scan[128];
++groupshared uint sh_bits[4];
 +groupshared uint sh_base;
 +
 +[numthreads(128, 1, 1)]
@@ -6203,17 +6207,18 @@ index 0000000..f20d48d
 +        int packed = asint(mesh_out.Load(g * group_bytes + p * 4u));
 +        active = (packed >= 0) ? 1u : 0u;
 +    }
-+    sh_scan[tid] = active;
++    if (tid < 4u) sh_bits[tid] = 0u;
 +    GroupMemoryBarrierWithGroupSync();
-+    [unroll]
-+    for (uint offset = 1u; offset < 128u; offset <<= 1) {
-+        uint add_val = (tid >= offset) ? sh_scan[tid - offset] : 0u;
-+        GroupMemoryBarrierWithGroupSync();
-+        sh_scan[tid] += add_val;
-+        GroupMemoryBarrierWithGroupSync();
++    uint word = tid >> 5u;
++    uint bit = 1u << (tid & 31u);
++    if (active != 0u) {
++        uint ignored;
++        InterlockedOr(sh_bits[word], bit, ignored);
 +    }
-+    if (tid == 127u) {
-+        uint total = sh_scan[127];
++    GroupMemoryBarrierWithGroupSync();
++    if (tid == 0u) {
++        uint total = countbits(sh_bits[0]) + countbits(sh_bits[1])
++                   + countbits(sh_bits[2]) + countbits(sh_bits[3]);
 +        sh_base = 0u;
 +        if (total > 0u) {
 +            out_comp.InterlockedAdd(0, total * 3u, sh_base);
@@ -6225,7 +6230,11 @@ index 0000000..f20d48d
 +    }
 +    GroupMemoryBarrierWithGroupSync();
 +    if (active != 0u) {
-+        uint local_off = sh_scan[tid] - 1u;
++        uint local_off = countbits(sh_bits[word] & (bit - 1u));
++        [unroll]
++        for (uint i = 0u; i < 3u; ++i) {
++            if (i < word) local_off += countbits(sh_bits[i]);
++        }
 +        uint dst = sh_base + local_off * 3u;
 +        if (dst + 3u <= limit) {
 +            uint v0 = tri * 3u;
@@ -10256,10 +10265,10 @@ index 7eeac45..2ee51d3 100644
                      }
 diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
 new file mode 100644
-index 0000000..c394601
+index 0000000..7519941
 --- /dev/null
 +++ b/crates/larp-shader/src/emit/mesh_emu.rs
-@@ -0,0 +1,701 @@
+@@ -0,0 +1,711 @@
 +//! Mesh shader emulation (`cs_6_6` + generated unpack `vs_6_6`) for SM 6.6
 +//! GPUs that lack hardware mesh shaders (`D3D12_MESH_SHADER_TIER_NOT_SUPPORTED`),
 +//! such as NVIDIA Volta (V100), Pascal (GTX 10xx), and AMD RDNA1 (RX 5000).
@@ -10457,40 +10466,50 @@ index 0000000..c394601
 +    let mut culled = s.m.cmp(e, pred::SLT, packed, zero_i);
 +    let mask = s.m.i32(0x1ff);
 +    let max_vertices = s.m.i32(emu.max_vertices);
-+    let guard_pos = mesh_position_guard_enabled();
++    let guard_pos = mesh_position_guard_enabled()
++        .then(|| emu.vertex_outputs.iter().find(|o| o.kind == 3 && o.cols == 4))
++        .flatten();
++    let mut indices = Vec::with_capacity(3);
 +    for k in 0..3 {
 +        let shift = s.m.i32(k * 10);
 +        let bits = s.m.bin(e, Bin::LShr, packed, shift);
 +        let idx = s.m.bin(e, Bin::And, bits, mask);
 +        let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
 +        culled = s.m.bin(e, Bin::Or, culled, past);
-+        if guard_pos {
-+            if let Some(pos) = emu.vertex_outputs.iter().find(|o| o.kind == 3 && o.cols == 4) {
-+                let last = s.m.i32(emu.max_vertices - 1);
-+                let safe = s.m.select(e, past, last, idx);
-+                let stride = s.m.i32(emu.vertex_stride_bytes());
-+                let offset = s.m.i32(emu.vertex_offset_bytes() + pos.dword_offset * 4);
-+                let rel = s.m.bin(e, Bin::Mul, safe, stride);
-+                let base = s.m.bin(e, Bin::Add, group_base, rel);
-+                let addr = s.m.bin(e, Bin::Add, base, offset);
-+                let mask4 = s.m.i8(15);
-+                let align4 = s.m.i32(4);
-+                let load = s.op(e, "rawBufferLoad.i32", Attr::ReadOnly, int_ret, 139,
-+                    &[buf, addr, undef_i32, mask4, align4]);
-+                let exp_mask = s.m.i32(0x7f80_0000);
-+                for channel in 0..4 {
-+                    let bits = s.m.extract(e, load, channel);
-+                    let exp = s.m.bin(e, Bin::And, bits, exp_mask);
-+                    let bad = s.m.cmp(e, pred::EQ, exp, exp_mask);
-+                    culled = s.m.bin(e, Bin::Or, culled, bad);
-+                }
-+            }
-+        }
++        indices.push(idx);
 +    }
 +
++    let guard_bb = guard_pos.map(|_| s.m.new_block());
 +    let cull_bb = s.m.new_block();
 +    let draw_bb = s.m.new_block();
-+    s.m.terminate(e, Term::CondBr(culled, cull_bb, draw_bb));
++    if let (Some(pos), Some(guard_bb)) = (guard_pos, guard_bb) {
++        s.m.terminate(e, Term::CondBr(culled, cull_bb, guard_bb));
++        let mut bad_position = None;
++        let stride = s.m.i32(emu.vertex_stride_bytes());
++        let offset = s.m.i32(emu.vertex_offset_bytes() + pos.dword_offset * 4);
++        let mask4 = s.m.i8(15);
++        let align4 = s.m.i32(4);
++        let exp_mask = s.m.i32(0x7f80_0000);
++        for idx in indices {
++            let rel = s.m.bin(guard_bb, Bin::Mul, idx, stride);
++            let base = s.m.bin(guard_bb, Bin::Add, group_base, rel);
++            let addr = s.m.bin(guard_bb, Bin::Add, base, offset);
++            let load = s.op(guard_bb, "rawBufferLoad.i32", Attr::ReadOnly, int_ret, 139,
++                &[buf, addr, undef_i32, mask4, align4]);
++            for channel in 0..4 {
++                let bits = s.m.extract(guard_bb, load, channel);
++                let exp = s.m.bin(guard_bb, Bin::And, bits, exp_mask);
++                let bad = s.m.cmp(guard_bb, pred::EQ, exp, exp_mask);
++                bad_position = Some(match bad_position {
++                    Some(prev) => s.m.bin(guard_bb, Bin::Or, prev, bad),
++                    None => bad,
++                });
++            }
++        }
++        s.m.terminate(guard_bb, Term::CondBr(bad_position.unwrap(), cull_bb, draw_bb));
++    } else {
++        s.m.terminate(e, Term::CondBr(culled, cull_bb, draw_bb));
++    }
 +
 +    // Culled primitive: write a finite, identical off-screen degenerate position
 +    // (-2, -2, -2, 1) to SV_Position so every corner lies strictly outside the
@@ -10962,7 +10981,7 @@ index 0000000..c394601
 +    }
 +}
 diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
-index da9dcd2..184d27d 100644
+index da9dcd2..64caac9 100644
 --- a/crates/larp-shader/src/emit/mod.rs
 +++ b/crates/larp-shader/src/emit/mod.rs
 @@ -110,6 +110,7 @@ mod counted;
@@ -11139,7 +11158,7 @@ index da9dcd2..184d27d 100644
      })
  }
  
-@@ -423,15 +540,165 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
+@@ -423,15 +540,172 @@ pub fn differs_by_diagnostics(container: &[u8]) -> bool {
      sites::counted() && Container::parse(container).is_ok_and(|c| sites::has_bodies(by_hash::hash(&c)))
  }
  
@@ -11161,7 +11180,7 @@ index da9dcd2..184d27d 100644
 +/// alpha-tested surface can differ.
 +#[derive(Debug, Clone, PartialEq, Eq)]
 +enum NoLiveQuads {
-+    /// Not set, or not readable: every such program on an AMD host under Windows, none on another
++    /// Not set, or not readable: the known failing programs on an AMD host under Windows, none on another
 +    /// (nor under Wine, [`live_quads_host`]).
 +    ByHost,
 +    /// `0`, `off`, `none`, `false`, `no`.
@@ -11175,6 +11194,13 @@ index da9dcd2..184d27d 100644
 +/// The words for every program and for none, as `LARP_NO_LIVE_QUADS` takes them (case aside).
 +const NO_LIVE_QUADS_ALL: [&str; 5] = ["1", "on", "all", "true", "yes"];
 +const NO_LIVE_QUADS_NONE: [&str; 5] = ["0", "off", "none", "false", "no"];
++const AMD_NO_LIVE_QUADS: [u64; 5] = [
++    0x35df_f737_5942_8365,
++    0x43fc_2af1_f709_20f1,
++    0x59b1_ba49_4f18_c894,
++    0xb375_6505_5f2f_7d3b,
++    0xc10e_7d95_d826_6d2a,
++];
 +
 +#[cfg(test)]
 +fn parse_no_live_quads(value: Option<&str>) -> NoLiveQuads {
@@ -11227,7 +11253,7 @@ index da9dcd2..184d27d 100644
 +    /// Whether the pixel program `hash` is translated with its killed lanes leaving at the kill.
 +    fn takes(&self, host_amd: bool, hash: u64) -> bool {
 +        match self {
-+            NoLiveQuads::ByHost => host_amd,
++            NoLiveQuads::ByHost => host_amd && AMD_NO_LIVE_QUADS.binary_search(&hash).is_ok(),
 +            NoLiveQuads::None => false,
 +            NoLiveQuads::All => true,
 +            NoLiveQuads::Named(named) => named.binary_search(&hash).is_ok(),
@@ -11238,7 +11264,7 @@ index da9dcd2..184d27d 100644
 +    /// the hosts and runs it changes nothing for stay as they were.
 +    fn key(&self, host_amd: bool) -> Option<String> {
 +        match self {
-+            NoLiveQuads::ByHost => host_amd.then(|| "all".to_owned()),
++            NoLiveQuads::ByHost => host_amd.then(|| AMD_NO_LIVE_QUADS.iter().map(|h| format!("{h:016x}")).collect::<Vec<_>>().join(",")),
 +            NoLiveQuads::None => None,
 +            NoLiveQuads::All => Some("all".to_owned()),
 +            NoLiveQuads::Named(named) => {
@@ -11306,7 +11332,7 @@ index da9dcd2..184d27d 100644
      match translate_structured(c, native, p) {
          Err(e) if !structure::live_quad_sources(p).is_empty() => {
              FELL_BACK.with(|f| f.set(Some(e)));
-@@ -561,6 +828,26 @@ fn emit_forms(
+@@ -561,6 +835,26 @@ fn emit_forms(
          }
      }
      let original = emit_program(c, native, p, st, io, res);
@@ -11333,7 +11359,7 @@ index da9dcd2..184d27d 100644
      // A console wave64 compute program on a host of 32-lane waves that
      // still needs 64 lanes, or whose cross-lane code sits where not every
      // lane runs: once more with its early-outs left out
-@@ -1078,6 +1365,7 @@ fn emit_program(
+@@ -1078,6 +1372,7 @@ fn emit_program(
          lds_meetings: l.lds_meetings,
          constant_reads: l.constant_reads,
          slot_views: l.slot_views,
@@ -11341,7 +11367,7 @@ index da9dcd2..184d27d 100644
      };
      Ok((shader, wave_size))
  }
-@@ -1224,3 +1512,208 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+@@ -1224,3 +1519,215 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
      }
      Ok(out)
  }
@@ -11439,18 +11465,22 @@ index da9dcd2..184d27d 100644
 +
 +#[cfg(test)]
 +mod no_live_quads_tests {
-+    use super::{NoLiveQuads, parse_no_live_quads, read_no_live_quads};
++    use super::{AMD_NO_LIVE_QUADS, NoLiveQuads, parse_no_live_quads, read_no_live_quads};
 +
 +    const A: u64 = 0xc10e_7d95_d826_6d2a;
 +    const B: u64 = 0x43fc_2af1_f709_20f1;
 +
 +    #[test]
-+    fn unset_takes_every_program_on_an_amd_host_and_none_on_another() {
++    fn unset_takes_known_programs_on_an_amd_host_and_none_on_another() {
 +        for unset in [None, Some(""), Some("  ")] {
 +            let asked = parse_no_live_quads(unset);
 +            assert_eq!(asked, NoLiveQuads::ByHost);
-+            assert!(asked.takes(true, A));
-+            assert!(!asked.takes(false, A));
++            for hash in AMD_NO_LIVE_QUADS {
++                assert!(asked.takes(true, hash));
++                assert!(!asked.takes(false, hash));
++            }
++            assert!(!asked.takes(true, A + 1));
++            assert!(!asked.takes(true, 0));
 +        }
 +    }
 +
@@ -11527,12 +11557,15 @@ index da9dcd2..184d27d 100644
 +        assert_eq!(key(None, false), None);
 +        assert_eq!(key(Some("0"), false), None);
 +        assert_eq!(key(Some("0"), true), None);
-+        // An AMD host's default is `all`, and is keyed as `all` asked for is.
-+        assert_eq!(key(None, true).as_deref(), Some("all"));
-+        assert_eq!(key(Some("ALL"), false), key(None, true));
-+        assert_eq!(key(Some("1"), true), key(None, true));
-+        assert_eq!(key(Some("yes"), false), key(None, true));
-+        assert_eq!(key(Some("all,c10e7d95d8266d2a"), false), key(None, true));
++        let defaults = "35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a";
++        assert_eq!(key(None, true).as_deref(), Some(defaults));
++        assert_eq!(key(Some(defaults), false), key(None, true));
++        let all = key(Some("all"), true);
++        assert_ne!(all, key(None, true));
++        assert_eq!(key(Some("ALL"), false), all);
++        assert_eq!(key(Some("1"), true), all);
++        assert_eq!(key(Some("yes"), false), all);
++        assert_eq!(key(Some("all,c10e7d95d8266d2a"), false), all);
 +        // A list is keyed by its programs, however it is written.
 +        let list = key(Some("c10e7d95d8266d2a,43fc2af1f70920f1"), true);
 +        assert_eq!(list.as_deref(), Some("43fc2af1f70920f1,c10e7d95d8266d2a"));
@@ -12165,14 +12198,23 @@ index a69f5ea..04ffdde 100644
              };
          }
 diff --git a/docs/environment-variables.md b/docs/environment-variables.md
-index 990e14f..804ed2b 100644
+index 990e14f..322f520 100644
 --- a/docs/environment-variables.md
 +++ b/docs/environment-variables.md
+@@ -116,7 +116,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_TRAINER` | `0`, `1` | `0` | Maps Z-ROX shared controller-hold page at `0x5A52_4F58_0000`. |
+ | `LARP_AMD_GLASS_PREPASS` | `0`, `1` | `0` | Keeps breakable-glass shader `cad3ecfdcdcf2a7d` on AMD GPUs when `1` (skipped by default on AMD to prevent `amdxc64` crash). |
+ | `LARP_LEAVE_OUT` | `<hash1>,<hash2>` (optional `0x` prefix) | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. Invalid non-empty entries are ignored and logged. |
+-| `LARP_PRELOAD_THREADS` | `low`, `medium`/`med`, `high`, `max`/`full`, `<1..32>` | by processors and memory | Worker thread count for background shader/pipeline compilation. Unset: 75% of the logical processors (2 to 24), and one per logical processor (2 to 24) while the game is held at its menu for the first compilation; both capped by installed memory (4 workers up to 16 GB, 6 up to 24 GB, 12 up to 32 GB, 16 up to 64 GB, 24 above). The named modes scale with the logical processors: `low` ¼ (min 1), `medium` ½ (min 2), `high` ¾ (clamped 2–24), `max` all (clamped 2–32); a number is clamped 1–32. A value here sets one count for both phases and is **not** memory-capped. `LARP_PRELOAD_CPU` is read as a fallback when this is unset. Each worker adds about 0.5 GB to `larp.exe` while compiling. |
++| `LARP_PRELOAD_THREADS` | `low`, `medium`/`med`, `high`, `max`/`full`, `<1..32>` | by processors and memory | Worker thread count for background shader/pipeline compilation. Unset: 75% of the logical processors (2 to 24), and one per logical processor (2 to 24) while the game is held at its menu for the first compilation; both capped by installed memory (4 workers up to 16 GB, 6 up to 24 GB, 12 up to 32 GB, 16 up to 64 GB, 24 above). The named modes scale with the logical processors: `low` ¼ (min 1), `medium` ½ (min 2), `high` ¾ (clamped 2–24), `max` all (clamped 2–32); a number is clamped 1–32. A value here sets one count for both phases and is **not** memory-capped. On AMD, the automatic worker counts are additionally capped at 8; explicit values override this cap. `LARP_PRELOAD_CPU` is read as a fallback when this is unset. Each worker adds about 0.5 GB to `larp.exe` while compiling. |
+ | `LARP_PIPELINE_HOLD_PRIORITY` | `below`, `normal` | `below` | Priority of the compilation workers while the game is held at its menu. `normal` competes with everything else running on the PC for the whole first compilation, for a gain of about 3% in the one measured pair of runs; after the hold the workers are always below normal. |
+ | `LARP_PRELOAD` | `0`, `1` | `0` | Pipeline preload run: makes the pipelines earlier runs listed, saves the list and blobs, then exits before any input, so the next start's menu hold is short. `LARP_PRELOAD_FLUSH_S` (default `120`) is the longest wait for the blob writer before exiting; the run leaves as soon as every blob is written. |
+ | `LARP_QUAD_PREWARM` | `0`, `1` | `0` | Also prewarms the quad sample mask variant (the dithered fade-in) of every pipeline that can take it, not only those an earlier run's draw asked a variant of; an unseen variant is otherwise not ready at its first fade-in draw, which is then drawn whole with its base pipeline until the workers have made it (by default) or waits for it to be compiled on the draw thread (0.3-1.8 s each, `LARP_QUAD_VARIANT_WAIT=1`). The prewarmed variants are kept resident like every quad mask variant made (paused below 4 GiB of Windows commit headroom), so they cost RAM. Opt-in because guessing variants caused real creations on warm starts (#109). |
 @@ -176,3 +176,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
  | `LARP_FSR_PRE_EXPOSURE` | positive finite float (e.g. `0.25`) | title default | Experimental AMD FSR-only override for `DispatchUpscale::pre_exposure`. Invalid, zero, negative, NaN and infinite values are ignored. Ignored by DLSS and DittoSR. |
  | `LARP_TEXTURE_AT_CACHE` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Caches up to 16,384 canonicalized `(address, desc)` lookups per thread in `resource::texture_at`. Repeated hits avoid the `PLACED_TEXTURES` mutex at a cost of up to ~1 MiB per recording thread. Tested on RTX 5090 under Linux (Proton / vkd3d-proton) and native Windows D3D12. The Windows run showed no consistent 1% low improvement in a GPU-bound scene. [Windows measurements](https://github.com/gamingwithhomie/larp/pull/1279#issuecomment-7464163000) |
  | `LARP_COPY_MEMO` | `1`, `on`, `true`, `yes` to enable | `0` (off) | Opt-in per-list 64-slot thread-local weak memo (`Weak<Shadow>`) for repeated `shadow::find` lookups within a command list's `draw::State::bind` scope (invalidated on list close/reset, stage sequence, or frame change, without pinning idle streaming windows above `Arc::strong_count == 1`). Tested only on Linux (Proton / vkd3d-proton) with NVIDIA GeForce RTX 5090; native Windows D3D12, AMD, and Intel are not yet validated. |
-+| `LARP_NO_LIVE_QUADS` | `0`, `all`, `<hash1>,<hash2>` | `all` on AMD cards, `0` elsewhere | Shader translation: a pixel shader whose discarded pixels would stay with their 2x2 quad until the end (about 3,400 of this title's pixel shaders) is translated with them leaving at the discard instead. On AMD cards under Windows the first form removed the device seconds after entering the world (`0x887A0006`, exit `-2005270523`; #353, #430): found and fixed by Dyll-Dot on an RX 6800 XT, confirmed on RX 6950 XT, RX 6600 and RX 9070 XT. Texture detail right at the edge of alpha-tested surfaces can differ slightly. `0` (or `off`, `false`, `no`) turns it off, `all` (or `1`, `on`, `true`, `yes`) turns it on for any card, a list of 16-digit shader hashes (`0x` before them allowed) limits it to those; `all` in a list takes every shader, and an entry that is no hash is named in the log and leaves the value as unset. Part of the shader cache key: changing it translates the shaders again and recompiles the pipelines of the pixel shaders it changes. |
++| `LARP_NO_LIVE_QUADS` | `0`, `all`, `<hash1>,<hash2>` | five reported hashes on Windows AMD, `0` elsewhere | Default hashes (issue #6): `35dff73759428365,43fc2af1f70920f1,59b1ba494f18c894,b37565055f2f7d3b,c10e7d95d8266d2a`. Use `all` if another shader triggers the same driver fault. Shader translation: a pixel shader whose discarded pixels would stay with their 2x2 quad until the end (about 3,400 of this title's pixel shaders) is translated with them leaving at the discard instead. On AMD cards under Windows the first form removed the device seconds after entering the world (`0x887A0006`, exit `-2005270523`; #353, #430): found and fixed by Dyll-Dot on an RX 6800 XT, confirmed on RX 6950 XT, RX 6600 and RX 9070 XT. Texture detail right at the edge of alpha-tested surfaces can differ slightly. `0` (or `off`, `false`, `no`) turns it off, `all` (or `1`, `on`, `true`, `yes`) turns it on for any card, a list of 16-digit shader hashes (`0x` before them allowed) limits it to those; `all` in a list takes every shader, and an entry that is no hash is named in the log and leaves the value as unset. Part of the shader cache key: changing it translates the shaders again and recompiles the pipelines of the pixel shaders it changes. |
 +| `LARP_HEAP_FIRST_LANE` | `0`, `1` | `1` on Windows AMD, `0` on NVIDIA / Wine | Shader translation: scalarizes non-constant, uniform pixel-shader descriptor heap indices via `WaveReadLaneFirst` before the view/sampler heap clamp. Fixes `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) view-heap page faults on Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636) without touching compute shaders (no green water/lights). Part of the shader cache key. |
 +| `LARP_LOOP_EXIT` | `0`, `1` | `1` on Windows, `0` under Wine | Shader translation: a loop that reaches its iteration limit leaves through its own exit instead of returning from inside the loop. The AMD compiler kept the whole program's values live through such loops (for example 256 VGPRs with spills down to 144). A lane stopped by the limit then goes on after the loop (a pixel is no longer discarded there). Measured on an RX 7900 XT under Windows only, never under vkd3d-proton. Part of the shader cache key. |
 +| `LARP_JOIN_EDGES` | `0`, `1` | `1` on Windows, `0` under Wine | Shader translation: empty edge blocks are left out, so a loop whose exits all lead to one place has one exit block as DXC writes it. Fewer registers on AMD (for example 144 to 72 VGPRs). Exact: no instruction moves. Measured on an RX 7900 XT under Windows only, never under vkd3d-proton. Part of the shader cache key. |

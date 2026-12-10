@@ -108,7 +108,7 @@ If you already have an official LARP folder (`Larp\bin\`), simply replace `Larp\
 $env:LARP_MESH_EMULATION = '1'
 $env:LARP_NO_BARYCENTRICS = '1'
 $env:LARP_ALLOW_NO_RT = '1'
-$env:LARP_AMBIENT_SPECULAR = '0.75,0.12'
+$env:LARP_AMBIENT_SPECULAR = '0.75,0.0'
 $env:LARP_SKIP_SHADOW_MESH = 'far'
 ```
 
@@ -128,7 +128,7 @@ I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. Earlier rele
 
 - **`v0.3.1+` includes two Windows-AMD pixel-shader crash fixes** ported from upstream `v1.3.0-amd-rc.2` (active by default on Windows AMD only; zero effect on NVIDIA):
   1. **`LARP_HEAP_FIRST_LANE=1`**: scalarizes uniform pixel-shader descriptor heap indices via `WaveReadLaneFirst` before view/sampler heap clamping (`amdxc64.dll` view-heap page fault fix).
-  2. **`LARP_NO_LIVE_QUADS=all`**: exits discarded pixels at the `discard` instead of keeping dead lanes live across 2×2 quads (`amdxc64.dll` pixel shader hang fix).
+  2. **`LARP_NO_LIVE_QUADS`**: defaults to the five reported failing shader hashes on Windows AMD (#6; use `all` for the full workaround); exits discarded pixels at the `discard` instead of keeping dead lanes live across 2×2 quads (`amdxc64.dll` pixel shader hang fix).
 - Because remote blind-debugging without the hardware is slow, **if you own an RDNA 1 (or Pascal) GPU, please test `v0.3.1+` and report back (or debug locally with AI and open a Pull Request)!**
 
 - **If you want to debug & contribute a fix**: Clone upstream LARP `f2d29fe`, apply `patches/larp-nomesh-compat.patch`, reproduce with `LARP_D3D12_DEBUG=1` + `LARP_D3D12_DRED=1`, iterate locally (with AI if helpful), export the updated patch (`git diff --binary f2d29fe..HEAD`), and open a **PR**.
@@ -205,11 +205,11 @@ cargo build --release -p larp
 | `LARP_MESH_EMU_COMPACT` | `0` | Opt-in GPU stream compaction → `DrawIndexedInstanced` (`1`) |
 | `LARP_MESH_EMU_MB` | `8` (per slot) | Intermediate buffer size **per ring slot** in MiB (`RING = 64` slots; unset = `8 MiB × 64 = 512 MiB` total). **Do NOT set `128` on 6–8 GB GPUs** (`128 × 64 = 8,192 MiB`!). |
 | `LARP_HEAP_FIRST_LANE` | `1` (Win AMD) / `0` (NVIDIA) | Scalarize uniform pixel-shader heap indices via `WaveReadLaneFirst` (fixes Windows `amdxc64.dll` view-heap page faults) |
-| `LARP_NO_LIVE_QUADS` | `all` (Win AMD) / `0` (NVIDIA) | Exit killed pixel-shader lanes at discard instead of keeping 2×2 quads live (`0`, `all`, or comma-separated 16-hex hashes) |
+| `LARP_NO_LIVE_QUADS` | Five reported hashes (Win AMD) / `0` (other hosts) | Exit killed pixel-shader lanes at discard instead of keeping 2×2 quads live (`0`, `all`, or comma-separated 16-hex hashes) |
 | `LARP_LOOP_EXIT` / `LARP_JOIN_EDGES` | `1` (Windows) / `0` (Wine) | Loop exit & empty-edge merging for AMD register pressure (cuts VGPR spills from 256 → 72) |
 | `LARP_COHERENT_VIEWS` | `1` (AMD) / `0` (NVIDIA) | Globally coherent UAV handles across `s_barrier` on AMD RDNA WGP |
 | `LARP_SKIP_SHADOW_MESH` | `0` | `0`: full shadows; `far` / `keep=2`: keep near cascades 0–1, skip far 2+; `keep=1`: keep cascade 0 only; `1`: skip all square shadow mesh passes |
-| `LARP_AMBIENT_SPECULAR` | Unset | Smooth non-RT water reflection fallback after `CS_RayMiss`, e.g. `0.75,0.12` |
+| `LARP_AMBIENT_SPECULAR` | `0.75,0.0` (non-RT) / off (RT) | Screen-space reflection fallback after `CS_RayMiss`; explicit settings are respected by the launcher |
 | `LARP_AMBIENT_FLOOR` | `0.15` (non-RT) / `0` (RT) | Upper cap for scene-adaptive non-RT GI floor (`0` disables completely) |
 | `LARP_PROMPTS` | `auto` | Force controller/keyboard prompts (`xbox`, `ps`, `keys`, `auto`) |
 | `LARP_DSP_REVERB` | `1` | Set `0` to bypass heavy CPU audio reverb |
@@ -264,7 +264,7 @@ Measured across the first **40,000** square depth-only shadow mesh draws in-worl
 ### 5. Technical Architecture & Key Fixes
 1. **Compute-Based Mesh Shader Emulation (`cs_6_6` + Unpack `vs_6_6`)**: Translates `HwStage::Ms` -> `cs_6_6` with explicit DXIL `WaveSize`, synthesized unpack `vs_6_6`, finite off-screen degenerate culling `(-2, -2, -2, 1)`, 64-slot ring buffer, deferred OM/RS state batching, `PREP_FAST` UAV barrier, `LARP_SKIP_PIPELINES` support, and DRED command markers.
 2. **No-Barycentrics Fallback & Perspective UV Fix**: Auto-disables `SV_Barycentrics` / `attributeAtVertex` and uses perspective interpolation (`mode = 2`) for `Eval::Weights` float inputs (fixing black in-game phone UI).
-3. **Non-RT Indirect GI & Water Reflection Fallback (`ambient.rs`)**: 128-thread `groupshared` `gather` + 64-thread `mean`, `ExecuteIndirect` `Role::Miss` water reflection fix, and stock-faithful scene-adaptive floor (`room_luma * 0.25`, capped `<= 0.15`, min `0.02`; `0.0` on RT GPUs).
+3. **Non-RT Indirect GI & Water Reflection Fallback (`ambient.rs`)**: 128-thread `groupshared` `gather` + 64-thread `mean`, `ExecuteIndirect` `Role::Miss` water reflection fix, and heuristic scene-adaptive floor (`room_luma * 0.25`, capped `<= 0.15`, min `0.02`; `0.0` on RT GPUs).
 4. **Cross-Queue Sparse Tile Sync (`host.rs`, `sparse.rs`)**: Waits for copy & compute queues before all `UpdateTileMappings` calls (maps + unmaps) and signals `tiles_fence` on geometry unmaps (fixes D3D12 debug error `1047`).
 5. **Typed UAV Store Guard & Shader Cache (`VSH2`)**: Per-format cached `UAV_TYPED_STORE` guard and emulation-aware `translation_fingerprint()`.
 
