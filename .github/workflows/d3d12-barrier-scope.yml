@@ -2,8 +2,7 @@ name: D3D12 compatibility regression
 on:
   push:
     branches:
-      - fix/rdna1-barriers-rendering
-      - fix/rdna1-diagnostics-fg-ownership
+      - test
     paths:
       - tests/d3d12-repro/**
       - tools/calibrate-lighting.py
@@ -181,12 +180,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'host::dred_reads_are_bounded'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib host::runtime_wave_override_respects_hardware_lanes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'dlssfg::frame_generation_'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'wcheap::mirror_mode_tests'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'copyheaps::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_D3D12_DEBUG = '1'
+          cargo test --locked -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:LARP_D3D12_DEBUG
           cargo test --locked -p larp-gpu --lib ambient::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-shader --lib

@@ -1,0 +1,40 @@
+# RDNA1 diagnostic build (test branch)
+
+Baseline: v0.5.1. This is an experimental build, not a stable release or a confirmed GPU-hang fix.
+
+The game runtime now accepts an explicit LARP_HOST_MAX_WAVE override when the selected D3D12 adapter reports support for the requested wave size. It selects the translator's host-wave policy; shaders that require wider logical waves may still need emulation or their own declared wave size. It does not globally force the driver's physical wave size. The startup log reports the adapter minimum, maximum, effective translator policy and requested value. The shader cache and pipeline manifest already fingerprint the effective Wave32 policy.
+
+For RX 5700 XT reports #13, #19 and #21, use a clean copy of the test build and keep all settings unchanged between trials. Install Windows Graphics Tools if available. Keep frame generation off initially and do not change TDR settings.
+
+Run these commands separately in PowerShell, starting with default settings:
+
+```powershell
+Remove-Item Env:LARP_HOST_MAX_WAVE,Env:LARP_MESH_EMU_BATCH,Env:LARP_MESH_EMU_BATCH_LIMIT -ErrorAction SilentlyContinue
+.\Launch-LARP-NoMesh.ps1 -DebugDred
+```
+
+Then Wave32 translation only:
+
+```powershell
+$env:LARP_HOST_MAX_WAVE = '32'
+.\Launch-LARP-NoMesh.ps1 -DebugDred
+Remove-Item Env:LARP_HOST_MAX_WAVE
+```
+
+Then the existing non-batched path only:
+
+```powershell
+$env:LARP_MESH_EMU_BATCH = '0'
+.\Launch-LARP-NoMesh.ps1 -DebugDred
+Remove-Item Env:LARP_MESH_EMU_BATCH
+```
+
+Then a smaller batch only, if needed:
+
+```powershell
+$env:LARP_MESH_EMU_BATCH_LIMIT = '8'
+.\Launch-LARP-NoMesh.ps1 -DebugDred
+Remove-Item Env:LARP_MESH_EMU_BATCH_LIMIT
+```
+
+Report the effective wave line, first-scene survival time, latest DRED breadcrumbs and debug-layer errors, frame rate and whether ownership warnings remain. Keep these switches diagnostic only until A/B results support a narrowly scoped default fix. Do not mix binaries or shader replacements from different builds.

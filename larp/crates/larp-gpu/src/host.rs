@@ -3259,8 +3259,10 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            let requested = std::env::var("LARP_HOST_MAX_WAVE").ok();
+            let effective = effective_host_max_wave(o1.WaveLaneCountMin, o1.WaveLaneCountMax, requested.as_deref());
+            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, effective, requested = ?requested, "host device: wave lanes");
+            larp_shader::emit::set_host_max_wave(effective);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -19637,6 +19639,32 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+fn effective_host_max_wave(min: u32, max: u32, requested: Option<&str>) -> u32 {
+    match requested.map(str::trim) {
+        Some("32") if min <= 32 && max >= 32 => 32,
+        Some("64") if min <= 64 && max >= 64 => 64,
+        _ => max,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_wave_override_respects_hardware_lanes() {
+    for (min, max, request, expected) in [
+        (32, 64, None, 64),
+        (32, 64, Some("32"), 32),
+        (32, 64, Some(" 32 "), 32),
+        (32, 64, Some("64"), 64),
+        (32, 64, Some("16"), 64),
+        (32, 64, Some("invalid"), 64),
+        (32, 32, Some("64"), 32),
+        (64, 64, Some("32"), 64),
+        (32, 64, Some(""), 64),
+    ] {
+        assert_eq!(effective_host_max_wave(min, max, request), expected);
+    }
+}
 
 #[cfg(test)]
 mod switch_tests {

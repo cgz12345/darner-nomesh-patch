@@ -4498,7 +4498,7 @@ index 0000000..421dfc1
 +    }
 +}
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index b2e423f..5884060 100644
+index b2e423f..089b8fd 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
 @@ -77,6 +77,8 @@ pub(crate) struct Host {
@@ -4656,7 +4656,20 @@ index b2e423f..5884060 100644
          RayQueries::Refused => {
              // The log is the process' stderr, so this one line reaches both.
              tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
-@@ -3209,10 +3291,14 @@ fn create() -> windows::core::Result<Host> {
+@@ -3177,8 +3259,10 @@ fn create() -> windows::core::Result<Host> {
+             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
+             .is_ok()
+         {
+-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
+-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
++            let requested = std::env::var("LARP_HOST_MAX_WAVE").ok();
++            let effective = effective_host_max_wave(o1.WaveLaneCountMin, o1.WaveLaneCountMax, requested.as_deref());
++            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, effective, requested = ?requested, "host device: wave lanes");
++            larp_shader::emit::set_host_max_wave(effective);
+         }
+         let messages = debug
+             .then(|| device.cast::<ID3D12InfoQueue>().ok())
+@@ -3209,10 +3293,14 @@ fn create() -> windows::core::Result<Host> {
          let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
              .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
              .ok();
@@ -4675,7 +4688,7 @@ index b2e423f..5884060 100644
          larp_shader::emit::set_host_nvidia(nvidia);
          if nvidia && larp_shader::emit::host_float_bits() != 0 {
              tracing::info!(
-@@ -3220,6 +3306,27 @@ fn create() -> windows::core::Result<Host> {
+@@ -3220,6 +3308,27 @@ fn create() -> windows::core::Result<Host> {
                  "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
              );
          }
@@ -4703,7 +4716,7 @@ index b2e423f..5884060 100644
          if native {
              set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
          }
-@@ -3231,6 +3338,8 @@ fn create() -> windows::core::Result<Host> {
+@@ -3231,6 +3340,8 @@ fn create() -> windows::core::Result<Host> {
              fences: [fence, compute_fence],
              submitted: Mutex::new([0; 2]),
              signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -4712,7 +4725,7 @@ index b2e423f..5884060 100644
              waited: Mutex::new([0; 2]),
              ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
              sends_made: std::sync::atomic::AtomicBool::new(false),
-@@ -3588,6 +3697,13 @@ pub(crate) struct HostList {
+@@ -3588,6 +3699,13 @@ pub(crate) struct HostList {
      /// (`crate::barriers::Marks`).
      #[cfg(feature = "diagnostics")]
      barrier_marks: Mutex<crate::barriers::Marks>,
@@ -4726,7 +4739,7 @@ index b2e423f..5884060 100644
  }
  
  /// An allocator and a closed list of their own (the card copies' lists,
-@@ -4962,6 +5078,18 @@ struct Deferred {
+@@ -4962,6 +5080,18 @@ struct Deferred {
      /// for (`crate::list`'s cut at such a write): its submission signals
      /// the host queue's fence right behind it ([`Host::submit`]).
      ends_at_write: bool,
@@ -4745,7 +4758,7 @@ index b2e423f..5884060 100644
  }
  
  impl Deferred {
-@@ -5005,6 +5133,13 @@ impl Deferred {
+@@ -5005,6 +5135,13 @@ impl Deferred {
              #[cfg(feature = "diagnostics")]
              fed_reads,
              ends_at_write,
@@ -4759,7 +4772,7 @@ index b2e423f..5884060 100644
          } = self;
          ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
          ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
-@@ -5032,6 +5167,13 @@ impl Deferred {
+@@ -5032,6 +5169,13 @@ impl Deferred {
          #[cfg(feature = "diagnostics")]
          fed_reads.reuse();
          *ends_at_write = false;
@@ -4773,7 +4786,7 @@ index b2e423f..5884060 100644
      }
  }
  
-@@ -7823,8 +7965,37 @@ impl Host {
+@@ -7823,8 +7967,37 @@ impl Host {
          static MESH: OnceLock<bool> = OnceLock::new();
          *MESH.get_or_init(|| {
              let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
@@ -4813,7 +4826,7 @@ index b2e423f..5884060 100644
          })
      }
  
-@@ -7883,6 +8054,43 @@ impl Host {
+@@ -7883,6 +8056,43 @@ impl Host {
          })
      }
  
@@ -4857,7 +4870,7 @@ index b2e423f..5884060 100644
      /// A new list, open for recording on one of this thread's allocators.
      #[track_caller]
      pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-@@ -8025,6 +8233,10 @@ impl Host {
+@@ -8025,6 +8235,10 @@ impl Host {
                  stamps: OnceLock::new(),
                  #[cfg(feature = "diagnostics")]
                  barrier_marks: Mutex::default(),
@@ -4868,7 +4881,7 @@ index b2e423f..5884060 100644
              })
          }
      }
-@@ -10554,18 +10766,18 @@ impl Host {
+@@ -10554,18 +10768,18 @@ impl Host {
      }
  
      fn send_tile_mappings(
@@ -4895,7 +4908,7 @@ index b2e423f..5884060 100644
          send();
      }
  
-@@ -10830,7 +11042,9 @@ impl Host {
+@@ -10830,7 +11044,9 @@ impl Host {
          // SAFETY: a closed list, our queue and the caller's fence.
          unsafe {
              self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -4906,7 +4919,7 @@ index b2e423f..5884060 100644
          }
          self.card_sent(crate::queues::GRAPHICS);
          Ok(())
-@@ -11377,6 +11591,16 @@ impl Host {
+@@ -11377,6 +11593,16 @@ impl Host {
              None
          };
          if late {
@@ -4923,7 +4936,7 @@ index b2e423f..5884060 100644
              crate::submitzones::to(crate::submitzones::Place::Execute);
              let signalled = crate::submitzones::host(|| {
                  // The compute queue's lists and the relay's fetch go to the
-@@ -11401,6 +11625,12 @@ impl Host {
+@@ -11401,6 +11627,12 @@ impl Host {
                  Ok(sent) => sent,
                  Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
              };
@@ -4936,7 +4949,7 @@ index b2e423f..5884060 100644
              let mut closed: Vec<Closed> = Vec::new();
              let mut backs: Vec<(usize, usize)> = Vec::new();
              let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
-@@ -11658,6 +11888,10 @@ impl Host {
+@@ -11658,6 +11890,10 @@ impl Host {
      /// command in a diagnostics build, the program in one without; or, in
      /// lists that never started, the pipelines they bind).
      fn removal_data(&self, runs: &[&HostList]) -> String {
@@ -4947,7 +4960,7 @@ index b2e423f..5884060 100644
          let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
              // vkd3d-proton has only the settings, as stubs: no data.
              return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
-@@ -11687,14 +11921,9 @@ impl Host {
+@@ -11687,14 +11923,9 @@ impl Host {
                  ] {
                      let mut names = Vec::new();
                      let mut node = head;
@@ -4965,7 +4978,7 @@ index b2e423f..5884060 100644
                          names.push(format!("{name} (type {})", n.AllocationType.0));
                          node = n.pNext;
                      }
-@@ -11702,6 +11931,7 @@ impl Host {
+@@ -11702,6 +11933,7 @@ impl Host {
                          text.push_str(&format!("; {what} {names:?}"));
                      }
                  }
@@ -4973,7 +4986,7 @@ index b2e423f..5884060 100644
                  text.push_str(&crate::shadow::near(va));
                  text.push_str(&crate::descriptor::host::near_heaps(va));
              }
-@@ -11726,14 +11956,22 @@ impl Host {
+@@ -11726,14 +11958,22 @@ impl Host {
              // Every list's progress (done/count), in the runtime's order.
              let mut progress = Vec::new();
              let mut node = crumbs.pHeadAutoBreadcrumbNode;
@@ -4998,7 +5011,7 @@ index b2e423f..5884060 100644
              // No list in flight and no faulting address: the GPU was not
              // stopped in a command of ours. The removal came from outside the
              // lists (the driver itself, e.g. NVIDIA's shader heap filled, or
-@@ -11745,11 +11983,19 @@ impl Host {
+@@ -11745,11 +11985,19 @@ impl Host {
                  );
              }
              let mut plain = crumbs.pHeadAutoBreadcrumbNode;
@@ -5023,7 +5036,7 @@ index b2e423f..5884060 100644
                      text.push_str(&format!(
                          "; a list stopped at command {done} of {} (op {})",
                          p.BreadcrumbCount, history[done as usize].0
-@@ -11758,7 +12004,7 @@ impl Host {
+@@ -11758,7 +12006,7 @@ impl Host {
                      let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
                      // The k-th marker command is the k-th note.
                      let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
@@ -5032,7 +5045,7 @@ index b2e423f..5884060 100644
                          history
                              .iter()
                              .enumerate()
-@@ -11771,10 +12017,11 @@ impl Host {
+@@ -11771,10 +12019,11 @@ impl Host {
                              .collect()
                      });
                      if done > 0 {
@@ -5047,7 +5060,7 @@ index b2e423f..5884060 100644
                      }
                  }
                  plain = p.pNext;
-@@ -11992,6 +12239,10 @@ impl HostList {
+@@ -11992,6 +12241,10 @@ impl HostList {
      }
  
      pub(crate) fn close(&self) {
@@ -5058,7 +5071,7 @@ index b2e423f..5884060 100644
          crate::query::close(self);
          self.card_budget_out();
          // The fills held for the close (`crate::fillclose`), on the thread
-@@ -12023,6 +12274,192 @@ impl HostList {
+@@ -12023,6 +12276,192 @@ impl HostList {
          self.closed_side(LEASE_LIST);
      }
  
@@ -5251,7 +5264,7 @@ index b2e423f..5884060 100644
      /// Opens the list for recording on one of this thread's allocators,
      /// with nothing of its last recording kept. Only after the list's last
      /// submission finished (a host list is submitted again only after
-@@ -12092,9 +12529,20 @@ impl HostList {
+@@ -12092,9 +12531,20 @@ impl HostList {
      fn clear(&self) {
          self._alive.used();
          self.id.store(fresh_id(), Ordering::Relaxed);
@@ -5272,7 +5285,7 @@ index b2e423f..5884060 100644
              for held in &self.held_lately {
                  held.store(0, Ordering::Relaxed);
              }
-@@ -15171,6 +15619,7 @@ impl Meter {
+@@ -15171,6 +15621,7 @@ impl Meter {
              crate::cardzones::report();
              crate::shadow::memory_line();
              crate::descriptor::fill_line();
@@ -5280,7 +5293,7 @@ index b2e423f..5884060 100644
              if let Some(report) = ON_EVERY_REPORT.get() {
                  report();
              }
-@@ -18191,6 +18640,35 @@ impl Host {
+@@ -18191,6 +18642,35 @@ impl Host {
          }
      }
  
@@ -5316,7 +5329,7 @@ index b2e423f..5884060 100644
      /// Title memory synchronized with enhanced barriers. Creating the buffer
      /// with an initial layout keeps copies and shader accesses in the same
      /// barrier model, including when a copy destination becomes a source in
-@@ -19058,7 +19536,7 @@ mod lazy_touch_and_submit_tests {
+@@ -19058,7 +19538,7 @@ mod lazy_touch_and_submit_tests {
          );
          assert_eq!(
              operations(false),
@@ -5325,7 +5338,40 @@ index b2e423f..5884060 100644
          );
      }
  
-@@ -19531,6 +20009,10 @@ pub(crate) mod pix_test_support {
+@@ -19160,6 +19640,32 @@ mod lazy_touch_and_submit_tests {
+ #[cfg(test)]
+ pub(crate) mod wait_test_support;
+ 
++fn effective_host_max_wave(min: u32, max: u32, requested: Option<&str>) -> u32 {
++    match requested.map(str::trim) {
++        Some("32") if min <= 32 && max >= 32 => 32,
++        Some("64") if min <= 64 && max >= 64 => 64,
++        _ => max,
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn runtime_wave_override_respects_hardware_lanes() {
++    for (min, max, request, expected) in [
++        (32, 64, None, 64),
++        (32, 64, Some("32"), 32),
++        (32, 64, Some(" 32 "), 32),
++        (32, 64, Some("64"), 64),
++        (32, 64, Some("16"), 64),
++        (32, 64, Some("invalid"), 64),
++        (32, 32, Some("64"), 32),
++        (64, 64, Some("32"), 64),
++        (32, 64, Some(""), 64),
++    ] {
++        assert_eq!(effective_host_max_wave(min, max, request), expected);
++    }
++}
++
+ #[cfg(test)]
+ mod switch_tests {
+     /// Set in the process [`child`] starts, to what that process expects
+@@ -19531,6 +20037,10 @@ pub(crate) mod pix_test_support {
              pipelines: Mutex::default(),
              budget: OnceLock::new(),
              card_budget: OnceLock::new(),

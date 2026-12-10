@@ -1,0 +1,82 @@
+name: Build RDNA1 test package
+on:
+  push:
+    branches: [test]
+    paths:
+      - '.github/workflows/build-test.yml'
+      - 'larp/**'
+      - 'examples/**'
+      - 'patches/**'
+      - 'docs/rdna1-test.md'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: rdna1-test
+  cancel-in-progress: true
+jobs:
+  build:
+    if: github.ref == 'refs/heads/test'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LARP_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Windows x64 executable and replacement shaders
+        working-directory: larp
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path target/release/larp.exe)) { throw 'Executable not produced' }
+          if (-not (Test-Path target/shader-replace/no-ray)) { throw 'No-ray replacements missing' }
+          if (-not (Test-Path target/shader-replace/heap-2097152)) { throw 'Heap variants missing' }
+      - name: Obtain verified redistributable runtime from previous package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path previous -Force | Out-Null
+          gh release download v0.5.0 --repo $env:GITHUB_REPOSITORY --pattern larp-nomesh-v0.5.0-win64.zip --dir previous
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $old = 'previous/larp-nomesh-v0.5.0-win64.zip'
+          $hash = (Get-FileHash $old -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne 'bdfe20ad761d01d1b3060622c8aca9a6fe8a85144afc752587acae826a66878e') { throw 'Previous package checksum mismatch' }
+          Expand-Archive $old -DestinationPath previous/unpacked
+      - name: Assemble and verify standalone ZIP
+        shell: pwsh
+        run: |
+          $stage = 'dist/package'
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item larp/target/release/larp.exe $stage
+          Copy-Item larp/target/shader-replace $stage -Recurse
+          Copy-Item previous/unpacked/D3D12, previous/unpacked/fidelityfx $stage -Recurse
+          Copy-Item examples/Play-LARP-NoMesh.cmd, examples/Launch-LARP-NoMesh.ps1, README.md, apply.ps1, larp/LICENSE, patches/larp-nomesh-compat.patch $stage
+          Copy-Item docs $stage -Recurse
+          $required = @('larp.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','D3D12/d3d12SDKLayers.dll','fidelityfx/amd_fidelityfx_loader_dx12.dll','fidelityfx/amd_fidelityfx_upscaler_dx12.dll','fidelityfx/amd_fidelityfx_framegeneration_dx12.dll','fidelityfx/amd-fidelityfx-license.md','shader-replace/no-ray','shader-replace/heap-2097152')
+          foreach ($path in $required) {
+            if (-not (Test-Path "$stage/$path")) { throw "Missing package item: $path" }
+          }
+          $zip = 'dist/larp-nomesh-test-win64.zip'
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -CompressionLevel Optimal
+          Expand-Archive $zip -DestinationPath dist/verify
+          foreach ($path in $required) {
+            if (-not (Test-Path "dist/verify/$path")) { throw "Missing ZIP item: $path" }
+          }
+          if ((Get-FileHash "$stage/larp.exe").Hash -ne (Get-FileHash 'dist/verify/larp.exe').Hash) { throw 'Executable ZIP integrity failure' }
+          $sourceFiles = Get-ChildItem "$stage/shader-replace" -File -Recurse
+          foreach ($file in $sourceFiles) {
+            $relative = [IO.Path]::GetRelativePath((Resolve-Path $stage).Path, $file.FullName)
+            $copy = "dist/verify/$relative"
+            if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash $copy).Hash) { throw "Shader ZIP integrity failure: $relative" }
+          }
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  larp-nomesh-test-win64.zip" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+          Write-Host "Verified $($sourceFiles.Count) shader and sidecar files; SHA256 $sha"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: larp-nomesh-test-win64
+          path: |
+            dist/larp-nomesh-test-win64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
