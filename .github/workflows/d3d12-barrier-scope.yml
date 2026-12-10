@@ -33,7 +33,7 @@ jobs:
         shell: pwsh
         run: |
           $failed = $false
-          foreach ($mode in @('grouped','separate','fixed')) {
+          foreach ($mode in @('grouped','separate','fixed','widen-only','common','before','before-widen','before-common','same-list-common')) {
             & .\barrier_scope.exe $mode
             if ($LASTEXITCODE -ne 0) { $failed = $true }
           }
