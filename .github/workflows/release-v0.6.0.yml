@@ -4,6 +4,8 @@ on:
     branches: [test]
     paths:
       - '.github/workflows/release-v0.6.0.yml'
+      - 'examples/Launch-LARP-NoMesh.ps1'
+      - 'tests/nomesh-switch-matrix.ps1'
   workflow_dispatch:
 permissions:
   actions: read

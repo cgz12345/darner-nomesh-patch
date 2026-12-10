@@ -170,18 +170,18 @@ $env:LARP_GAME_DIR = $gameDir
 
 # Auto-wire bundled runtime folders if present beside larp.exe
 $shaderReplace = Join-Path $larpDir 'shader-replace'
-if ((Test-Path $shaderReplace) -and -not (Test-Path Env:LARP_SHADER_REPLACE)) { $env:LARP_SHADER_REPLACE = $shaderReplace }
+if ((Test-Path $shaderReplace) -and [string]::IsNullOrWhiteSpace($env:LARP_SHADER_REPLACE)) { $env:LARP_SHADER_REPLACE = $shaderReplace }
 
 $fsrDir = Join-Path $larpDir 'fidelityfx'
-if ((Test-Path $fsrDir) -and -not (Test-Path Env:LARP_FSR_PATH)) { $env:LARP_FSR_PATH = $fsrDir }
+if ((Test-Path $fsrDir) -and [string]::IsNullOrWhiteSpace($env:LARP_FSR_PATH)) { $env:LARP_FSR_PATH = $fsrDir }
 
 if ($Adapter) { $env:LARP_ADAPTER = $Adapter }
 if ($Resolution) { $env:LARP_RESOLUTION = $Resolution }
 if ($DisplayMode) { $env:LARP_DISPLAY_MODE = $DisplayMode }
-if (-not (Test-Path Env:LARP_ALLOW_NO_RT)) { $env:LARP_ALLOW_NO_RT = '1' }
+if ([string]::IsNullOrWhiteSpace($env:LARP_ALLOW_NO_RT)) { $env:LARP_ALLOW_NO_RT = '1' }
 $env:LARP_SKIP_SHADOW_MESH = $ShadowMode
 $env:LARP_PROMPTS = $Prompts
-if (-not (Test-Path Env:LARP_DSP_REVERB)) { $env:LARP_DSP_REVERB = '0' }
+if ([string]::IsNullOrWhiteSpace($env:LARP_DSP_REVERB)) { $env:LARP_DSP_REVERB = '0' }
 
 if ($DebugDred) {
     $env:LARP_D3D12_DRED = '1'

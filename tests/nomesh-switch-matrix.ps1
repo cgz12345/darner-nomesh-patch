@@ -41,7 +41,8 @@ $names = @($matrix.Keys) + 'LARP_MESH_EMU_BATCH_LIMIT', 'LARP_TEST_CAPTURE'
 $original = @{}
 foreach ($name in $names) { $original[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 function Set-Flag([string]$name, $value) {
-    [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+    if ($null -eq $value) { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
+    else { [Environment]::SetEnvironmentVariable($name, [string]$value, 'Process') }
 }
 function Assert-Flags($actual, $expected) {
     foreach ($name in $expected.Keys) {
