@@ -84,6 +84,29 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/d3d12-repro/render_cpu.py unpack_vs_amd.ll --amd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build textured room regression
+        shell: pwsh
+        run: |
+          $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter dxc.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dxc) { throw 'Windows SDK DXC unavailable' }
+          & $dxc.FullName -T ps_6_6 -E pixel -Fo room_pixel.dxil tests/d3d12-repro/room_scene.hlsl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc.FullName -T vs_6_6 -E reference_vs -Fo room_reference.dxil tests/d3d12-repro/room_scene.hlsl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/d3d12-repro/room_scene.py room
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location larp
+          cargo run --locked -p larp-shader --example render_fixture -- ../room_pixel.dxil ../room_unpack.dxil
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo run --locked -p larp-shader --example render_fixture -- ../room_pixel.dxil ../room_unpack_amd.dxil --amd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          & $dxc.FullName -dumpbin room_unpack_amd.dxil | Out-File -Encoding utf8 room_unpack_amd.ll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install numpy pillow
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/d3d12-repro/room_cpu.py room_unpack_amd.ll room/cpu
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Validate shadow passes without DXR
         shell: pwsh
         run: |
@@ -106,6 +129,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\render_compare.exe --amd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\render_compare.exe --scene
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\render_compare.exe --scene-amd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload room render outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: room-regression-images
+          path: |
+            room/*.ppm
+            room/cpu/*.png
+          if-no-files-found: ignore
 
   larp:
     runs-on: windows-2025

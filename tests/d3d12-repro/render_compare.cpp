@@ -19,7 +19,7 @@ extern "C" {
 __declspec(dllexport) extern const UINT D3D12SDKVersion = 620;
 __declspec(dllexport) const char* D3D12SDKPath = ".\\D3D12\\";
 }
-static constexpr UINT W = 64, H = 64;
+static UINT W = 64, H = 64;
 static void check(HRESULT hr, const char* what) {
     if (FAILED(hr)) {
         std::fprintf(stderr, "%s: 0x%08lx\n", what, static_cast<unsigned long>(hr));
@@ -87,20 +87,27 @@ int main(int argc, char** argv) {
         check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)), "WARP device");
         ComPtr<ID3D12InfoQueue> info;
         check(dev.As(&info), "info queue");
-        D3D12_ROOT_PARAMETER params[2]{};
+        const bool scene = argc == 2 && (std::strcmp(argv[1], "--scene") == 0 || std::strcmp(argv[1], "--scene-amd") == 0);
+        const bool guarded = argc == 2 && (std::strcmp(argv[1], "--amd") == 0 || std::strcmp(argv[1], "--scene-amd") == 0);
+        if (scene) { W = 256; H = 192; }
+        D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[0].Descriptor = {0, 3};
         params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[1].Constants = {0, 0, 1};
-        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
-        D3D12_ROOT_SIGNATURE_DESC rs{2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[2].Descriptor = {1, 3};
+        params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rs{scene ? 3u : 2u, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
         ComPtr<ID3DBlob> blob, errors;
         check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors), "serialize root");
         ComPtr<ID3D12RootSignature> root;
         check(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)), "root signature");
-        const bool guarded = argc == 2 && std::strcmp(argv[1], "--amd") == 0;
-        const auto reference = read("reference_vs.dxil"), generated = read(guarded ? "unpack_vs_amd.dxil" : "unpack_vs.dxil"), ps = read("pixel.dxil");
+        const auto reference = read(scene ? "room_reference.dxil" : "reference_vs.dxil");
+        const auto generated = read(scene ? (guarded ? "room_unpack_amd.dxil" : "room_unpack.dxil") : (guarded ? "unpack_vs_amd.dxil" : "unpack_vs.dxil"));
+        const auto ps = read(scene ? "room_pixel.dxil" : "pixel.dxil");
         auto pipeline = [&](const std::vector<char>& vs) {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
             p.pRootSignature = root.Get();
@@ -118,9 +125,10 @@ int main(int argc, char** argv) {
             p.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
             p.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
             p.RasterizerState.DepthClipEnable = TRUE;
-            p.DepthStencilState.DepthEnable = FALSE;
-            p.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-            p.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+            p.DepthStencilState.DepthEnable = scene;
+            p.DepthStencilState.DepthWriteMask = scene ? D3D12_DEPTH_WRITE_MASK_ALL : D3D12_DEPTH_WRITE_MASK_ZERO;
+            p.DepthStencilState.DepthFunc = scene ? D3D12_COMPARISON_FUNC_LESS : D3D12_COMPARISON_FUNC_ALWAYS;
+            p.DSVFormat = scene ? DXGI_FORMAT_D32_FLOAT : DXGI_FORMAT_UNKNOWN;
             p.DepthStencilState.StencilEnable = FALSE;
             p.DepthStencilState.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
             p.DepthStencilState.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
@@ -155,7 +163,36 @@ int main(int argc, char** argv) {
         UINT64 bytes = 0;
         dev->GetCopyableFootprints(&td, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
         auto result = make(dev.Get(), D3D12_HEAP_TYPE_READBACK, buffer(bytes), D3D12_RESOURCE_STATE_COPY_DEST);
-        auto input = make(dev.Get(), D3D12_HEAP_TYPE_UPLOAD, buffer(224), D3D12_RESOURCE_STATE_GENERIC_READ);
+        const auto initial = scene ? read("room/packed-00.bin") : std::vector<char>(224);
+        const auto initial_ref = scene ? read("room/ref-00.bin") : std::vector<char>(224);
+        const UINT vertices = scene ? UINT(initial.size() / 112 * 6) : 12;
+        auto input = make(dev.Get(), D3D12_HEAP_TYPE_UPLOAD, buffer(initial.size()), D3D12_RESOURCE_STATE_GENERIC_READ);
+        auto ref_input = make(dev.Get(), D3D12_HEAP_TYPE_UPLOAD, buffer(initial_ref.size()), D3D12_RESOURCE_STATE_GENERIC_READ);
+        ComPtr<ID3D12Resource> texture, depth;
+        ComPtr<ID3D12DescriptorHeap> depth_heap;
+        D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
+        auto upload = [&](ID3D12Resource* resource, const void* data, size_t size) {
+            void* map = nullptr;
+            D3D12_RANGE none{0, 0};
+            check(resource->Map(0, &none, &map), "input map");
+            std::memcpy(map, data, size);
+            resource->Unmap(0, nullptr);
+        };
+        if (scene) {
+            auto tex = read("room/texture.bin");
+            texture = make(dev.Get(), D3D12_HEAP_TYPE_UPLOAD, buffer(tex.size()), D3D12_RESOURCE_STATE_GENERIC_READ);
+            upload(texture.Get(), tex.data(), tex.size());
+            auto dd = td;
+            dd.Format = DXGI_FORMAT_D32_FLOAT;
+            dd.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            depth = make(dev.Get(), D3D12_HEAP_TYPE_DEFAULT, dd, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            D3D12_DESCRIPTOR_HEAP_DESC dh{};
+            dh.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+            dh.NumDescriptors = 1;
+            check(dev->CreateDescriptorHeap(&dh, IID_PPV_ARGS(&depth_heap)), "depth heap");
+            dsv = depth_heap->GetCPUDescriptorHandleForHeapStart();
+            dev->CreateDepthStencilView(depth.Get(), nullptr, dsv);
+        }
         D3D12_DESCRIPTOR_HEAP_DESC hd{};
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
         hd.NumDescriptors = 1;
@@ -163,23 +200,25 @@ int main(int argc, char** argv) {
         check(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)), "RTV heap");
         auto rtv = heap->GetCPUDescriptorHandleForHeapStart();
         dev->CreateRenderTargetView(target.Get(), nullptr, rtv);
-        auto render = [&](ID3D12PipelineState* pso, UINT frame) {
+        auto render = [&](ID3D12PipelineState* pso, UINT frame, ID3D12Resource* source) {
             ComPtr<ID3D12CommandAllocator> allocator;
             check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "allocator");
             ComPtr<ID3D12GraphicsCommandList> cmd;
             check(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), pso, IID_PPV_ARGS(&cmd)), "command list");
             const float clear[] = {0, 0, 0, 0};
             cmd->ClearRenderTargetView(rtv, clear, 0, nullptr);
-            cmd->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
+            if (scene) cmd->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+            cmd->OMSetRenderTargets(1, &rtv, FALSE, scene ? &dsv : nullptr);
             D3D12_VIEWPORT vp{0, 0, float(W), float(H), 0, 1};
             D3D12_RECT sc{0, 0, LONG(W), LONG(H)};
             cmd->RSSetViewports(1, &vp);
             cmd->RSSetScissorRects(1, &sc);
             cmd->SetGraphicsRootSignature(root.Get());
-            cmd->SetGraphicsRootShaderResourceView(0, input->GetGPUVirtualAddress());
+            cmd->SetGraphicsRootShaderResourceView(0, source->GetGPUVirtualAddress());
+            if (scene) cmd->SetGraphicsRootShaderResourceView(2, texture->GetGPUVirtualAddress());
             cmd->SetGraphicsRoot32BitConstant(1, frame, 0);
             cmd->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            cmd->DrawInstanced(12, 1, 0, 0);
+            cmd->DrawInstanced(vertices, 1, 0, 0);
             D3D12_RESOURCE_BARRIER barrier{};
             barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             barrier.Transition = {target.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE};
@@ -210,15 +249,25 @@ int main(int argc, char** argv) {
             result->Unmap(0, &written);
             return pixels;
         };
-        for (UINT frame = 0; frame < (guarded ? 4u : 3u); ++frame) {
-            const auto data = packed(frame);
-            void* map = nullptr;
-            D3D12_RANGE none{0, 0};
-            check(input->Map(0, &none, &map), "input map");
-            std::memcpy(map, data.data(), sizeof(data));
-            input->Unmap(0, nullptr);
-            const auto expected = render(a.Get(), frame), actual = render(b.Get(), frame);
-            UINT lit = 0, bad = 0;
+        std::vector<float> previous;
+        UINT changed_frames = 0;
+        for (UINT frame = 0; frame < (scene ? 16u : guarded ? 4u : 3u); ++frame) {
+            if (scene) {
+                char filename[64];
+                std::snprintf(filename, sizeof(filename), "room/packed-%02u.bin", frame);
+                const auto data = read(filename);
+                std::snprintf(filename, sizeof(filename), "room/ref-%02u.bin", frame);
+                const auto ref = read(filename);
+                if (data.size() != initial.size() || ref.size() != initial_ref.size()) throw std::runtime_error("inconsistent room geometry");
+                upload(input.Get(), data.data(), data.size());
+                upload(ref_input.Get(), ref.data(), ref.size());
+            } else {
+                const auto data = packed(frame);
+                upload(input.Get(), data.data(), sizeof(data));
+            }
+            const auto expected = render(a.Get(), frame, scene ? ref_input.Get() : input.Get());
+            const auto actual = render(b.Get(), frame, input.Get());
+            UINT lit = 0, bad = 0, changed = 0;
             for (size_t i = 0; i < expected.size(); i += 4) {
                 lit += expected[i + 3] > 0;
                 bool different = false;
@@ -226,10 +275,27 @@ int main(int argc, char** argv) {
                     different |= !std::isfinite(actual[i + c]) || std::abs(expected[i + c] - actual[i + c]) > 0.0002f;
                 }
                 bad += different;
+                if (!previous.empty()) changed += std::abs(actual[i] - previous[i]) > .01f;
             }
-            std::printf("frame %u: lit=%u, mismatched=%u / %u\n", frame, lit, bad, W * H);
-            if ((frame == 3 ? lit != 0 : lit < 100) || bad) throw std::runtime_error("render mismatch");
+            changed_frames += changed > (W * H / 50);
+            std::printf("frame %u: lit=%u, mismatched=%u / %u, changed=%u\n", frame, lit, bad, W * H, changed);
+            if ((scene ? lit < W * H / 2 : frame == 3 ? lit != 0 : lit < 100) || bad) throw std::runtime_error("render mismatch");
+            if (scene) {
+                char filename[64];
+                std::snprintf(filename, sizeof(filename), "room/%s-%02u.ppm", guarded ? "amd" : "normal", frame);
+                std::ofstream image(filename, std::ios::binary);
+                image << "P6\n" << W << ' ' << H << "\n255\n";
+                for (size_t i = 0; i < actual.size(); i += 4) {
+                    for (UINT c = 0; c < 3; ++c) {
+                        float value = std::fmax(0.f, std::fmin(1.f, actual[i+c]));
+                        image.put(char(std::lround(std::pow(value, 1.f/2.2f) * 255)));
+                    }
+                }
+                if (!image) throw std::runtime_error("write room image");
+            }
+            previous = actual;
         }
+        if (scene && changed_frames < 12) throw std::runtime_error("room not changing across frames");
         CloseHandle(event);
         for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
             SIZE_T n = 0;
