@@ -60,6 +60,10 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+
+fn heap_size_for(kind: Kind, physical: u64) -> u64 {
+    if kind == Kind::Card && physical != 0 && physical < (10 << 30) { 64 << 20 } else { HEAP }
+}
 /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
 const STEP: u64 = 64 << 10;
 
@@ -87,6 +91,7 @@ impl Kind {
 
 struct Heap {
     heap: ID3D12Heap,
+    size: u64,
     /// Free pieces: offset to length, none touching another.
     free: BTreeMap<u64, u64>,
     /// Their bytes.
@@ -95,7 +100,7 @@ struct Heap {
 
 impl Heap {
     fn empty(&self) -> bool {
-        self.free_bytes == HEAP
+        self.free_bytes == self.size
     }
 }
 
@@ -166,8 +171,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
+    let physical = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+    let size = heap_size_for(kind, physical).max(len);
     let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
+        SizeInBytes: size,
         Properties: match kind {
             Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -194,8 +201,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
         return None;
     };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::made::at("heap of placed buffers", size);
+    crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::residency::set_heap(
         device,
         &heap,
@@ -203,10 +210,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
     let mut free = BTreeMap::new();
-    if HEAP > len {
-        free.insert(len, HEAP - len);
+    if size > len {
+        free.insert(len, size - len);
     }
-    let made = Heap { heap: heap.clone(), free, free_bytes: HEAP - len };
+    let made = Heap { heap: heap.clone(), size, free, free_bytes: size - len };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -259,7 +266,7 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
@@ -463,4 +470,18 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+#[test]
+fn small_card_heap_sizes_keep_system_memory_pools_unchanged() {
+    for gib in [4, 6, 8] {
+        assert_eq!(heap_size_for(Kind::Card, gib << 30), 64 << 20);
+        for kind in [Kind::Upload, Kind::ReadBack, Kind::Shared] {
+            assert_eq!(heap_size_for(kind, gib << 30), HEAP);
+        }
+    }
+    for gib in [0, 10, 16, 24] {
+        assert_eq!(heap_size_for(Kind::Card, gib << 30), HEAP);
+    }
 }

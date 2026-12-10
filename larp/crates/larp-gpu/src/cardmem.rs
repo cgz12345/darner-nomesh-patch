@@ -415,7 +415,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::block_size()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -509,7 +509,6 @@ mod tests {
         assert!(reads > 0);
         assert_eq!(read_room(&WORD), (200_000, Some(room_of(200_000))));
     }
-
 
     #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
