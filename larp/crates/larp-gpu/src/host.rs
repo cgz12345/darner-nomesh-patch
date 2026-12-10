@@ -5496,6 +5496,39 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
 
+fn parse_late_most(requested: Option<&str>) -> usize {
+    requested
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| (1..=LATE_MOST).contains(&v))
+        .unwrap_or(LATE_MOST)
+}
+
+fn late_most() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let requested = std::env::var("LARP_MAX_INFLIGHT_LISTS").ok();
+        let effective = parse_late_most(requested.as_deref());
+        tracing::info!(effective, requested = ?requested, "host submissions: in-flight list limit");
+        effective
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn inflight_list_limit_respects_bounds() {
+    for (request, expected) in [
+        (None, 256),
+        (Some("64"), 64),
+        (Some(" 1 "), 1),
+        (Some("256"), 256),
+        (Some("0"), 256),
+        (Some("257"), 256),
+        (Some("invalid"), 256),
+    ] {
+        assert_eq!(parse_late_most(request), expected);
+    }
+}
+
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
@@ -10978,6 +11011,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let limit = late_most();
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -11017,14 +11051,14 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= limit
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }

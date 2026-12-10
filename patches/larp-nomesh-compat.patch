@@ -4498,7 +4498,7 @@ index 0000000..421dfc1
 +    }
 +}
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index b2e423f..089b8fd 100644
+index b2e423f..5b2c009 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
 @@ -77,6 +77,8 @@ pub(crate) struct Host {
@@ -4786,7 +4786,47 @@ index b2e423f..089b8fd 100644
      }
  }
  
-@@ -7823,8 +7967,37 @@ impl Host {
+@@ -5352,6 +5496,39 @@
+ /// all at once ran the slots out before.
+ const LATE_MOST: usize = 256;
+ 
++fn parse_late_most(requested: Option<&str>) -> usize {
++    requested
++        .and_then(|v| v.trim().parse::<usize>().ok())
++        .filter(|&v| (1..=LATE_MOST).contains(&v))
++        .unwrap_or(LATE_MOST)
++}
++
++fn late_most() -> usize {
++    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *LIMIT.get_or_init(|| {
++        let requested = std::env::var("LARP_MAX_INFLIGHT_LISTS").ok();
++        let effective = parse_late_most(requested.as_deref());
++        tracing::info!(effective, requested = ?requested, "host submissions: in-flight list limit");
++        effective
++    })
++}
++
++#[cfg(test)]
++#[test]
++fn inflight_list_limit_respects_bounds() {
++    for (request, expected) in [
++        (None, 256),
++        (Some("64"), 64),
++        (Some(" 1 "), 1),
++        (Some("256"), 256),
++        (Some("0"), 256),
++        (Some("257"), 256),
++        (Some("invalid"), 256),
++    ] {
++        assert_eq!(parse_late_most(request), expected);
++    }
++}
++
+ /// Per host copy, the ranges a submission's shaders may write, as declared
+ /// (address, end).
+ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
+@@ -7823,8 +8000,37 @@ impl Host {
          static MESH: OnceLock<bool> = OnceLock::new();
          *MESH.get_or_init(|| {
              let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
@@ -4826,7 +4866,7 @@ index b2e423f..089b8fd 100644
          })
      }
  
-@@ -7883,6 +8056,43 @@ impl Host {
+@@ -7883,6 +8089,43 @@ impl Host {
          })
      }
  
@@ -4870,7 +4910,7 @@ index b2e423f..089b8fd 100644
      /// A new list, open for recording on one of this thread's allocators.
      #[track_caller]
      pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-@@ -8025,6 +8235,10 @@ impl Host {
+@@ -8025,6 +8268,10 @@ impl Host {
                  stamps: OnceLock::new(),
                  #[cfg(feature = "diagnostics")]
                  barrier_marks: Mutex::default(),
@@ -4881,7 +4921,7 @@ index b2e423f..089b8fd 100644
              })
          }
      }
-@@ -10554,18 +10768,18 @@ impl Host {
+@@ -10554,18 +10801,18 @@ impl Host {
      }
  
      fn send_tile_mappings(
@@ -4908,7 +4948,32 @@ index b2e423f..089b8fd 100644
          send();
      }
  
-@@ -10830,7 +11044,9 @@ impl Host {
+@@ -10764,6 +11011,7 @@
+             crate::list::recycle(lists, &order);
+             return;
+         };
++        let limit = late_most();
+         let most = {
+             let mut line = line();
+             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
+@@ -10803,14 +11051,14 @@
+                 sent_at: sent.sent_at,
+             }));
+             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
+-            *flying >= LATE_MOST
++            *flying >= limit
+         };
+         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
+         RELAY_MOVED.notify_one();
+         crate::submitzones::to(crate::submitzones::Place::Most);
+         if most {
+             // Until there are fewer, not until there are none.
+-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
++            relay_wait(WHY_MOST, |line| line.lists < limit);
+         } else {
+             LINE_MOVED.notify_one();
+         }
+@@ -10830,7 +11078,9 @@ impl Host {
          // SAFETY: a closed list, our queue and the caller's fence.
          unsafe {
              self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -4919,7 +4984,7 @@ index b2e423f..089b8fd 100644
          }
          self.card_sent(crate::queues::GRAPHICS);
          Ok(())
-@@ -11377,6 +11593,16 @@ impl Host {
+@@ -11377,6 +11627,16 @@ impl Host {
              None
          };
          if late {
@@ -4936,7 +5001,7 @@ index b2e423f..089b8fd 100644
              crate::submitzones::to(crate::submitzones::Place::Execute);
              let signalled = crate::submitzones::host(|| {
                  // The compute queue's lists and the relay's fetch go to the
-@@ -11401,6 +11627,12 @@ impl Host {
+@@ -11401,6 +11661,12 @@ impl Host {
                  Ok(sent) => sent,
                  Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
              };
@@ -4949,7 +5014,7 @@ index b2e423f..089b8fd 100644
              let mut closed: Vec<Closed> = Vec::new();
              let mut backs: Vec<(usize, usize)> = Vec::new();
              let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
-@@ -11658,6 +11890,10 @@ impl Host {
+@@ -11658,6 +11924,10 @@ impl Host {
      /// command in a diagnostics build, the program in one without; or, in
      /// lists that never started, the pipelines they bind).
      fn removal_data(&self, runs: &[&HostList]) -> String {
@@ -4960,7 +5025,7 @@ index b2e423f..089b8fd 100644
          let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
              // vkd3d-proton has only the settings, as stubs: no data.
              return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
-@@ -11687,14 +11923,9 @@ impl Host {
+@@ -11687,14 +11957,9 @@ impl Host {
                  ] {
                      let mut names = Vec::new();
                      let mut node = head;
@@ -4978,7 +5043,7 @@ index b2e423f..089b8fd 100644
                          names.push(format!("{name} (type {})", n.AllocationType.0));
                          node = n.pNext;
                      }
-@@ -11702,6 +11933,7 @@ impl Host {
+@@ -11702,6 +11967,7 @@ impl Host {
                          text.push_str(&format!("; {what} {names:?}"));
                      }
                  }
@@ -4986,7 +5051,7 @@ index b2e423f..089b8fd 100644
                  text.push_str(&crate::shadow::near(va));
                  text.push_str(&crate::descriptor::host::near_heaps(va));
              }
-@@ -11726,14 +11958,22 @@ impl Host {
+@@ -11726,14 +11992,22 @@ impl Host {
              // Every list's progress (done/count), in the runtime's order.
              let mut progress = Vec::new();
              let mut node = crumbs.pHeadAutoBreadcrumbNode;
@@ -5011,7 +5076,7 @@ index b2e423f..089b8fd 100644
              // No list in flight and no faulting address: the GPU was not
              // stopped in a command of ours. The removal came from outside the
              // lists (the driver itself, e.g. NVIDIA's shader heap filled, or
-@@ -11745,11 +11985,19 @@ impl Host {
+@@ -11745,11 +12019,19 @@ impl Host {
                  );
              }
              let mut plain = crumbs.pHeadAutoBreadcrumbNode;
@@ -5036,7 +5101,7 @@ index b2e423f..089b8fd 100644
                      text.push_str(&format!(
                          "; a list stopped at command {done} of {} (op {})",
                          p.BreadcrumbCount, history[done as usize].0
-@@ -11758,7 +12006,7 @@ impl Host {
+@@ -11758,7 +12040,7 @@ impl Host {
                      let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
                      // The k-th marker command is the k-th note.
                      let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
@@ -5045,7 +5110,7 @@ index b2e423f..089b8fd 100644
                          history
                              .iter()
                              .enumerate()
-@@ -11771,10 +12019,11 @@ impl Host {
+@@ -11771,10 +12053,11 @@ impl Host {
                              .collect()
                      });
                      if done > 0 {
@@ -5060,7 +5125,7 @@ index b2e423f..089b8fd 100644
                      }
                  }
                  plain = p.pNext;
-@@ -11992,6 +12241,10 @@ impl HostList {
+@@ -11992,6 +12275,10 @@ impl HostList {
      }
  
      pub(crate) fn close(&self) {
@@ -5071,7 +5136,7 @@ index b2e423f..089b8fd 100644
          crate::query::close(self);
          self.card_budget_out();
          // The fills held for the close (`crate::fillclose`), on the thread
-@@ -12023,6 +12276,192 @@ impl HostList {
+@@ -12023,6 +12310,192 @@ impl HostList {
          self.closed_side(LEASE_LIST);
      }
  
@@ -5264,7 +5329,7 @@ index b2e423f..089b8fd 100644
      /// Opens the list for recording on one of this thread's allocators,
      /// with nothing of its last recording kept. Only after the list's last
      /// submission finished (a host list is submitted again only after
-@@ -12092,9 +12531,20 @@ impl HostList {
+@@ -12092,9 +12565,20 @@ impl HostList {
      fn clear(&self) {
          self._alive.used();
          self.id.store(fresh_id(), Ordering::Relaxed);
@@ -5285,7 +5350,7 @@ index b2e423f..089b8fd 100644
              for held in &self.held_lately {
                  held.store(0, Ordering::Relaxed);
              }
-@@ -15171,6 +15621,7 @@ impl Meter {
+@@ -15171,6 +15655,7 @@ impl Meter {
              crate::cardzones::report();
              crate::shadow::memory_line();
              crate::descriptor::fill_line();
@@ -5293,7 +5358,7 @@ index b2e423f..089b8fd 100644
              if let Some(report) = ON_EVERY_REPORT.get() {
                  report();
              }
-@@ -18191,6 +18642,35 @@ impl Host {
+@@ -18191,6 +18676,35 @@ impl Host {
          }
      }
  
@@ -5329,7 +5394,7 @@ index b2e423f..089b8fd 100644
      /// Title memory synchronized with enhanced barriers. Creating the buffer
      /// with an initial layout keeps copies and shader accesses in the same
      /// barrier model, including when a copy destination becomes a source in
-@@ -19058,7 +19538,7 @@ mod lazy_touch_and_submit_tests {
+@@ -19058,7 +19572,7 @@ mod lazy_touch_and_submit_tests {
          );
          assert_eq!(
              operations(false),
@@ -5338,7 +5403,7 @@ index b2e423f..089b8fd 100644
          );
      }
  
-@@ -19160,6 +19640,32 @@ mod lazy_touch_and_submit_tests {
+@@ -19160,6 +19674,32 @@ mod lazy_touch_and_submit_tests {
  #[cfg(test)]
  pub(crate) mod wait_test_support;
  
@@ -5371,7 +5436,7 @@ index b2e423f..089b8fd 100644
  #[cfg(test)]
  mod switch_tests {
      /// Set in the process [`child`] starts, to what that process expects
-@@ -19531,6 +20037,10 @@ pub(crate) mod pix_test_support {
+@@ -19531,6 +20071,10 @@ pub(crate) mod pix_test_support {
              pipelines: Mutex::default(),
              budget: OnceLock::new(),
              card_budget: OnceLock::new(),

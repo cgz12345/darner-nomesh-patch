@@ -9,7 +9,7 @@ For RX 5700 XT reports #13, #19 and #21, use a clean copy of the test build and 
 Run these commands separately in PowerShell, starting with default settings:
 
 ```powershell
-Remove-Item Env:LARP_HOST_MAX_WAVE,Env:LARP_MESH_EMU_BATCH,Env:LARP_MESH_EMU_BATCH_LIMIT,Env:LARP_ONE_QUEUE -ErrorAction SilentlyContinue
+Remove-Item Env:LARP_HOST_MAX_WAVE,Env:LARP_MESH_EMU_BATCH,Env:LARP_MESH_EMU_BATCH_LIMIT,Env:LARP_ONE_QUEUE,Env:LARP_MAX_INFLIGHT_LISTS -ErrorAction SilentlyContinue
 .\Launch-LARP-NoMesh.ps1 -DebugDred
 ```
 
@@ -45,4 +45,14 @@ $env:LARP_ONE_QUEUE = '1'
 Remove-Item Env:LARP_ONE_QUEUE
 ```
 
-Report the effective wave and batch lines, first-scene survival time, latest DRED breadcrumbs and debug-layer errors, frame rate and whether ownership warnings remain. Keep these switches diagnostic only until A/B results support a narrowly scoped default fix. Do not mix binaries or shader replacements from different builds.
+Then test reduced in-flight command-list depth alone:
+
+```powershell
+$env:LARP_MAX_INFLIGHT_LISTS = '64'
+.\Launch-LARP-NoMesh.ps1 -DebugDred
+Remove-Item Env:LARP_MAX_INFLIGHT_LISTS
+```
+
+The default is 256; valid overrides are 1–256. The threshold triggers waiting after a submission, so a single large submission can exceed it. It does not split submissions or change shader output. If 64 still hangs, repeat with 32. A different stall or degraded throughput must also be reported; do not treat this experiment as a confirmed fix.
+
+Report the effective wave, batch and in-flight limit lines, first-scene survival time, latest DRED breadcrumbs and debug-layer errors, frame rate and whether ownership warnings remain. Keep these switches diagnostic only until A/B results support a narrowly scoped default fix. Do not mix binaries or shader replacements from different builds.
