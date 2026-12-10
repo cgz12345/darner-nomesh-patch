@@ -134,6 +134,10 @@ fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
         .filter(|value| value.is_finite() && *value > 0.0)
 }
 
+pub(crate) fn valid_pre_exposure(value: f32) -> f32 {
+    if value.is_finite() && value > 0.0 { value } else { 1.0 }
+}
+
 fn pre_exposure_override() -> Option<f32> {
     *PRE_EXPOSURE
         .get_or_init(|| parse_pre_exposure(std::env::var("LARP_FSR_PRE_EXPOSURE").ok().as_deref()))
@@ -455,6 +459,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     d.pre_exposure = pre_exposure;
                 }
             }
+            d.pre_exposure = valid_pre_exposure(d.pre_exposure);
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             let mut history = runtime.history.lock().unwrap_or_else(|e| e.into_inner());
             temporal_reset = history.reset(title.render, title.upscale, temporal_reset);
@@ -544,7 +549,17 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_pre_exposure, parse_without_auto_exposure};
+    use super::{parse_pre_exposure, parse_without_auto_exposure, valid_pre_exposure};
+
+    #[test]
+    fn pre_exposure_dispatch_preserves_valid_values() {
+        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, -0.0, 0.0] {
+            assert_eq!(valid_pre_exposure(x), 1.0);
+        }
+        for x in [f32::MIN_POSITIVE, 0.001, 0.25, 1.0, 8.0, f32::MAX] {
+            assert_eq!(valid_pre_exposure(x).to_bits(), x.to_bits());
+        }
+    }
 
     #[test]
     fn auto_exposure_override_only_disables_explicitly() {

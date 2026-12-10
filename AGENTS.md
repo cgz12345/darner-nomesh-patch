@@ -16,7 +16,7 @@ This repository (`cgz12345/larp-nomesh-patch`) is **100% AI-built** and designed
 | `crates/larp-shader/src/emit/mesh_emu.rs` | Translates console `HwStage::Ms` to `cs_6_6` (explicit DXIL `WaveSize`, finite off-screen culling `(-2,-2,-2,1)`) + synthesized `unpack_vertex_shader` (`vs_6_6`). |
 | `crates/larp-gpu/src/mesh_emu.rs` | 64-slot HBM2/VRAM ring buffer, 3-phase batched compute dispatch, `PREP_FAST` UAV barrier, DRED command markers, `v100_mesh_emu_full_e2e_test`. |
 | `crates/larp-gpu/src/draw.rs` | Emulated mesh dispatch, `LARP_SKIP_SHADOW_MESH=far\|keep=N\|1` cascade filtering, `LARP_SKIP_PIPELINES`. |
-| `crates/larp-gpu/src/ambient.rs` | Non-RT indirect GI & water reflection fallback (`room_luma * 0.25`, capped `<= 0.15`, min `0.02`; `0.0` on RT GPUs). |
+| `crates/larp-gpu/src/ambient.rs` | Non-RT diffuse GI uses 80x45 probes plus depth-validated reprojected screen rays; legacy fallback and 160x90 reflection misses remain. Adaptive floor max 0.15, min 0.01; off on RT GPUs. |
 | `crates/larp-gpu/src/host.rs` & `sparse.rs` | Cross-queue `UpdateTileMappings` sync (D3D12 error `1047`), Windows AMD detection (`set_host_amd`). |
 | `crates/larp-shader/src/emit/lower.rs`, `shader.rs`, `mod.rs` | Windows AMD pixel-shader fixes (`LARP_HEAP_FIRST_LANE`, `LARP_NO_LIVE_QUADS`), no-barycentrics fallback, perspective UV fix (`mode = 2`). |
 | `crates/larp-gpu/src/shader_cache.rs` | `VSH2` cache fingerprint including `mesh_emulation`, `no_barycentrics`, `heap_first_lane`, and `no_live_quads`. |

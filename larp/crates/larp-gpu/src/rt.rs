@@ -235,6 +235,10 @@ fn make_ready() -> Option<Ready> {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
         return None;
     }
+    if larp_shader::emit::sites::missed() {
+        tracing::info!("host ray tracing: intentionally disabled by LARP_RT_MISS; using the non-RT path");
+        return None;
+    }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;

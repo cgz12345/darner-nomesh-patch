@@ -18,7 +18,8 @@
 //! `CS_CacheScreenSpaceRadiance`, the frame before) is averaged in 64x36
 //! cells, and every point gets the mean of the cells weighted by the share of
 //! its surroundings they cover, as a directional value (first-order harmonics
-//! at 160x90 points, taken between them by depth).
+//! at 160x90 points, taken between them by depth). Non-RT diffuse uses
+//! 80x45 probes with a depth-validated reprojected ray correction.
 //!
 //! What it assumes: what is not on screen sends out what is (with a slow
 //! mean of the last seconds, so that turning into a dark corner is not black
@@ -410,7 +411,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#define RS "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -422,6 +423,11 @@ cbuffer Set : register(b0) {
     float follow; float most; float air; float once;
     uint chroma_scrub;
     float least;
+    uint hybrid;
+    uint frame_lo;
+    uint frame_hi; uint camera_valid; float camera_near; float camera_tan;
+    float4 camera_right; float4 camera_up; float4 camera_forward; float4 camera_at;
+    float camera_far; float camera_aspect; float unused0; float unused1;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -432,6 +438,25 @@ RWStructuredBuffer<float4> cells : register(u1);
 // Three a point: red, green and blue, each a mean and a direction.
 RWStructuredBuffer<float4> points : register(u2);
 #define POINTS_READY (PX * PY * 3)
+#define HX 320
+#define HY 180
+#define TX 80
+#define TY 45
+#define SNAP_META (SHARES + 25 * CELLS)
+#define HIST_META (SNAP_META + 6)
+#define SNAP_DEPTH (HIST_META + 6)
+#define HIST_DEPTH (SNAP_DEPTH + HX * HY)
+#define TRACE (HIST_DEPTH + HX * HY)
+
+uint2 probe_grid() {
+    return hybrid != 0 ? uint2(TX, TY) : uint2(PX, PY);
+}
+
+uint2 ready_grid() {
+    float2 g = points[POINTS_READY].yz;
+    return all(g == float2(TX, TY)) ? uint2(TX, TY) : uint2(PX, PY);
+}
+
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // `LARP_AMBIENT_HOLD` (#305): the slow mean's share of a point's light (0:
 // the old 0.2), and the mean falls four times slower than it rises, so a lamp
@@ -448,6 +473,173 @@ float3 seen(int2 p, float2 size) {
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
+
+
+float camera_z(float d, float n, float f) {
+    return min(n * f / max(n + saturate(d) * (f - n), 1e-6), 1000.0);
+}
+
+float3 camera_seen(int2 p) {
+    float2 size = float2(width, height);
+    p = clamp(p, int2(0, 0), int2(size) - 1);
+    float d = depth.Load(int3(p, 0));
+    if (isnan(d) || isinf(d) || d < 0.0 || d > 1.0) return float3(0.0, 0.0, 1000.0);
+    float z = camera_z(d, camera_near, camera_far);
+    float2 uv = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    return float3(uv.x * camera_tan * camera_aspect * z, -uv.y * camera_tan * z, z);
+}
+
+bool history_valid() {
+    float4 h = cells[HIST_META];
+    uint old_lo = asuint(h.x), old_hi = asuint(h.y);
+    bool adjacent = old_lo == 0xffffffffu ? frame_lo == 0 && frame_hi == old_hi + 1
+                                        : frame_lo == old_lo + 1 && frame_hi == old_hi;
+    float4 projection = cells[HIST_META + 1];
+    return camera_valid != 0 && h.z == 1.0 && adjacent &&
+        abs(projection.z - camera_aspect) < 0.02 * camera_aspect &&
+        abs(projection.x - camera_tan) < 0.2 * camera_tan &&
+        dot(cells[HIST_META + 4].xyz, camera_forward.xyz) > 0.5 &&
+        length(cells[HIST_META + 5].xyz - camera_at.xyz) < 15.0;
+}
+
+#ifdef SNAPSHOT
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void snapshot(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= HX || id.y >= HY) return;
+    if (id.x == 0 && id.y == 0) {
+        cells[SNAP_META] = float4(asfloat(frame_lo), asfloat(frame_hi), float(camera_valid), camera_near);
+        cells[SNAP_META + 1] = float4(camera_tan, camera_far, camera_aspect, 0);
+        cells[SNAP_META + 2] = camera_right;
+        cells[SNAP_META + 3] = camera_up;
+        cells[SNAP_META + 4] = camera_forward;
+        cells[SNAP_META + 5] = camera_at;
+    }
+    if (camera_valid == 0) return;
+    int2 p = int2((float2(id.xy) + 0.5) / float2(HX, HY) * float2(width, height));
+    float z = camera_seen(p).z;
+    cells[SNAP_DEPTH + id.y * HX + id.x] = float4(z, 0, 0, 0);
+}
+#endif
+
+#ifdef LINK_HISTORY
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void link_history(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= HX || id.y >= HY) return;
+    float4 saved = cells[SNAP_META];
+    float4 proj = cells[SNAP_META + 1];
+    bool valid = camera_valid != 0 && saved.z == 1.0 &&
+        asuint(saved.x) == frame_lo && asuint(saved.y) == frame_hi &&
+        abs(saved.w - camera_near) < 1e-4 &&
+        all(abs(proj.xyz - float3(camera_tan, camera_far, camera_aspect)) < 1e-3) &&
+        all(abs(cells[SNAP_META + 2].xyz - camera_right.xyz) < 1e-4) &&
+        all(abs(cells[SNAP_META + 3].xyz - camera_up.xyz) < 1e-4) &&
+        all(abs(cells[SNAP_META + 4].xyz - camera_forward.xyz) < 1e-4) &&
+        all(abs(cells[SNAP_META + 5].xyz - camera_at.xyz) < 1e-3);
+    if (id.x == 0 && id.y == 0) {
+        cells[HIST_META] = float4(saved.xy, valid ? 1.0 : 0.0, saved.w);
+        for (uint i = 1; i < 6; ++i) cells[HIST_META + i] = cells[SNAP_META + i];
+    }
+    if (valid) cells[HIST_DEPTH + id.y * HX + id.x] = cells[SNAP_DEPTH + id.y * HX + id.x];
+}
+#endif
+
+#ifdef TRACE_DIFFUSE
+float3 camera_normal(int2 p, float3 c) {
+    float3 l = camera_seen(p + int2(-1, 0));
+    float3 r = camera_seen(p + int2(1, 0));
+    float3 u = camera_seen(p + int2(0, -1));
+    float3 d = camera_seen(p + int2(0, 1));
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    return dot(n, c) > 0.0 ? -n : n;
+}
+
+float4 trace_hit(float3 origin, float3 ray, float first,
+                 float3 old_right, float3 old_up, float3 old_forward, float3 old_at,
+                 float2 old_projection) {
+    float prev_gap = -1e4;
+    float t = first;
+    [loop]
+    for (uint k = 0; k < 20; ++k) {
+        float3 q = origin + ray * t;
+        if (q.z <= 0.01 || t >= 20.0) break;
+        float2 uv = float2(q.x / (q.z * camera_tan * camera_aspect),
+                          -q.y / (q.z * camera_tan)) * 0.5 + 0.5;
+        if (any(uv < 0.0) || any(uv >= 1.0)) break;
+        int2 texel = min(int2(uv * float2(width, height)), int2(width, height) - 1);
+        float3 surface = camera_seen(texel);
+        float gap = q.z - surface.z;
+        float bias = 0.025 + 0.008 * q.z;
+        float thickness = 0.10 + 0.025 * q.z;
+        if (k > 0 && surface.z < 400.0 && prev_gap < -bias && gap >= -bias && gap < thickness) {
+            float3 world = camera_at.xyz + surface.x * camera_right.xyz +
+                           surface.y * camera_up.xyz + surface.z * camera_forward.xyz - old_at;
+            float3 old = float3(dot(world, old_right), dot(world, old_up), dot(world, old_forward));
+            if (old.z <= 0.01 || any(isnan(old)) || any(isinf(old))) return 0;
+            float2 old_uv = float2(old.x / (old.z * old_projection.x * old_projection.y),
+                                  -old.y / (old.z * old_projection.x)) * 0.5 + 0.5;
+            if (any(old_uv < 0.0) || any(old_uv >= 1.0)) return 0;
+            uint2 old_texel = min(uint2(old_uv * float2(HX, HY)), uint2(HX-1, HY-1));
+            float old_z = cells[HIST_DEPTH + old_texel.y * HX + old_texel.x].x;
+            if (isnan(old_z) || isinf(old_z) || old_z <= 0 || old_z >= 1000 ||
+                abs(old_z - old.z) >= 0.05 + 0.035 * old.z) return 0;
+            uint2 cell = min(uint2(old_uv * float2(CX, CY)), uint2(CX-1, CY-1));
+            float3 rgb = cells[cell.y * CX + cell.x].rgb;
+            if (any(isnan(rgb)) || any(isinf(rgb))) return 0;
+            return float4(max(rgb, 0.0), 1.0);
+        }
+        if (gap > thickness) break;
+        prev_gap = gap;
+        t *= 1.35;
+    }
+    return 0;
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void trace_diffuse(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= TX || id.y >= TY) return;
+    uint at = TRACE + id.y * TX + id.x;
+    if (!history_valid() || cells[CELLS].a == 0.0) {
+        cells[at] = 0;
+        return;
+    }
+    int2 p = int2((float2(id.xy) + 0.5) / float2(TX, TY) * float2(width, height));
+    float3 c = camera_seen(p);
+    if (c.z >= 400.0 || any(isnan(c)) || any(isinf(c))) {
+        cells[at] = 0;
+        return;
+    }
+    float3 n = camera_normal(p, c);
+    if (any(isnan(n)) || any(isinf(n))) {
+        cells[at] = 0;
+        return;
+    }
+    float3 axis = abs(n.y) > 0.9 ? float3(1, 0, 0) : float3(0, 1, 0);
+    float3 tangent = normalize(cross(axis, n));
+    float3 bitangent = cross(n, tangent);
+    float3 origin = c + n * max(0.025, 0.006 * c.z);
+    float3 old_right = cells[HIST_META + 2].xyz;
+    float3 old_up = cells[HIST_META + 3].xyz;
+    float3 old_forward = cells[HIST_META + 4].xyz;
+    float3 old_at = cells[HIST_META + 5].xyz;
+    float2 old_projection = cells[HIST_META + 1].xz;
+    float4 sum = 0;
+    [loop]
+    for (uint i = 0; i < 24; ++i) {
+        float rr = (float(i) + 0.5) / 24.0;
+        float si, co;
+        sincos(float(i) * 2.399963, si, co);
+        float3 ray = sqrt(rr) * (co * tangent + si * bitangent) + sqrt(1.0 - rr) * n;
+        sum += trace_hit(origin, ray, max(0.05, 0.015 * c.z),
+                         old_right, old_up, old_forward, old_at, old_projection);
+    }
+    cells[at] = sum / 24.0;
+}
+#endif
 
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
@@ -508,9 +700,10 @@ groupshared float3 sh_clight[128];
 [numthreads(16, 8, 1)]
 void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     // The CPU can record a keep ahead of a gather that executes first.
-    bool valid = (cells[CELLS].a != 0.0) && (at.x < PX && at.y < PY);
+    uint2 grid = probe_grid();
+    bool valid = (cells[CELLS].a != 0.0) && (at.x < grid.x && at.y < grid.y);
     float2 size = float2(width, height);
-    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0, 0, 1);
+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(grid)), size) : float3(0, 0, 1);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
@@ -537,17 +730,20 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
         }
         GroupMemoryBarrierWithGroupSync();
     }
-    if (!valid) return;
+    if (!valid) {
+        if (at.x == 0 && at.y == 0) points[POINTS_READY] = 0;
+        return;
+    }
     whole = max(whole, 1e-6);
     float inv_whole = rcp(whole);
     light *= inv_whole;
     toward *= inv_whole;
-    uint at0 = (at.y * PX + at.x) * 3;
+    uint at0 = (at.y * grid.x + at.x) * 3;
     points[at0] = float4(red * inv_whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
     // The UAV barrier after this dispatch makes the points and flag visible together.
-    if (at0 == 0) points[POINTS_READY] = float4(1, 0, 0, 0);
+    if (at0 == 0) points[POINTS_READY] = float4(1, float2(grid), 0);
 }
 #endif
 
@@ -568,8 +764,9 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h || at.z >= d) return;
     float4 room = cells[CELLS];
     if (room.a == 0.0) return;
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
+    uint2 grid = ready_grid();
+    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(grid)), grid - 1);
+    uint at0 = (q.y * grid.x + q.x) * 3;
     float3 seen_there = room.rgb;
     if (points[POINTS_READY].x > 0.0) {
         seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
@@ -614,17 +811,18 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     if (dot(n, c) > 0.0) n = -n;
     float3 v = normalize(c);
     float3 ray = v - 2.0 * dot(v, n) * n;
-    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+    uint2 grid = ready_grid();
+    float2 g = (float2(p) + 0.5) / size * float2(grid) - 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
     float sum = 0;
     for (int k = 0; k < 4; k++) {
-        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
+        float z = seen(int2((float2(q) + 0.5) * size / float2(grid)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 3;
+        uint at0 = (q.y * grid.x + q.x) * 3;
         sr += wgt * points[at0];
         sg += wgt * points[at0 + 1];
         sb += wgt * points[at0 + 2];
@@ -662,8 +860,9 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     if (room.a == 0.0) return;
     float3 found = room.rgb;
     if (points[POINTS_READY].x > 0.0) {
-        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-        uint at0 = (q.y * PX + q.x) * 3;
+        uint2 grid = ready_grid();
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(grid)), grid - 1);
+        uint at0 = (q.y * grid.x + q.x) * 3;
         float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
         found = lerp(seen_there, found, 0.2);
     }
@@ -732,20 +931,23 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
-    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
+    uint2 grid = ready_grid();
+    float2 g = (float2(p) + 0.5) / size * float2(grid) - 0.5 + (noise - 0.5) * 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
+    float4 traced = 0;
     float sum = 0;
     for (int k = 0; k < 4; k++) {
-        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
+        float z = seen(int2((float2(q) + 0.5) * size / float2(grid)), size).z;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * PX + q.x) * 3;
+        uint at0 = (q.y * grid.x + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
+        if (hybrid != 0 && all(grid == uint2(TX, TY))) traced += w * cells[TRACE + q.y * TX + q.x];
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
@@ -754,6 +956,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 room = cells[CELLS].rgb;
     room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
     found = lerp(found, room, MEAN_SHARE) * level * open;
+    if (hybrid != 0 && all(grid == uint2(TX, TY))) {
+        traced /= max(sum, 1e-6);
+        if (!any(isnan(traced)) && !any(isinf(traced))) {
+            float confidence = saturate(traced.w);
+            found = found * (1.0 - 0.5 * confidence) + 0.5 * max(traced.rgb, 0.0);
+        }
+    }
     // Indoor dark-scene safety floor: when no direct light/sun is visible on screen
     // (e.g., interior cutscene close-ups), screen-space radiance decays toward 0.
     // Keep a gentle room-tinted GI floor (modulated by depth AO `open`) so faces
@@ -767,11 +976,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
         floor_tint = lerp(floor_tint, room_chroma, 0.35);
     }
     // Minimal non-RT dark-cutscene safety floor: scales proportionally with
-    // `room_luma` (capped at `FLOOR`, default 0.15) with a tiny 0.02 minimum so
+    // `room_luma` (capped at `FLOOR`, default 0.15) with a tiny 0.01 minimum so
     // pitch-black non-RT interior cutscenes never collapse to 0.0, while daytime,
     // indoor, and night lighting retain their scene-dependent variation.
     float adaptive_floor = (FLOOR > 0.0)
-        ? min(FLOOR, max(min(FLOOR, 0.02), room_luma * 0.25))
+        ? min(FLOOR, max(min(FLOOR, 0.01), room_luma * 0.25))
         : 0.0;
     float3 floor_light = floor_tint * (adaptive_floor * open);
     found = (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
@@ -821,13 +1030,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
 
 /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 /// places in them of the band's top and floor (`most`, `least`).
-const WORDS: usize = 14;
+const WORDS: usize = 40;
 const MOST: usize = 9;
 const LEAST: usize = 13;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45) * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
@@ -860,12 +1069,19 @@ fn air_room_asked() -> bool {
     }
 }
 
+struct HybridPass {
+    snapshot: ID3D12PipelineState,
+    link: ID3D12PipelineState,
+    trace: ID3D12PipelineState,
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    hybrid: Option<HybridPass>,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
@@ -904,6 +1120,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    let hybrid = (|| -> windows::core::Result<HybridPass> {
+        Ok(HybridPass {
+            snapshot: pipeline("SNAPSHOT", s!("snapshot"))?,
+            link: pipeline("LINK_HISTORY", s!("link_history"))?,
+            trace: pipeline("TRACE_DIFFUSE", s!("trace_diffuse"))?,
+        })
+    })().inspect_err(|e| tracing::warn!(error = %e, "no history-aware diffuse light; keeping the legacy estimate")).ok();
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -917,6 +1140,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        hybrid,
         raise,
         air,
         reflect,
@@ -1145,6 +1369,7 @@ pub(crate) struct Views {
     pub(crate) slices: u32,
     /// The size of the depth (the image's but for [`Role::Miss`]).
     pub(crate) depth_size: [u32; 2],
+    pub(crate) history_depth: bool,
 }
 
 /// For the line every ten seconds: what the stand-in for reflections did.
@@ -1275,6 +1500,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
             "a stand-in for reflections without the scene's depth (LARP_AMBIENT_SPECULAR_BOUND=1)"
         );
     });
+    list.ambient_used();
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let mut words = [0u32; WORDS];
@@ -1299,6 +1525,43 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         uav_barrier(l);
     }
     true
+}
+
+fn camera_words(words: &mut [u32; WORDS], size: [u32; 2], frame: u64, camera: Option<crate::dlssfg::Camera>) {
+    words[15] = frame as u32;
+    words[16] = (frame >> 32) as u32;
+    words[17] = 0;
+    let Some(c) = camera else { return };
+    if frame == 0 || size.contains(&0) || !c.matrix.iter().flatten().all(|v| v.is_finite()) {
+        return;
+    }
+    let dot = |a: [f32; 4], b: [f32; 4]| (0..3).map(|i| a[i] * b[i]).sum::<f32>();
+    let [right, up, back, at] = c.matrix;
+    let unit = |v| (dot(v, v) - 1.0).abs() < 0.02;
+    let square = |a,b| dot(a,b).abs() < 0.02;
+    let near = c.near.min(c.far);
+    let far = c.near.max(c.far);
+    let tan = (c.fov_degrees.to_radians() * 0.5).tan();
+    let aspect = size[0] as f32 / size[1] as f32;
+    if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)
+        && c.near.is_finite() && c.far.is_finite() && near.is_finite() && far.is_finite()
+        && near > 0.0 && far > near && (near * far).is_finite()
+        && c.fov_degrees.is_finite() && (1.0..175.0).contains(&c.fov_degrees)
+        && tan.is_finite() && tan > 0.0 && c.aspect.is_finite() && c.aspect > 0.0
+        && (aspect - c.aspect).abs() < 0.02 * c.aspect) {
+        return;
+    }
+    words[17] = 1;
+    words[18] = near.to_bits();
+    words[19] = tan.to_bits();
+    let forward = [-back[0], -back[1], -back[2], 0.0];
+    for (i, row) in [right, up, forward, at].into_iter().enumerate() {
+        for j in 0..4 {
+            words[20 + i * 4 + j] = row[j].to_bits();
+        }
+    }
+    words[36] = far.to_bits();
+    words[37] = c.aspect.to_bits();
 }
 
 /// After the title's program of that role, in `list` with the program's view
@@ -1332,6 +1595,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
         }
     }
+    list.ambient_used();
     list.keep(&pass.cells);
     list.keep(&pass.points);
     let [strength, radius] = shade();
@@ -1349,6 +1613,22 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
+    let hybrid = pass.hybrid.as_ref().filter(|_| !crate::rt::on());
+    if hybrid.is_some() && matches!(role, Role::Resolve | Role::Radiance) {
+        words[14] = u32::from(role == Role::Resolve && constant == 0.0);
+        let camera = if role == Role::Radiance || views.history_depth {
+            crate::dlssfg::current_camera()
+        } else {
+            None
+        };
+        camera_words(&mut words, views.depth_size, crate::frame::current(), camera);
+        if role == Role::Resolve {
+            static CAMERA_SAID: std::sync::Once = std::sync::Once::new();
+            if words[17] != 0 {
+                CAMERA_SAID.call_once(|| tracing::info!("non-RT diffuse: history-aware screen tracer has a usable viewport record"));
+            }
+        }
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1370,6 +1650,13 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Radiance => {
                 run(&pass.keep, 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
+                if let Some(h) = hybrid {
+                    if words[17] != 0 {
+                        run(&h.link, 40, 23, 1);
+                    } else {
+                        run(&h.link, 1, 1, 1);
+                    }
+                }
             }
             Role::Air | Role::Alpha => {
                 run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
@@ -1377,9 +1664,21 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 10, 12, 1);
+                    if let Some(h) = hybrid {
+                        run(&pass.gather, 5, 6, 1);
+                        run(&h.trace, 10, 6, 1);
+                    } else {
+                        run(&pass.gather, 10, 12, 1);
+                    }
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if let Some(h) = hybrid {
+                    if words[17] != 0 {
+                        run(&h.snapshot, 40, 23, 1);
+                    } else {
+                        run(&h.snapshot, 1, 1, 1);
+                    }
+                }
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
@@ -1406,6 +1705,9 @@ mod tests {
             ("KEEP", s!("mean")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
+            ("SNAPSHOT", s!("snapshot")),
+            ("LINK_HISTORY", s!("link_history")),
+            ("TRACE_DIFFUSE", s!("trace_diffuse")),
             ("RAISE", s!("raise")),
             ("AIR", s!("clear_air")),
             ("AIR\n#define AIR_ROOM", s!("clear_air")),
@@ -1416,6 +1718,31 @@ mod tests {
             let code = crate::host::compile(&format!("#define {part}\n#define FLOOR 0.55\n{SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
+    }
+
+    #[test]
+    fn history_camera_words_reject_bad_views_and_keep_frame_tags() {
+        let camera = crate::dlssfg::Camera {
+            matrix: [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[2.0,3.0,4.0,1.0]],
+            near: 0.1,
+            far: 1000.0,
+            fov_degrees: 60.0,
+            aspect: 16.0/9.0,
+        };
+        let mut words = [0u32; WORDS];
+        camera_words(&mut words, [1920,1080], 0x1_0000_0002, Some(camera));
+        assert_eq!(&words[15..18], &[2,1,1]);
+        assert_eq!(f32::from_bits(words[30]), -1.0);
+        assert_eq!(f32::from_bits(words[32]), 2.0);
+        assert_eq!(f32::from_bits(words[36]), 1000.0);
+        camera_words(&mut words, [1024,1024], 3, Some(camera));
+        assert_eq!(words[17], 0);
+        camera_words(&mut words, [1920,1080], 3, Some(crate::dlssfg::Camera { near: f32::NAN, ..camera }));
+        assert_eq!(words[17], 0);
+        camera_words(&mut words, [1920,1080], 0, Some(camera));
+        assert_eq!(words[17], 0);
+        camera_words(&mut words, [1920,1080], 4, None);
+        assert_eq!(words[17], 0);
     }
 
     /// In dark interiors or menus, the near air cap must not exceed the local

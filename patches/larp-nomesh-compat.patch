@@ -76,12 +76,32 @@ index 813e4cf..d284dfa 100644
                              compile_failed.lock().unwrap().push((index, e));
                          }
                      }
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 4f9c459..b1594a1 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -243,6 +243,7 @@ pub fn run(
+     crate::hooks::global_tables(&hash, image.base());
+     crate::hooks::descriptor_tables(&hash, image.base());
+     crate::hooks::wcheap_final(&hash, image.base());
++    crate::hooks::camera_source(&hash, image.base());
+     dlss(&hash, &image)?;
+     if larp_hle::modules::d3d12x::virtual_hud()
+         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
+@@ -496,7 +497,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+     }
+     if crate::hooks::upscaler_mode(image.base(), &mode) {
+         // Frame generation goes by the upscaler dispatch's inputs.
+-        crate::hooks::camera_source(hash, image.base());
+         // Each generator's answer: NGX's where DLSS's prepare made it
+         // ready, AMD's where its runtime loads (`larp_hle::ffx::prepare`).
+         for line in larp_hle::dlssfg::prepare() {
 diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
 new file mode 100644
-index 0000000..a88b497
+index 0000000..4fb9440
 --- /dev/null
 +++ b/crates/larp-gpu/src/ambient.rs
-@@ -0,0 +1,1500 @@
+@@ -0,0 +1,1827 @@
 +#![allow(dead_code)]
 +//! A stand-in for the indirect light the title traces rays for.
 +//!
@@ -102,7 +122,8 @@ index 0000000..a88b497
 +//! `CS_CacheScreenSpaceRadiance`, the frame before) is averaged in 64x36
 +//! cells, and every point gets the mean of the cells weighted by the share of
 +//! its surroundings they cover, as a directional value (first-order harmonics
-+//! at 160x90 points, taken between them by depth).
++//! at 160x90 points, taken between them by depth). Non-RT diffuse uses
++//! 80x45 probes with a depth-validated reprojected ray correction.
 +//!
 +//! What it assumes: what is not on screen sends out what is (with a slow
 +//! mean of the last seconds, so that turning into a dark corner is not black
@@ -494,7 +515,7 @@ index 0000000..a88b497
 +}
 +
 +const SOURCE: &str = r#"
-+#define RS "RootConstants(num32BitConstants=14, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
++#define RS "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
 +#define CX 64
 +#define CY 36
 +#define CELLS (CX * CY)
@@ -506,6 +527,11 @@ index 0000000..a88b497
 +    float follow; float most; float air; float once;
 +    uint chroma_scrub;
 +    float least;
++    uint hybrid;
++    uint frame_lo;
++    uint frame_hi; uint camera_valid; float camera_near; float camera_tan;
++    float4 camera_right; float4 camera_up; float4 camera_forward; float4 camera_at;
++    float camera_far; float camera_aspect; float unused0; float unused1;
 +};
 +Texture2D<float> depth : register(t0);
 +// Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -516,6 +542,25 @@ index 0000000..a88b497
 +// Three a point: red, green and blue, each a mean and a direction.
 +RWStructuredBuffer<float4> points : register(u2);
 +#define POINTS_READY (PX * PY * 3)
++#define HX 320
++#define HY 180
++#define TX 80
++#define TY 45
++#define SNAP_META (SHARES + 25 * CELLS)
++#define HIST_META (SNAP_META + 6)
++#define SNAP_DEPTH (HIST_META + 6)
++#define HIST_DEPTH (SNAP_DEPTH + HX * HY)
++#define TRACE (HIST_DEPTH + HX * HY)
++
++uint2 probe_grid() {
++    return hybrid != 0 ? uint2(TX, TY) : uint2(PX, PY);
++}
++
++uint2 ready_grid() {
++    float2 g = points[POINTS_READY].yz;
++    return all(g == float2(TX, TY)) ? uint2(TX, TY) : uint2(PX, PY);
++}
++
 +static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 +// `LARP_AMBIENT_HOLD` (#305): the slow mean's share of a point's light (0:
 +// the old 0.2), and the mean falls four times slower than it rises, so a lamp
@@ -532,6 +577,173 @@ index 0000000..a88b497
 +    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
 +    return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 +}
++
++
++float camera_z(float d, float n, float f) {
++    return min(n * f / max(n + saturate(d) * (f - n), 1e-6), 1000.0);
++}
++
++float3 camera_seen(int2 p) {
++    float2 size = float2(width, height);
++    p = clamp(p, int2(0, 0), int2(size) - 1);
++    float d = depth.Load(int3(p, 0));
++    if (isnan(d) || isinf(d) || d < 0.0 || d > 1.0) return float3(0.0, 0.0, 1000.0);
++    float z = camera_z(d, camera_near, camera_far);
++    float2 uv = (float2(p) + 0.5) / size * 2.0 - 1.0;
++    return float3(uv.x * camera_tan * camera_aspect * z, -uv.y * camera_tan * z, z);
++}
++
++bool history_valid() {
++    float4 h = cells[HIST_META];
++    uint old_lo = asuint(h.x), old_hi = asuint(h.y);
++    bool adjacent = old_lo == 0xffffffffu ? frame_lo == 0 && frame_hi == old_hi + 1
++                                        : frame_lo == old_lo + 1 && frame_hi == old_hi;
++    float4 projection = cells[HIST_META + 1];
++    return camera_valid != 0 && h.z == 1.0 && adjacent &&
++        abs(projection.z - camera_aspect) < 0.02 * camera_aspect &&
++        abs(projection.x - camera_tan) < 0.2 * camera_tan &&
++        dot(cells[HIST_META + 4].xyz, camera_forward.xyz) > 0.5 &&
++        length(cells[HIST_META + 5].xyz - camera_at.xyz) < 15.0;
++}
++
++#ifdef SNAPSHOT
++[RootSignature(RS)]
++[numthreads(8, 8, 1)]
++void snapshot(uint3 id : SV_DispatchThreadID) {
++    if (id.x >= HX || id.y >= HY) return;
++    if (id.x == 0 && id.y == 0) {
++        cells[SNAP_META] = float4(asfloat(frame_lo), asfloat(frame_hi), float(camera_valid), camera_near);
++        cells[SNAP_META + 1] = float4(camera_tan, camera_far, camera_aspect, 0);
++        cells[SNAP_META + 2] = camera_right;
++        cells[SNAP_META + 3] = camera_up;
++        cells[SNAP_META + 4] = camera_forward;
++        cells[SNAP_META + 5] = camera_at;
++    }
++    if (camera_valid == 0) return;
++    int2 p = int2((float2(id.xy) + 0.5) / float2(HX, HY) * float2(width, height));
++    float z = camera_seen(p).z;
++    cells[SNAP_DEPTH + id.y * HX + id.x] = float4(z, 0, 0, 0);
++}
++#endif
++
++#ifdef LINK_HISTORY
++[RootSignature(RS)]
++[numthreads(8, 8, 1)]
++void link_history(uint3 id : SV_DispatchThreadID) {
++    if (id.x >= HX || id.y >= HY) return;
++    float4 saved = cells[SNAP_META];
++    float4 proj = cells[SNAP_META + 1];
++    bool valid = camera_valid != 0 && saved.z == 1.0 &&
++        asuint(saved.x) == frame_lo && asuint(saved.y) == frame_hi &&
++        abs(saved.w - camera_near) < 1e-4 &&
++        all(abs(proj.xyz - float3(camera_tan, camera_far, camera_aspect)) < 1e-3) &&
++        all(abs(cells[SNAP_META + 2].xyz - camera_right.xyz) < 1e-4) &&
++        all(abs(cells[SNAP_META + 3].xyz - camera_up.xyz) < 1e-4) &&
++        all(abs(cells[SNAP_META + 4].xyz - camera_forward.xyz) < 1e-4) &&
++        all(abs(cells[SNAP_META + 5].xyz - camera_at.xyz) < 1e-3);
++    if (id.x == 0 && id.y == 0) {
++        cells[HIST_META] = float4(saved.xy, valid ? 1.0 : 0.0, saved.w);
++        for (uint i = 1; i < 6; ++i) cells[HIST_META + i] = cells[SNAP_META + i];
++    }
++    if (valid) cells[HIST_DEPTH + id.y * HX + id.x] = cells[SNAP_DEPTH + id.y * HX + id.x];
++}
++#endif
++
++#ifdef TRACE_DIFFUSE
++float3 camera_normal(int2 p, float3 c) {
++    float3 l = camera_seen(p + int2(-1, 0));
++    float3 r = camera_seen(p + int2(1, 0));
++    float3 u = camera_seen(p + int2(0, -1));
++    float3 d = camera_seen(p + int2(0, 1));
++    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
++    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
++    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
++    return dot(n, c) > 0.0 ? -n : n;
++}
++
++float4 trace_hit(float3 origin, float3 ray, float first,
++                 float3 old_right, float3 old_up, float3 old_forward, float3 old_at,
++                 float2 old_projection) {
++    float prev_gap = -1e4;
++    float t = first;
++    [loop]
++    for (uint k = 0; k < 20; ++k) {
++        float3 q = origin + ray * t;
++        if (q.z <= 0.01 || t >= 20.0) break;
++        float2 uv = float2(q.x / (q.z * camera_tan * camera_aspect),
++                          -q.y / (q.z * camera_tan)) * 0.5 + 0.5;
++        if (any(uv < 0.0) || any(uv >= 1.0)) break;
++        int2 texel = min(int2(uv * float2(width, height)), int2(width, height) - 1);
++        float3 surface = camera_seen(texel);
++        float gap = q.z - surface.z;
++        float bias = 0.025 + 0.008 * q.z;
++        float thickness = 0.10 + 0.025 * q.z;
++        if (k > 0 && surface.z < 400.0 && prev_gap < -bias && gap >= -bias && gap < thickness) {
++            float3 world = camera_at.xyz + surface.x * camera_right.xyz +
++                           surface.y * camera_up.xyz + surface.z * camera_forward.xyz - old_at;
++            float3 old = float3(dot(world, old_right), dot(world, old_up), dot(world, old_forward));
++            if (old.z <= 0.01 || any(isnan(old)) || any(isinf(old))) return 0;
++            float2 old_uv = float2(old.x / (old.z * old_projection.x * old_projection.y),
++                                  -old.y / (old.z * old_projection.x)) * 0.5 + 0.5;
++            if (any(old_uv < 0.0) || any(old_uv >= 1.0)) return 0;
++            uint2 old_texel = min(uint2(old_uv * float2(HX, HY)), uint2(HX-1, HY-1));
++            float old_z = cells[HIST_DEPTH + old_texel.y * HX + old_texel.x].x;
++            if (isnan(old_z) || isinf(old_z) || old_z <= 0 || old_z >= 1000 ||
++                abs(old_z - old.z) >= 0.05 + 0.035 * old.z) return 0;
++            uint2 cell = min(uint2(old_uv * float2(CX, CY)), uint2(CX-1, CY-1));
++            float3 rgb = cells[cell.y * CX + cell.x].rgb;
++            if (any(isnan(rgb)) || any(isinf(rgb))) return 0;
++            return float4(max(rgb, 0.0), 1.0);
++        }
++        if (gap > thickness) break;
++        prev_gap = gap;
++        t *= 1.35;
++    }
++    return 0;
++}
++
++[RootSignature(RS)]
++[numthreads(8, 8, 1)]
++void trace_diffuse(uint3 id : SV_DispatchThreadID) {
++    if (id.x >= TX || id.y >= TY) return;
++    uint at = TRACE + id.y * TX + id.x;
++    if (!history_valid() || cells[CELLS].a == 0.0) {
++        cells[at] = 0;
++        return;
++    }
++    int2 p = int2((float2(id.xy) + 0.5) / float2(TX, TY) * float2(width, height));
++    float3 c = camera_seen(p);
++    if (c.z >= 400.0 || any(isnan(c)) || any(isinf(c))) {
++        cells[at] = 0;
++        return;
++    }
++    float3 n = camera_normal(p, c);
++    if (any(isnan(n)) || any(isinf(n))) {
++        cells[at] = 0;
++        return;
++    }
++    float3 axis = abs(n.y) > 0.9 ? float3(1, 0, 0) : float3(0, 1, 0);
++    float3 tangent = normalize(cross(axis, n));
++    float3 bitangent = cross(n, tangent);
++    float3 origin = c + n * max(0.025, 0.006 * c.z);
++    float3 old_right = cells[HIST_META + 2].xyz;
++    float3 old_up = cells[HIST_META + 3].xyz;
++    float3 old_forward = cells[HIST_META + 4].xyz;
++    float3 old_at = cells[HIST_META + 5].xyz;
++    float2 old_projection = cells[HIST_META + 1].xz;
++    float4 sum = 0;
++    [loop]
++    for (uint i = 0; i < 24; ++i) {
++        float rr = (float(i) + 0.5) / 24.0;
++        float si, co;
++        sincos(float(i) * 2.399963, si, co);
++        float3 ray = sqrt(rr) * (co * tangent + si * bitangent) + sqrt(1.0 - rr) * n;
++        sum += trace_hit(origin, ray, max(0.05, 0.015 * c.z),
++                         old_right, old_up, old_forward, old_at, old_projection);
++    }
++    cells[at] = sum / 24.0;
++}
++#endif
 +
 +#ifdef KEEP
 +RWTexture2D<float3> radiance : register(u0);
@@ -592,9 +804,10 @@ index 0000000..a88b497
 +[numthreads(16, 8, 1)]
 +void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
 +    // The CPU can record a keep ahead of a gather that executes first.
-+    bool valid = (cells[CELLS].a != 0.0) && (at.x < PX && at.y < PY);
++    uint2 grid = probe_grid();
++    bool valid = (cells[CELLS].a != 0.0) && (at.x < grid.x && at.y < grid.y);
 +    float2 size = float2(width, height);
-+    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size) : float3(0, 0, 1);
++    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(grid)), size) : float3(0, 0, 1);
 +    float r2 = 0.25 + 0.0025 * p.z * p.z;
 +    float whole = 0;
 +    float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
@@ -621,17 +834,20 @@ index 0000000..a88b497
 +        }
 +        GroupMemoryBarrierWithGroupSync();
 +    }
-+    if (!valid) return;
++    if (!valid) {
++        if (at.x == 0 && at.y == 0) points[POINTS_READY] = 0;
++        return;
++    }
 +    whole = max(whole, 1e-6);
 +    float inv_whole = rcp(whole);
 +    light *= inv_whole;
 +    toward *= inv_whole;
-+    uint at0 = (at.y * PX + at.x) * 3;
++    uint at0 = (at.y * grid.x + at.x) * 3;
 +    points[at0] = float4(red * inv_whole - light.r * toward, light.r);
 +    points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
 +    points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
 +    // The UAV barrier after this dispatch makes the points and flag visible together.
-+    if (at0 == 0) points[POINTS_READY] = float4(1, 0, 0, 0);
++    if (at0 == 0) points[POINTS_READY] = float4(1, float2(grid), 0);
 +}
 +#endif
 +
@@ -652,8 +868,9 @@ index 0000000..a88b497
 +    if (at.x >= w || at.y >= h || at.z >= d) return;
 +    float4 room = cells[CELLS];
 +    if (room.a == 0.0) return;
-+    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-+    uint at0 = (q.y * PX + q.x) * 3;
++    uint2 grid = ready_grid();
++    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(grid)), grid - 1);
++    uint at0 = (q.y * grid.x + q.x) * 3;
 +    float3 seen_there = room.rgb;
 +    if (points[POINTS_READY].x > 0.0) {
 +        seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
@@ -698,17 +915,18 @@ index 0000000..a88b497
 +    if (dot(n, c) > 0.0) n = -n;
 +    float3 v = normalize(c);
 +    float3 ray = v - 2.0 * dot(v, n) * n;
-+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
++    uint2 grid = ready_grid();
++    float2 g = (float2(p) + 0.5) / size * float2(grid) - 0.5;
 +    int2 g0 = int2(floor(g));
 +    float2 f = g - float2(g0);
 +    float4 sr = 0, sg = 0, sb = 0;
 +    float sum = 0;
 +    for (int k = 0; k < 4; k++) {
-+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
++        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
++        float z = seen(int2((float2(q) + 0.5) * size / float2(grid)), size).z;
 +        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
 +        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-+        uint at0 = (q.y * PX + q.x) * 3;
++        uint at0 = (q.y * grid.x + q.x) * 3;
 +        sr += wgt * points[at0];
 +        sg += wgt * points[at0 + 1];
 +        sb += wgt * points[at0 + 2];
@@ -746,8 +964,9 @@ index 0000000..a88b497
 +    if (room.a == 0.0) return;
 +    float3 found = room.rgb;
 +    if (points[POINTS_READY].x > 0.0) {
-+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-+        uint at0 = (q.y * PX + q.x) * 3;
++        uint2 grid = ready_grid();
++        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(grid)), grid - 1);
++        uint at0 = (q.y * grid.x + q.x) * 3;
 +        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
 +        found = lerp(seen_there, found, 0.2);
 +    }
@@ -816,20 +1035,23 @@ index 0000000..a88b497
 +    if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
 +    // Between the four points around, those at its own depth first; which
 +    // four is dithered a little.
-+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5 + (noise - 0.5) * 0.5;
++    uint2 grid = ready_grid();
++    float2 g = (float2(p) + 0.5) / size * float2(grid) - 0.5 + (noise - 0.5) * 0.5;
 +    int2 g0 = int2(floor(g));
 +    float2 f = g - float2(g0);
 +    float4 sr = 0, sg = 0, sb = 0;
++    float4 traced = 0;
 +    float sum = 0;
 +    for (int k = 0; k < 4; k++) {
-+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
-+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
++        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
++        float z = seen(int2((float2(q) + 0.5) * size / float2(grid)), size).z;
 +        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
 +        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-+        uint at0 = (q.y * PX + q.x) * 3;
++        uint at0 = (q.y * grid.x + q.x) * 3;
 +        sr += w * points[at0];
 +        sg += w * points[at0 + 1];
 +        sb += w * points[at0 + 2];
++        if (hybrid != 0 && all(grid == uint2(TX, TY))) traced += w * cells[TRACE + q.y * TX + q.x];
 +        sum += w;
 +    }
 +    float3 all = float3(sr.w, sg.w, sb.w) / sum;
@@ -838,6 +1060,13 @@ index 0000000..a88b497
 +    float3 room = cells[CELLS].rgb;
 +    room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
 +    found = lerp(found, room, MEAN_SHARE) * level * open;
++    if (hybrid != 0 && all(grid == uint2(TX, TY))) {
++        traced /= max(sum, 1e-6);
++        if (!any(isnan(traced)) && !any(isinf(traced))) {
++            float confidence = saturate(traced.w);
++            found = found * (1.0 - 0.5 * confidence) + 0.5 * max(traced.rgb, 0.0);
++        }
++    }
 +    // Indoor dark-scene safety floor: when no direct light/sun is visible on screen
 +    // (e.g., interior cutscene close-ups), screen-space radiance decays toward 0.
 +    // Keep a gentle room-tinted GI floor (modulated by depth AO `open`) so faces
@@ -851,11 +1080,11 @@ index 0000000..a88b497
 +        floor_tint = lerp(floor_tint, room_chroma, 0.35);
 +    }
 +    // Minimal non-RT dark-cutscene safety floor: scales proportionally with
-+    // `room_luma` (capped at `FLOOR`, default 0.15) with a tiny 0.02 minimum so
++    // `room_luma` (capped at `FLOOR`, default 0.15) with a tiny 0.01 minimum so
 +    // pitch-black non-RT interior cutscenes never collapse to 0.0, while daytime,
 +    // indoor, and night lighting retain their scene-dependent variation.
 +    float adaptive_floor = (FLOOR > 0.0)
-+        ? min(FLOOR, max(min(FLOOR, 0.02), room_luma * 0.25))
++        ? min(FLOOR, max(min(FLOOR, 0.01), room_luma * 0.25))
 +        : 0.0;
 +    float3 floor_light = floor_tint * (adaptive_floor * open);
 +    found = (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
@@ -905,13 +1134,13 @@ index 0000000..a88b497
 +
 +/// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
 +/// places in them of the band's top and floor (`most`, `least`).
-+const WORDS: usize = 14;
++const WORDS: usize = 40;
 +const MOST: usize = 9;
 +const LEAST: usize = 13;
 +
 +/// Bytes of the cells' buffer and of the points'.
 +const CELLS: u64 = 64 * 36;
-+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
++const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45) * 16;
 +// Includes the readiness element at POINTS_READY in the shaders.
 +const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 +
@@ -944,12 +1173,19 @@ index 0000000..a88b497
 +    }
 +}
 +
++struct HybridPass {
++    snapshot: ID3D12PipelineState,
++    link: ID3D12PipelineState,
++    trace: ID3D12PipelineState,
++}
++
 +struct Pass {
 +    root: ID3D12RootSignature,
 +    keep: ID3D12PipelineState,
 +    mean: ID3D12PipelineState,
 +    place: ID3D12PipelineState,
 +    gather: ID3D12PipelineState,
++    hybrid: Option<HybridPass>,
 +    raise: ID3D12PipelineState,
 +    air: ID3D12PipelineState,
 +    reflect: ID3D12PipelineState,
@@ -988,6 +1224,13 @@ index 0000000..a88b497
 +    let mean = pipeline("KEEP", s!("mean"))?;
 +    let place = pipeline("PLACE", s!("place"))?;
 +    let gather = pipeline("GATHER", s!("gather"))?;
++    let hybrid = (|| -> windows::core::Result<HybridPass> {
++        Ok(HybridPass {
++            snapshot: pipeline("SNAPSHOT", s!("snapshot"))?,
++            link: pipeline("LINK_HISTORY", s!("link_history"))?,
++            trace: pipeline("TRACE_DIFFUSE", s!("trace_diffuse"))?,
++        })
++    })().inspect_err(|e| tracing::warn!(error = %e, "no history-aware diffuse light; keeping the legacy estimate")).ok();
 +    let raise = pipeline("RAISE", s!("raise"))?;
 +    let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
 +    let reflect = pipeline("REFLECT", s!("reflect_light"))?;
@@ -1001,6 +1244,7 @@ index 0000000..a88b497
 +        mean,
 +        place,
 +        gather,
++        hybrid,
 +        raise,
 +        air,
 +        reflect,
@@ -1229,6 +1473,7 @@ index 0000000..a88b497
 +    pub(crate) slices: u32,
 +    /// The size of the depth (the image's but for [`Role::Miss`]).
 +    pub(crate) depth_size: [u32; 2],
++    pub(crate) history_depth: bool,
 +}
 +
 +/// For the line every ten seconds: what the stand-in for reflections did.
@@ -1359,6 +1604,7 @@ index 0000000..a88b497
 +            "a stand-in for reflections without the scene's depth (LARP_AMBIENT_SPECULAR_BOUND=1)"
 +        );
 +    });
++    list.ambient_used();
 +    list.keep(&pass.cells);
 +    list.keep(&pass.points);
 +    let mut words = [0u32; WORDS];
@@ -1383,6 +1629,43 @@ index 0000000..a88b497
 +        uav_barrier(l);
 +    }
 +    true
++}
++
++fn camera_words(words: &mut [u32; WORDS], size: [u32; 2], frame: u64, camera: Option<crate::dlssfg::Camera>) {
++    words[15] = frame as u32;
++    words[16] = (frame >> 32) as u32;
++    words[17] = 0;
++    let Some(c) = camera else { return };
++    if frame == 0 || size.contains(&0) || !c.matrix.iter().flatten().all(|v| v.is_finite()) {
++        return;
++    }
++    let dot = |a: [f32; 4], b: [f32; 4]| (0..3).map(|i| a[i] * b[i]).sum::<f32>();
++    let [right, up, back, at] = c.matrix;
++    let unit = |v| (dot(v, v) - 1.0).abs() < 0.02;
++    let square = |a,b| dot(a,b).abs() < 0.02;
++    let near = c.near.min(c.far);
++    let far = c.near.max(c.far);
++    let tan = (c.fov_degrees.to_radians() * 0.5).tan();
++    let aspect = size[0] as f32 / size[1] as f32;
++    if !(unit(right) && unit(up) && unit(back) && square(right, up) && square(up, back) && square(back, right)
++        && c.near.is_finite() && c.far.is_finite() && near.is_finite() && far.is_finite()
++        && near > 0.0 && far > near && (near * far).is_finite()
++        && c.fov_degrees.is_finite() && (1.0..175.0).contains(&c.fov_degrees)
++        && tan.is_finite() && tan > 0.0 && c.aspect.is_finite() && c.aspect > 0.0
++        && (aspect - c.aspect).abs() < 0.02 * c.aspect) {
++        return;
++    }
++    words[17] = 1;
++    words[18] = near.to_bits();
++    words[19] = tan.to_bits();
++    let forward = [-back[0], -back[1], -back[2], 0.0];
++    for (i, row) in [right, up, forward, at].into_iter().enumerate() {
++        for j in 0..4 {
++            words[20 + i * 4 + j] = row[j].to_bits();
++        }
++    }
++    words[36] = far.to_bits();
++    words[37] = c.aspect.to_bits();
 +}
 +
 +/// After the title's program of that role, in `list` with the program's view
@@ -1416,6 +1699,7 @@ index 0000000..a88b497
 +            tracing::info!(?role, size = ?views.size, level, constant, "a stand-in for the indirect light");
 +        }
 +    }
++    list.ambient_used();
 +    list.keep(&pass.cells);
 +    list.keep(&pass.points);
 +    let [strength, radius] = shade();
@@ -1433,6 +1717,22 @@ index 0000000..a88b497
 +    words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
 +    words[12] = u32::from(chroma_scrub());
 +    words[LEAST] = least.to_bits();
++    let hybrid = pass.hybrid.as_ref().filter(|_| !crate::rt::on());
++    if hybrid.is_some() && matches!(role, Role::Resolve | Role::Radiance) {
++        words[14] = u32::from(role == Role::Resolve && constant == 0.0);
++        let camera = if role == Role::Radiance || views.history_depth {
++            crate::dlssfg::current_camera()
++        } else {
++            None
++        };
++        camera_words(&mut words, views.depth_size, crate::frame::current(), camera);
++        if role == Role::Resolve {
++            static CAMERA_SAID: std::sync::Once = std::sync::Once::new();
++            if words[17] != 0 {
++                CAMERA_SAID.call_once(|| tracing::info!("non-RT diffuse: history-aware screen tracer has a usable viewport record"));
++            }
++        }
++    }
 +    let l = &list.list;
 +    // SAFETY: an open list with the heap of the views set; the title's
 +    // program has just used both views, so their textures are in the states
@@ -1454,6 +1754,13 @@ index 0000000..a88b497
 +            Role::Radiance => {
 +                run(&pass.keep, 8, 9, 1);
 +                run(&pass.mean, 1, 1, 1);
++                if let Some(h) = hybrid {
++                    if words[17] != 0 {
++                        run(&h.link, 40, 23, 1);
++                    } else {
++                        run(&h.link, 1, 1, 1);
++                    }
++                }
 +            }
 +            Role::Air | Role::Alpha => {
 +                run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
@@ -1461,9 +1768,21 @@ index 0000000..a88b497
 +            Role::Resolve => {
 +                if constant == 0.0 {
 +                    run(&pass.place, 8, 9, 1);
-+                    run(&pass.gather, 10, 12, 1);
++                    if let Some(h) = hybrid {
++                        run(&pass.gather, 5, 6, 1);
++                        run(&h.trace, 10, 6, 1);
++                    } else {
++                        run(&pass.gather, 10, 12, 1);
++                    }
 +                }
 +                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
++                if let Some(h) = hybrid {
++                    if words[17] != 0 {
++                        run(&h.snapshot, 40, 23, 1);
++                    } else {
++                        run(&h.snapshot, 1, 1, 1);
++                    }
++                }
 +            }
 +            Role::Miss => {
 +                // The points afresh, from this frame's depth: the diffuse
@@ -1490,6 +1809,9 @@ index 0000000..a88b497
 +            ("KEEP", s!("mean")),
 +            ("PLACE", s!("place")),
 +            ("GATHER", s!("gather")),
++            ("SNAPSHOT", s!("snapshot")),
++            ("LINK_HISTORY", s!("link_history")),
++            ("TRACE_DIFFUSE", s!("trace_diffuse")),
 +            ("RAISE", s!("raise")),
 +            ("AIR", s!("clear_air")),
 +            ("AIR\n#define AIR_ROOM", s!("clear_air")),
@@ -1500,6 +1822,31 @@ index 0000000..a88b497
 +            let code = crate::host::compile(&format!("#define {part}\n#define FLOOR 0.55\n{SOURCE}"), entry, s!("cs_5_1"));
 +            assert!(code.is_ok(), "{part}: {:?}", code.err());
 +        }
++    }
++
++    #[test]
++    fn history_camera_words_reject_bad_views_and_keep_frame_tags() {
++        let camera = crate::dlssfg::Camera {
++            matrix: [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[2.0,3.0,4.0,1.0]],
++            near: 0.1,
++            far: 1000.0,
++            fov_degrees: 60.0,
++            aspect: 16.0/9.0,
++        };
++        let mut words = [0u32; WORDS];
++        camera_words(&mut words, [1920,1080], 0x1_0000_0002, Some(camera));
++        assert_eq!(&words[15..18], &[2,1,1]);
++        assert_eq!(f32::from_bits(words[30]), -1.0);
++        assert_eq!(f32::from_bits(words[32]), 2.0);
++        assert_eq!(f32::from_bits(words[36]), 1000.0);
++        camera_words(&mut words, [1024,1024], 3, Some(camera));
++        assert_eq!(words[17], 0);
++        camera_words(&mut words, [1920,1080], 3, Some(crate::dlssfg::Camera { near: f32::NAN, ..camera }));
++        assert_eq!(words[17], 0);
++        camera_words(&mut words, [1920,1080], 0, Some(camera));
++        assert_eq!(words[17], 0);
++        camera_words(&mut words, [1920,1080], 4, None);
++        assert_eq!(words[17], 0);
 +    }
 +
 +    /// In dark interiors or menus, the near air cap must not exceed the local
@@ -2046,11 +2393,35 @@ index 848e6fa..da14500 100644
  /// Makes the host descriptor for what the title wrote at `handle`, if it
  /// is in a shader-visible heap.
  fn mirror(handle: u64, by: host::By) {
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 3109631..08b99e5 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1748,7 +1748,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+             map.set_f32(c"Sharpness", 0.0);
+             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Width", render[0]);
+             map.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", render[1]);
+-            map.set_f32(c"DLSS.Pre.Exposure", if pre_exposure == 0.0 { 1.0 } else { pre_exposure });
++            map.set_f32(c"DLSS.Pre.Exposure", crate::fsr::valid_pre_exposure(pre_exposure));
+             map.set_f32(c"DLSS.Exposure.Scale", 1.0);
+             map.set_f32(c"FrameTimeDeltaInMsec", frame_ms);
+             // SAFETY: an open host list, a live feature and its map.
 diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
-index 00676d0..74c10fc 100644
+index 00676d0..96e12fa 100644
 --- a/crates/larp-gpu/src/dlssfg.rs
 +++ b/crates/larp-gpu/src/dlssfg.rs
-@@ -801,7 +801,7 @@ struct InputCopies {
+@@ -397,6 +397,10 @@ pub struct Camera {
+ 
+ static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
+ 
++pub(crate) fn current_camera() -> Option<Camera> {
++    CAMERA_SOURCE.get().and_then(|read| read())
++}
++
+ /// Sets what reads the title's camera on the thread that records its
+ /// upscaler dispatch. Without one no frame is generated.
+ pub fn set_camera_source(source: fn() -> Option<Camera>) {
+@@ -801,7 +805,7 @@ struct InputCopies {
      depth: ID3D12Resource,
      vectors: ID3D12Resource,
      /// Width, height and format of the title's two textures.
@@ -2059,7 +2430,7 @@ index 00676d0..74c10fc 100644
  }
  
  /// A frame's inputs, from its dispatch to its present.
-@@ -821,11 +821,12 @@ struct Inputs {
+@@ -821,11 +825,12 @@ struct Inputs {
      camera: Option<Camera>,
  }
  
@@ -2074,7 +2445,7 @@ index 00676d0..74c10fc 100644
  static PENDING_ANY: AtomicBool = AtomicBool::new(false);
  
  /// The inputs of the dispatch last submitted, until a present takes them.
-@@ -850,12 +851,53 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
+@@ -850,12 +855,53 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
  static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
  static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
  
@@ -2106,14 +2477,14 @@ index 00676d0..74c10fc 100644
 +        quality: desc.SampleDesc.Quality,
 +    };
 +    (desc, key)
- }
- 
++}
++
 +fn valid_frame_inputs(sizes: [[u32; 2]; 2], shapes: [InputShape; 2], jitter: [f32; 2], scale: [f32; 2]) -> bool {
 +    sizes.into_iter().zip(shapes).all(|(size, shape)| {
 +        !size.contains(&0) && u64::from(size[0]) <= shape.width && size[1] <= shape.height
 +    }) && jitter.into_iter().chain(scale).all(f32::is_finite)
-+}
-+
+ }
+ 
 +#[test]
 +fn frame_inputs_reject_out_of_bounds_and_nonfinite_values() {
 +    let shape = InputShape {
@@ -2131,7 +2502,7 @@ index 00676d0..74c10fc 100644
  /// A texture of ours like `desc`, in `state`.
  pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
      let host = crate::host::host()?;
-@@ -889,9 +931,14 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
+@@ -889,9 +935,14 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
      let (depth_desc, depth_key) = describe(depth);
      let (vectors_desc, vectors_key) = describe(vectors);
      let mut slot = held(&COPIES);
@@ -2147,7 +2518,7 @@ index 00676d0..74c10fc 100644
      // As the title's, less what only its own use needs: a copy is written
      // by copies and read by the feature.
      let like = |mut desc: D3D12_RESOURCE_DESC| {
-@@ -906,11 +953,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
+@@ -906,11 +957,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
      });
      COPIES_MADE.fetch_add(1, Relaxed);
      tracing::debug!(
@@ -2162,7 +2533,7 @@ index 00676d0..74c10fc 100644
      Some(made)
  }
  
-@@ -928,9 +975,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+@@ -928,9 +979,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
      }
      let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
      let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
@@ -2177,7 +2548,7 @@ index 00676d0..74c10fc 100644
      const COPY_SOURCE: u32 = 0x800;
      crate::list::uses(list, d.depth, COPY_SOURCE);
      crate::list::uses(list, d.vectors, COPY_SOURCE);
-@@ -967,6 +1018,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+@@ -967,6 +1022,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
          vectors_at_output: d.vectors_at_output,
          camera: CAMERA_SOURCE.get().and_then(|read| read()),
      };
@@ -2194,7 +2565,7 @@ index 00676d0..74c10fc 100644
      let key = title_list as usize;
      let mut pending = held(&PENDING);
      // A list may record another upscaler dispatch before it is submitted.
-@@ -1006,9 +1067,10 @@ pub(crate) fn submitted(lists: &[This]) {
+@@ -1006,9 +1071,10 @@ pub(crate) fn submitted(lists: &[This]) {
      for &list in lists {
          if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
              let mut submitted = held(&SUBMITTED);
@@ -2208,7 +2579,7 @@ index 00676d0..74c10fc 100644
          }
      }
      PENDING_ANY.store(!pending.is_empty(), Relaxed);
-@@ -1169,7 +1231,7 @@ struct Pictures {
+@@ -1169,7 +1235,7 @@ struct Pictures {
      over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
      made_for: (u32, u32, i32),
      /// Width, height and format of each of the title's planes over it.
@@ -2217,7 +2588,7 @@ index 00676d0..74c10fc 100644
  }
  
  /// What a generator's feature is made for: one is made again when any of
-@@ -1982,7 +2044,7 @@ fn forget_inputs() {
+@@ -1982,7 +2048,7 @@ fn forget_inputs() {
          PENDING_ANY.store(false, Relaxed);
      }
      *held(&SUBMITTED) = None;
@@ -2226,7 +2597,7 @@ index 00676d0..74c10fc 100644
  }
  
  /// Takes up `wanted`, the generator and count asked for, at this present
-@@ -2081,6 +2143,8 @@ pub(crate) fn present(
+@@ -2081,6 +2147,8 @@ pub(crate) fn present(
      let Some(p) = presenting.as_mut() else { return false };
      if p.swap_chain != *swap_chain {
          p.swap_chain = swap_chain.clone();
@@ -2235,7 +2606,7 @@ index 00676d0..74c10fc 100644
      }
      // (A frame that steps aside below records no list of ours.)
      p.land();
-@@ -2108,6 +2172,9 @@ pub(crate) fn present(
+@@ -2108,6 +2176,9 @@ pub(crate) fn present(
          return aside(p, &STEPPED_ASIDE);
      }
      let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
@@ -2245,7 +2616,7 @@ index 00676d0..74c10fc 100644
      let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
          static SAID: AtomicBool = AtomicBool::new(false);
          if !SAID.swap(true, Relaxed) {
-@@ -2162,9 +2229,9 @@ pub(crate) fn present(
+@@ -2162,9 +2233,9 @@ pub(crate) fn present(
          );
          return aside(p, failed);
      };
@@ -2257,7 +2628,7 @@ index 00676d0..74c10fc 100644
      let mut made = None;
      // Why the generation failed, if it did.
      let mut failure: Option<String> = None;
-@@ -2764,12 +2831,7 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
+@@ -2764,12 +2835,7 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
      if !enabled {
          return None;
      }
@@ -2272,7 +2643,7 @@ index 00676d0..74c10fc 100644
      }
      let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index e684d48..8c57c32 100644
+index e684d48..7967152 100644
 --- a/crates/larp-gpu/src/draw.rs
 +++ b/crates/larp-gpu/src/draw.rs
 @@ -400,6 +400,9 @@ pub(crate) struct State {
@@ -2750,7 +3121,7 @@ index e684d48..8c57c32 100644
                      return false;
                  }
                  #[cfg(feature = "diagnostics")]
-@@ -4342,6 +4436,164 @@ impl State {
+@@ -4342,6 +4436,171 @@ impl State {
          #[cfg(feature = "diagnostics")]
          self.note_views(list, true, None);
          DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -2772,7 +3143,7 @@ index e684d48..8c57c32 100644
 +        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, RADIANCE, Role, Views};
 +        use windows::Win32::Graphics::Dxgi::Common::{
 +            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-+            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
++            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
 +        };
 +        if role == Role::Miss && !crate::ambient::specular_on() {
 +            return false;
@@ -2865,6 +3236,7 @@ index e684d48..8c57c32 100644
 +                size: [of.Width as u32, of.Height],
 +                slices: 1,
 +                depth_size: [of.Width as u32, of.Height],
++                history_depth: false,
 +            });
 +        }
 +        let depth = match role {
@@ -2896,6 +3268,7 @@ index e684d48..8c57c32 100644
 +                        size: [of.Width as u32, of.Height],
 +                        slices: 1,
 +                        depth_size: [of.Width as u32, of.Height],
++                        history_depth: false,
 +                    });
 +                }
 +                found
@@ -2911,11 +3284,16 @@ index e684d48..8c57c32 100644
 +            size: [of.Width as u32, of.Height],
 +            slices: u32::from(of.DepthOrArraySize),
 +            depth_size: [seen.Width as u32, seen.Height],
++            history_depth: role == Role::Resolve
++                && (depth_like(&seen) || seen.Format == DXGI_FORMAT_R32_FLOAT)
++                && (seen.Width, seen.Height) == (of.Width, of.Height)
++                && seen.SampleDesc.Count == 1 && of.SampleDesc.Count == 1
++                && seen.DepthOrArraySize == 1 && of.DepthOrArraySize == 1,
 +        })
      }
  
      /// With the pass recorder on (`crate::passrec`), before an execution of
-@@ -5125,6 +5377,11 @@ impl State {
+@@ -5125,6 +5384,11 @@ impl State {
      /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
      /// programs are one-dimensional).
      pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
@@ -2927,7 +3305,7 @@ index e684d48..8c57c32 100644
          if self.masked_out() {
              return;
          }
-@@ -5137,6 +5394,22 @@ impl State {
+@@ -5137,6 +5401,22 @@ impl State {
          } else {
              x
          };
@@ -2950,7 +3328,7 @@ index e684d48..8c57c32 100644
          #[cfg(feature = "diagnostics")]
          self.trace("mesh", x, 0);
          let ran = self.prepare_for(list, false, true)
-@@ -5173,6 +5446,767 @@ impl State {
+@@ -5173,6 +5453,767 @@ impl State {
          }
      }
  
@@ -3718,7 +4096,7 @@ index e684d48..8c57c32 100644
      fn roots_ref(&self, compute: bool) -> &Vec<Root> {
          if compute {
              &self.compute
-@@ -6569,6 +7603,8 @@ impl State {
+@@ -6569,6 +7610,8 @@ impl State {
          }
      }
  
@@ -3727,7 +4105,7 @@ index e684d48..8c57c32 100644
      /// A title draw on `list`, recorded on the host if `ran`: the title's
      /// occlusion queries open there note it (`crate::query::drawn`), with
      /// the host pipeline's depth, stencil and blend state and the targets
-@@ -6868,6 +7904,8 @@ impl State {
+@@ -6868,6 +7911,8 @@ impl State {
              dropped(self.pipeline);
          }
      }
@@ -3736,7 +4114,7 @@ index e684d48..8c57c32 100644
  }
  
  impl State {
-@@ -6940,7 +7978,22 @@ impl State {
+@@ -6940,7 +7985,22 @@ impl State {
              ));
              return false;
          }
@@ -3760,7 +4138,7 @@ index e684d48..8c57c32 100644
          let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
              why("arguments outside title buffers");
              return false;
-@@ -6955,6 +8008,19 @@ impl State {
+@@ -6955,6 +8015,19 @@ impl State {
              },
              None => None,
          };
@@ -3780,7 +4158,7 @@ index e684d48..8c57c32 100644
          let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
              .then(|| host_signature(kind, stride))
              .flatten()
-@@ -7092,6 +8158,14 @@ impl State {
+@@ -7092,6 +8165,14 @@ impl State {
          self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
          if kind == DISPATCH {
              DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -3796,7 +4174,7 @@ index e684d48..8c57c32 100644
              DRAWN.fetch_add(1, Ordering::Relaxed);
          }
 diff --git a/crates/larp-gpu/src/fsr.rs b/crates/larp-gpu/src/fsr.rs
-index 65560db..70a8f79 100644
+index 65560db..8d05eba 100644
 --- a/crates/larp-gpu/src/fsr.rs
 +++ b/crates/larp-gpu/src/fsr.rs
 @@ -36,6 +36,9 @@ use windows::core::Interface;
@@ -3809,7 +4187,18 @@ index 65560db..70a8f79 100644
  /// `ffxCreateContextDescUpscale`.
  #[repr(C)]
  #[derive(Clone, Copy)]
-@@ -180,6 +183,7 @@ struct Runtime {
+@@ -131,6 +134,10 @@ fn parse_pre_exposure(value: Option<&str>) -> Option<f32> {
+         .filter(|value| value.is_finite() && *value > 0.0)
+ }
+ 
++pub(crate) fn valid_pre_exposure(value: f32) -> f32 {
++    if value.is_finite() && value > 0.0 { value } else { 1.0 }
++}
++
+ fn pre_exposure_override() -> Option<f32> {
+     *PRE_EXPOSURE
+         .get_or_init(|| parse_pre_exposure(std::env::var("LARP_FSR_PRE_EXPOSURE").ok().as_deref()))
+@@ -180,6 +187,7 @@ struct Runtime {
      library: ffx::Library,
      /// One caller at a time (`crate::ffx::Api`).
      context: Mutex<ffx::Context>,
@@ -3817,7 +4206,7 @@ index 65560db..70a8f79 100644
  }
  
  // SAFETY: the runtime's handle, used under its lock.
-@@ -324,7 +328,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
+@@ -324,7 +332,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
          "{name}: the title's upscaler context made"
      );
      *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
@@ -3826,7 +4215,7 @@ index 65560db..70a8f79 100644
  }
  
  /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
-@@ -406,6 +410,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+@@ -406,6 +414,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
      let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
      let mut code = ffx::ERROR;
      let mut ran = false;
@@ -3834,9 +4223,11 @@ index 65560db..70a8f79 100644
      crate::list::with_state(title_list, |list, state| {
          ran = true;
          // Time the dispatch as its own zone in the `LARP_CARD_TIMES` sums.
-@@ -451,9 +456,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+@@ -450,10 +459,16 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+                     d.pre_exposure = pre_exposure;
                  }
              }
++            d.pre_exposure = valid_pre_exposure(d.pre_exposure);
              let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
 +            let mut history = runtime.history.lock().unwrap_or_else(|e| e.into_inner());
 +            temporal_reset = history.reset(title.render, title.upscale, temporal_reset);
@@ -3850,7 +4241,7 @@ index 65560db..70a8f79 100644
          } else {
              SKIPPED.fetch_add(1, Relaxed);
              static SAID: AtomicBool = AtomicBool::new(false);
-@@ -468,12 +478,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+@@ -468,12 +483,17 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
          for &(i, from, to) in &moved {
              crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
          }
@@ -3869,7 +4260,7 @@ index 65560db..70a8f79 100644
              once_failed("dispatching", result);
              crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
              return;
-@@ -492,7 +507,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+@@ -492,7 +512,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                  upscale: title.upscale,
                  vectors_scale: title.vectors_scale,
                  jitter: title.jitter,
@@ -3878,7 +4269,7 @@ index 65560db..70a8f79 100644
                  planes: title.planes,
                  fov: title.fov,
                  depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
-@@ -503,6 +518,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+@@ -503,6 +523,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
          crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
      });
      if !ran {
@@ -3887,6 +4278,25 @@ index 65560db..70a8f79 100644
          SKIPPED.fetch_add(1, Relaxed);
      }
      code
+@@ -527,7 +549,17 @@ pub(crate) fn report(frames: f64) -> String {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{parse_pre_exposure, parse_without_auto_exposure};
++    use super::{parse_pre_exposure, parse_without_auto_exposure, valid_pre_exposure};
++
++    #[test]
++    fn pre_exposure_dispatch_preserves_valid_values() {
++        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, -0.0, 0.0] {
++            assert_eq!(valid_pre_exposure(x), 1.0);
++        }
++        for x in [f32::MIN_POSITIVE, 0.001, 0.25, 1.0, 8.0, f32::MAX] {
++            assert_eq!(valid_pre_exposure(x).to_bits(), x.to_bits());
++        }
++    }
+ 
+     #[test]
+     fn auto_exposure_override_only_disables_explicitly() {
 diff --git a/crates/larp-gpu/src/fsr/history.rs b/crates/larp-gpu/src/fsr/history.rs
 new file mode 100644
 index 0000000..421dfc1
@@ -3941,18 +4351,19 @@ index 0000000..421dfc1
 +    }
 +}
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index b2e423f..f7d57b0 100644
+index b2e423f..21ccac7 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -77,6 +77,7 @@ pub(crate) struct Host {
+@@ -77,6 +77,8 @@ pub(crate) struct Host {
      /// The same values once their signals are on the queues, for threads
      /// that do not hold the submission lock (the relay's fetch).
      signalled: [std::sync::atomic::AtomicU64; 2],
 +    mesh_emu_fence: [std::sync::atomic::AtomicU64; 2],
++    ambient_fence: [std::sync::atomic::AtomicU64; 2],
      /// Per queue, the value of the other queue's fence it was told to wait
      /// for last ([`Host::order`]); held while a wait is put on a queue, so
      /// that what any thread sends after it is behind it.
-@@ -2679,16 +2680,17 @@ fn require_shader_caps(device: &ID3D12Device) {
+@@ -2679,16 +2681,17 @@ fn require_shader_caps(device: &ID3D12Device) {
              missing_barycentrics,
              missing_mesh_shaders,
          } => {
@@ -3979,7 +4390,7 @@ index b2e423f..f7d57b0 100644
          }
      }
  }
-@@ -2885,17 +2887,27 @@ fn ray_queries_partial(wine: bool) -> String {
+@@ -2885,17 +2888,27 @@ fn ray_queries_partial(wine: bool) -> String {
  fn require_ray_queries(device: &ID3D12Device) {
      let tier = raytracing_tier(device);
      let wine = on_wine();
@@ -4015,7 +4426,7 @@ index b2e423f..f7d57b0 100644
          RayQueries::Refused => {
              // The log is the process' stderr, so this one line reaches both.
              tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
-@@ -3209,10 +3221,10 @@ fn create() -> windows::core::Result<Host> {
+@@ -3209,10 +3222,10 @@ fn create() -> windows::core::Result<Host> {
          let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
              .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
              .ok();
@@ -4030,7 +4441,7 @@ index b2e423f..f7d57b0 100644
          larp_shader::emit::set_host_nvidia(nvidia);
          if nvidia && larp_shader::emit::host_float_bits() != 0 {
              tracing::info!(
-@@ -3220,6 +3232,27 @@ fn create() -> windows::core::Result<Host> {
+@@ -3220,6 +3233,27 @@ fn create() -> windows::core::Result<Host> {
                  "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
              );
          }
@@ -4058,28 +4469,30 @@ index b2e423f..f7d57b0 100644
          if native {
              set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
          }
-@@ -3231,6 +3264,7 @@ fn create() -> windows::core::Result<Host> {
+@@ -3231,6 +3265,8 @@ fn create() -> windows::core::Result<Host> {
              fences: [fence, compute_fence],
              submitted: Mutex::new([0; 2]),
              signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
 +            mesh_emu_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
++            ambient_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
              waited: Mutex::new([0; 2]),
              ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
              sends_made: std::sync::atomic::AtomicBool::new(false),
-@@ -3588,6 +3622,12 @@ pub(crate) struct HostList {
+@@ -3588,6 +3624,13 @@ pub(crate) struct HostList {
      /// (`crate::barriers::Marks`).
      #[cfg(feature = "diagnostics")]
      barrier_marks: Mutex<crate::barriers::Marks>,
 +    /// Whether any deferred emulated mesh draws are queued on this list.
 +    mesh_emu_holding: std::sync::atomic::AtomicBool,
 +    mesh_emu_used: std::sync::atomic::AtomicBool,
++    ambient_used: std::sync::atomic::AtomicBool,
 +    /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
 +    /// so `draw::State` knows its cached root signatures/PSOs/topology changed.
 +    mesh_emu_flush_gen: std::sync::atomic::AtomicU32,
  }
  
  /// An allocator and a closed list of their own (the card copies' lists,
-@@ -4962,6 +5002,18 @@ struct Deferred {
+@@ -4962,6 +5005,18 @@ struct Deferred {
      /// for (`crate::list`'s cut at such a write): its submission signals
      /// the host queue's fence right behind it ([`Host::submit`]).
      ends_at_write: bool,
@@ -4098,7 +4511,7 @@ index b2e423f..f7d57b0 100644
  }
  
  impl Deferred {
-@@ -5005,6 +5057,13 @@ impl Deferred {
+@@ -5005,6 +5060,13 @@ impl Deferred {
              #[cfg(feature = "diagnostics")]
              fed_reads,
              ends_at_write,
@@ -4112,7 +4525,7 @@ index b2e423f..f7d57b0 100644
          } = self;
          ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
          ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
-@@ -5032,6 +5091,13 @@ impl Deferred {
+@@ -5032,6 +5094,13 @@ impl Deferred {
          #[cfg(feature = "diagnostics")]
          fed_reads.reuse();
          *ends_at_write = false;
@@ -4126,7 +4539,7 @@ index b2e423f..f7d57b0 100644
      }
  }
  
-@@ -7823,8 +7889,37 @@ impl Host {
+@@ -7823,8 +7892,37 @@ impl Host {
          static MESH: OnceLock<bool> = OnceLock::new();
          *MESH.get_or_init(|| {
              let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
@@ -4166,7 +4579,7 @@ index b2e423f..f7d57b0 100644
          })
      }
  
-@@ -7883,6 +7978,43 @@ impl Host {
+@@ -7883,6 +7981,43 @@ impl Host {
          })
      }
  
@@ -4210,17 +4623,18 @@ index b2e423f..f7d57b0 100644
      /// A new list, open for recording on one of this thread's allocators.
      #[track_caller]
      pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-@@ -8025,6 +8157,9 @@ impl Host {
+@@ -8025,6 +8160,10 @@ impl Host {
                  stamps: OnceLock::new(),
                  #[cfg(feature = "diagnostics")]
                  barrier_marks: Mutex::default(),
 +                mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
 +                mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
++                ambient_used: std::sync::atomic::AtomicBool::new(false),
 +                mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
              })
          }
      }
-@@ -10554,18 +10689,18 @@ impl Host {
+@@ -10554,18 +10693,18 @@ impl Host {
      }
  
      fn send_tile_mappings(
@@ -4247,11 +4661,16 @@ index b2e423f..f7d57b0 100644
          send();
      }
  
-@@ -11377,6 +11512,11 @@ impl Host {
+@@ -11377,6 +11516,16 @@ impl Host {
              None
          };
          if late {
 +            let mesh_emu_used = runs.iter().any(|r| r.mesh_emu_used.load(Ordering::Relaxed));
++            let ambient_used = runs.iter().any(|r| r.ambient_used.load(Ordering::Relaxed));
++            if ambient_used {
++                let other = crate::queues::other(queue);
++                self.order(queue, self.ambient_fence[other].load(Ordering::Relaxed), crate::queues::WHY_SHARED);
++            }
 +            if mesh_emu_used {
 +                let other = crate::queues::other(queue);
 +                self.order(queue, self.mesh_emu_fence[other].load(Ordering::Relaxed), crate::queues::WHY_SHARED);
@@ -4259,17 +4678,20 @@ index b2e423f..f7d57b0 100644
              crate::submitzones::to(crate::submitzones::Place::Execute);
              let signalled = crate::submitzones::host(|| {
                  // The compute queue's lists and the relay's fetch go to the
-@@ -11401,6 +11541,9 @@ impl Host {
+@@ -11401,6 +11550,12 @@ impl Host {
                  Ok(sent) => sent,
                  Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
              };
 +            if mesh_emu_used {
 +                self.mesh_emu_fence[queue].store(fence, Ordering::Relaxed);
 +            }
++            if ambient_used {
++                self.ambient_fence[queue].store(fence, Ordering::Relaxed);
++            }
              let mut closed: Vec<Closed> = Vec::new();
              let mut backs: Vec<(usize, usize)> = Vec::new();
              let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
-@@ -11992,6 +12135,10 @@ impl HostList {
+@@ -11992,6 +12147,10 @@ impl HostList {
      }
  
      pub(crate) fn close(&self) {
@@ -4280,7 +4702,7 @@ index b2e423f..f7d57b0 100644
          crate::query::close(self);
          self.card_budget_out();
          // The fills held for the close (`crate::fillclose`), on the thread
-@@ -12023,6 +12170,188 @@ impl HostList {
+@@ -12023,6 +12182,192 @@ impl HostList {
          self.closed_side(LEASE_LIST);
      }
  
@@ -4348,6 +4770,10 @@ index b2e423f..f7d57b0 100644
 +        }
 +        crate::mesh_emu::flush_batch(self, &items, &tail);
 +        self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
++    }
++
++    pub(crate) fn ambient_used(&self) {
++        self.ambient_used.store(true, Ordering::Relaxed);
 +    }
 +
 +    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `output`
@@ -4469,12 +4895,13 @@ index b2e423f..f7d57b0 100644
      /// Opens the list for recording on one of this thread's allocators,
      /// with nothing of its last recording kept. Only after the list's last
      /// submission finished (a host list is submitted again only after
-@@ -12092,9 +12421,19 @@ impl HostList {
+@@ -12092,9 +12437,20 @@ impl HostList {
      fn clear(&self) {
          self._alive.used();
          self.id.store(fresh_id(), Ordering::Relaxed);
 +        self.mesh_emu_holding.store(false, Ordering::Relaxed);
 +        self.mesh_emu_used.store(false, Ordering::Relaxed);
++        self.ambient_used.store(false, Ordering::Relaxed);
 +        self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
          {
              let mut deferred = self.deferred();
@@ -4489,7 +4916,7 @@ index b2e423f..f7d57b0 100644
              for held in &self.held_lately {
                  held.store(0, Ordering::Relaxed);
              }
-@@ -15171,6 +15510,7 @@ impl Meter {
+@@ -15171,6 +15527,7 @@ impl Meter {
              crate::cardzones::report();
              crate::shadow::memory_line();
              crate::descriptor::fill_line();
@@ -4497,7 +4924,7 @@ index b2e423f..f7d57b0 100644
              if let Some(report) = ON_EVERY_REPORT.get() {
                  report();
              }
-@@ -18191,6 +18531,35 @@ impl Host {
+@@ -18191,6 +18548,35 @@ impl Host {
          }
      }
  
@@ -4533,7 +4960,7 @@ index b2e423f..f7d57b0 100644
      /// Title memory synchronized with enhanced barriers. Creating the buffer
      /// with an initial layout keeps copies and shader accesses in the same
      /// barrier model, including when a copy destination becomes a source in
-@@ -19058,7 +19427,7 @@ mod lazy_touch_and_submit_tests {
+@@ -19058,7 +19444,7 @@ mod lazy_touch_and_submit_tests {
          );
          assert_eq!(
              operations(false),
@@ -4542,12 +4969,13 @@ index b2e423f..f7d57b0 100644
          );
      }
  
-@@ -19531,6 +19900,9 @@ pub(crate) mod pix_test_support {
+@@ -19531,6 +19917,10 @@ pub(crate) mod pix_test_support {
              pipelines: Mutex::default(),
              budget: OnceLock::new(),
              card_budget: OnceLock::new(),
 +            mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
 +            mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
++            ambient_used: std::sync::atomic::AtomicBool::new(false),
 +            mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
              indirect_args: Mutex::default(),
              card_constants: Mutex::default(),
@@ -7841,7 +8269,7 @@ index c549e01..f2432f5 100644
      hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
      for name in larp_shader::SWITCHES {
 diff --git a/crates/larp-gpu/src/rt.rs b/crates/larp-gpu/src/rt.rs
-index b7991cd..368dff9 100644
+index b7991cd..647d619 100644
 --- a/crates/larp-gpu/src/rt.rs
 +++ b/crates/larp-gpu/src/rt.rs
 @@ -220,6 +220,11 @@ fn made() -> Option<&'static Ready> {
@@ -7856,6 +8284,17 @@ index b7991cd..368dff9 100644
  fn make_ready() -> Option<Ready> {
      let _zone = larp_tracy::zone!("ray tracing: set-up");
      let host = host()?;
+@@ -230,6 +235,10 @@ fn make_ready() -> Option<Ready> {
+         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+         return None;
+     }
++    if larp_shader::emit::sites::missed() {
++        tracing::info!("host ray tracing: intentionally disabled by LARP_RT_MISS; using the non-RT path");
++        return None;
++    }
+     let device = host.device.cast::<ID3D12Device5>().ok()?;
+     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
+     let positions = pass(&host.device, "quantised positions", POSITIONS, &DECODE_ROOT)?;
 diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
 index 7a4b4e1..5b717ee 100644
 --- a/crates/larp-gpu/src/shader_cache.rs

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iterator>
 #include <stdexcept>
+#include <string>
 #include <vector>
 #include <utility>
 #include <climits>
@@ -192,6 +193,176 @@ static int compact_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     }
     return 0;
 }
+static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
+    constexpr UINT cx = 64, cy = 36, hx = 320, hy = 180, tx = 80, ty = 45;
+    constexpr UINT cs = cx * cy, snap = 2*cs+1+25*cs, hist = snap+6, sd = hist+6,
+                   hd = sd+hx*hy, traced = hd+hx*hy, count = traced+tx*ty, ready = 160*90*3;
+    constexpr UINT64 bytes = UINT64(count)*16, pbytes = UINT64(ready+1)*16;
+    auto raw = read("ambient_source.hlsl");
+    std::string body(raw.begin(), raw.end());
+    ComPtr<ID3D12RootSignature> root;
+    auto compile = [&](const char* define, const char* entry) {
+        std::string src = "#define " + std::string(define) + "\n#define HOLD 0.45\n#define FLOOR 0.15\n" + body;
+        ComPtr<ID3DBlob> code, errors, sig;
+        HRESULT hr = D3DCompile(src.data(), src.size(), entry, nullptr, nullptr, entry, "cs_5_1", 0, 0, &code, &errors);
+        if (errors) std::fprintf(stderr,"%s",static_cast<const char*>(errors->GetBufferPointer()));
+        check(hr,entry);
+        if (!root) {
+            check(D3DGetBlobPart(code->GetBufferPointer(), code->GetBufferSize(), D3D_BLOB_ROOT_SIGNATURE, 0, &sig), "ambient root blob");
+            check(dev->CreateRootSignature(0, sig->GetBufferPointer(),sig->GetBufferSize(),IID_PPV_ARGS(&root)),"ambient root");
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
+        d.pRootSignature = root.Get();
+        d.CS = {code->GetBufferPointer(),code->GetBufferSize()};
+        ComPtr<ID3D12PipelineState> pso;
+        check(dev->CreateComputePipelineState(&d,IID_PPV_ARGS(&pso)), entry);
+        return pso;
+    };
+    auto snapshot = compile("SNAPSHOT","snapshot"), link = compile("LINK_HISTORY","link_history");
+    auto trace = compile("TRACE_DIFFUSE","trace_diffuse"), place = compile("PLACE","place"), gather = compile("GATHER","gather");
+    auto raise = compile("RAISE","raise");
+    auto uav = [](UINT64 n) { auto x = buffer(n); x.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; return x; };
+    auto cells = make(dev,D3D12_HEAP_TYPE_DEFAULT,uav(bytes),D3D12_RESOURCE_STATE_COPY_DEST);
+    auto points = make(dev,D3D12_HEAP_TYPE_DEFAULT,uav(pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
+    auto input = make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(bytes+pbytes),D3D12_RESOURCE_STATE_GENERIC_READ);
+    auto output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(2*bytes+pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
+    void* mapped = nullptr;
+    check(input->Map(0,nullptr,&mapped),"ambient input");
+    std::memset(mapped,0,size_t(bytes+pbytes));
+    auto* initial = static_cast<float*>(mapped);
+    for (UINT i=0;i<=cs;++i) { initial[4*i]=.4f; initial[4*i+1]=.3f; initial[4*i+2]=.2f; initial[4*i+3]=1.f; }
+    input->Unmap(0,nullptr);
+    D3D12_RESOURCE_DESC texture{};
+    texture.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D; texture.Width=64; texture.Height=36;
+    texture.DepthOrArraySize=texture.MipLevels=1; texture.Format=DXGI_FORMAT_R32_FLOAT; texture.SampleDesc.Count=1;
+    auto depth=make(dev,D3D12_HEAP_TYPE_DEFAULT,texture,D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 depth_bytes=0;
+    dev->GetCopyableFootprints(&texture,0,1,0,&footprint,nullptr,nullptr,&depth_bytes);
+    auto depth_in=make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(depth_bytes),D3D12_RESOURCE_STATE_GENERIC_READ);
+    check(depth_in->Map(0,nullptr,&mapped),"ambient depth input");
+    for (UINT y=0;y<36;++y) for (UINT x=0;x<64;++x) {
+        float z = x<32 ? 2.f : 4.f;
+        float d = (.1f*1000.f/z-.1f)/(1000.f-.1f);
+        std::memcpy(static_cast<char*>(mapped)+y*footprint.Footprint.RowPitch+x*4,&d,4);
+    }
+    depth_in->Unmap(0,nullptr);
+    texture.Format=DXGI_FORMAT_R32_UINT; texture.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    auto light=make(dev,D3D12_HEAP_TYPE_DEFAULT,texture,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto light_readback=make(dev,D3D12_HEAP_TYPE_READBACK,buffer(depth_bytes),D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_DESCRIPTOR_HEAP_DESC heap_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,2,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+    ComPtr<ID3D12DescriptorHeap> heap;
+    check(dev->CreateDescriptorHeap(&heap_desc,IID_PPV_ARGS(&heap)), "ambient heap");
+    auto cpu=heap->GetCPUDescriptorHandleForHeapStart();
+    auto gpu=heap->GetGPUDescriptorHandleForHeapStart();
+    auto stride=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{}; srv.Format=DXGI_FORMAT_R32_FLOAT; srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D; srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; srv.Texture2D.MipLevels=1;
+    dev->CreateShaderResourceView(depth.Get(),&srv,cpu);
+    cpu.ptr+=stride;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{}; uv.Format=DXGI_FORMAT_R32_UINT; uv.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
+    dev->CreateUnorderedAccessView(light.Get(),nullptr,&uv,cpu);
+    D3D12_DESCRIPTOR_HEAP_DESC clear_desc{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,D3D12_DESCRIPTOR_HEAP_FLAG_NONE,0};
+    ComPtr<ID3D12DescriptorHeap> clear_heap;
+    check(dev->CreateDescriptorHeap(&clear_desc,IID_PPV_ARGS(&clear_heap)),"ambient clear heap");
+    auto clear_cpu=clear_heap->GetCPUDescriptorHandleForHeapStart();
+    dev->CreateUnorderedAccessView(light.Get(),nullptr,&uv,clear_cpu);
+    D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue; check(dev->CreateCommandQueue(&qd,IID_PPV_ARGS(&queue)),"ambient queue");
+    ComPtr<ID3D12CommandAllocator> alloc; check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&alloc)),"ambient alloc");
+    ComPtr<ID3D12GraphicsCommandList> list; check(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,alloc.Get(),nullptr,IID_PPV_ARGS(&list)),"ambient list");
+    auto transition=[&](ID3D12Resource* r,D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after) {
+        D3D12_RESOURCE_BARRIER b{}; b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition={r,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,before,after}; list->ResourceBarrier(1,&b);
+    };
+    list->CopyBufferRegion(cells.Get(),0,input.Get(),0,bytes);
+    list->CopyBufferRegion(points.Get(),0,input.Get(),bytes,pbytes);
+    transition(cells.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition(points.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    D3D12_TEXTURE_COPY_LOCATION from{},to{};
+    from.pResource=depth_in.Get(); from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; from.PlacedFootprint=footprint;
+    to.pResource=depth.Get(); to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    list->CopyTextureRegion(&to,0,0,0,&from,nullptr);
+    transition(depth.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ID3D12DescriptorHeap* heaps[]={heap.Get()}; list->SetDescriptorHeaps(1,heaps); list->SetComputeRootSignature(root.Get());
+    list->SetComputeRootDescriptorTable(1,gpu); gpu.ptr+=stride; list->SetComputeRootDescriptorTable(2,gpu);
+    UINT zero[4]{};
+    list->ClearUnorderedAccessViewUint(gpu,clear_cpu,light.Get(),zero,0,nullptr);
+    D3D12_RESOURCE_BARRIER clear_barrier{}; clear_barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV; list->ResourceBarrier(1,&clear_barrier);
+    list->SetComputeRootUnorderedAccessView(3,cells->GetGPUVirtualAddress());
+    list->SetComputeRootUnorderedAccessView(4,points->GetGPUVirtualAddress());
+    UINT words[40]{};
+    auto f=[&](UINT i,float v){ std::memcpy(words+i,&v,4); };
+    f(0,.72f); f(2,1.f); f(3,.6f); f(4,.1f); f(5,.45f); words[6]=64; words[7]=36;
+    f(8,.04f); f(9,4.f); f(13,1.f); words[14]=1; words[15]=10; words[17]=1; f(18,.1f); f(19,.45f);
+    f(20,1); f(25,1); f(30,-1); f(35,1); f(36,1000); f(37,64.f/36);
+    auto dispatch=[&](ID3D12PipelineState* pipeline,UINT x,UINT y) {
+        list->SetComputeRoot32BitConstants(0,40,words,0); list->SetPipelineState(pipeline); list->Dispatch(x,y,1);
+        D3D12_RESOURCE_BARRIER b{}; b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV; list->ResourceBarrier(1,&b);
+    };
+    dispatch(snapshot.Get(),40,23); dispatch(link.Get(),40,23);
+    words[15]=11;
+    dispatch(place.Get(),8,9); dispatch(gather.Get(),5,6); dispatch(trace.Get(),10,6); dispatch(raise.Get(),8,5);
+    transition(light.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    D3D12_TEXTURE_COPY_LOCATION light_from{}, light_to{};
+    light_from.pResource=light.Get(); light_from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    light_to.pResource=light_readback.Get(); light_to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    light_to.PlacedFootprint=footprint;
+    light_to.PlacedFootprint.Footprint.Format=DXGI_FORMAT_R32_UINT;
+    list->CopyTextureRegion(&light_to,0,0,0,&light_from,nullptr);
+    transition(light.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    transition(points.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(output.Get(),0,cells.Get(),0,bytes); list->CopyBufferRegion(output.Get(),bytes,points.Get(),0,pbytes);
+    transition(cells.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    transition(points.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    words[15]=13;
+    dispatch(trace.Get(),10,6); dispatch(link.Get(),1,1);
+    transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(output.Get(),bytes+pbytes,cells.Get(),0,bytes);
+    check(list->Close(),"ambient close");
+    ID3D12CommandList* lists[]={list.Get()}; queue->ExecuteCommandLists(1,lists);
+    ComPtr<ID3D12Fence> fence; check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"ambient fence");
+    HANDLE event=CreateEvent(nullptr,FALSE,FALSE,nullptr);
+    check(queue->Signal(fence.Get(),1),"ambient signal"); check(fence->SetEventOnCompletion(1,event),"ambient wait");
+    if (WaitForSingleObject(event,60000)!=WAIT_OBJECT_0) throw std::runtime_error("ambient timeout");
+    CloseHandle(event);
+    check(output->Map(0,nullptr,&mapped),"ambient readback");
+    auto* data=static_cast<const float*>(mapped);
+    if (data[hist*4+2]!=1.f || std::abs(data[hd*4]-2.f)>.001f) throw std::runtime_error("ambient history link");
+    auto* ps=data+bytes/4;
+    if (ps[ready*4]!=1.f || ps[ready*4+1]!=80.f || ps[ready*4+2]!=45.f) throw std::runtime_error("ambient probe grid");
+    UINT hits=0;
+    for (UINT i=0;i<tx*ty;++i) {
+        const float* v=data+4*(traced+i);
+        hits+=v[3]>0;
+        if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]) || !(v[3]>=0 && v[3]<=1))
+            throw std::runtime_error("ambient traced bounds");
+        if (std::abs(v[0]-.4f*v[3])>1e-4f || std::abs(v[1]-.3f*v[3])>1e-4f || std::abs(v[2]-.2f*v[3])>1e-4f)
+            throw std::runtime_error("ambient trace radiance");
+    }
+    if (hits==0) throw std::runtime_error("ambient trace no valid hit");
+    const float* stale=data+(bytes+pbytes)/4;
+    if (stale[hist*4+2]!=0.f) throw std::runtime_error("ambient stale link");
+    for (UINT i=0;i<tx*ty*4;++i)
+        if (stale[traced*4+i]!=0.f) throw std::runtime_error("ambient stale trace");
+    output->Unmap(0,nullptr);
+    check(light_readback->Map(0,nullptr,&mapped),"ambient light readback");
+    for (UINT y=0;y<36;++y) for (UINT x=0;x<64;++x) {
+        UINT packed_light=0;
+        std::memcpy(&packed_light,static_cast<const char*>(mapped)+y*footprint.Footprint.RowPitch+x*4,4);
+        if (!(packed_light & 0x7ffffffu)) throw std::runtime_error("ambient black pixel");
+    }
+    light_readback->Unmap(0,nullptr);
+    for (UINT64 i=0;i<info->GetNumStoredMessages();++i) {
+        SIZE_T n=0; info->GetMessage(i,nullptr,&n); std::vector<char> rawmsg(n); auto* msg=reinterpret_cast<D3D12_MESSAGE*>(rawmsg.data());
+        check(info->GetMessage(i,msg,&n),"ambient message");
+        if (msg->Severity==D3D12_MESSAGE_SEVERITY_ERROR || msg->Severity==D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+            std::fprintf(stderr,"%s\n",msg->pDescription); return 1;
+        }
+    }
+    std::puts("WARP ambient: linked camera history, half-grid gather and bounded reprojected trace");
+    return 0;
+}
 int main(int argc, char** argv) {
     try {
         ComPtr<ID3D12Debug> debug;
@@ -206,6 +377,7 @@ int main(int argc, char** argv) {
         ComPtr<ID3D12InfoQueue> info;
         check(dev.As(&info), "info queue");
         if (argc == 2 && std::strcmp(argv[1], "--compact") == 0) return compact_test(dev.Get(), info.Get());
+        if (argc == 2 && std::strcmp(argv[1], "--ambient") == 0) return ambient_history_test(dev.Get(), info.Get());
         const bool scene = argc == 2 && (std::strcmp(argv[1], "--scene") == 0 || std::strcmp(argv[1], "--scene-amd") == 0);
         const bool guarded = argc == 2 && (std::strcmp(argv[1], "--amd") == 0 || std::strcmp(argv[1], "--scene-amd") == 0);
         if (scene) { W = 256; H = 192; }

@@ -7,3 +7,6 @@ larp-nomesh-config.json
 data/
 cache/
 logs/
+
+/lighting-calibration/
+**/__pycache__/

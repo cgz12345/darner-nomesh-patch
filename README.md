@@ -33,7 +33,7 @@ Please download the latest release zip from GitHub Releases, extract it cleanly,
 - **Known Rendering Issues**:
   - **In-game phone screen is very dark in bright daylight** (auto-exposure crushes the backlit phone screen outdoors during the day; visible at night or in dark rooms — a common non-RT LARP limitation).
   - **FSR 3.1 upscaling & frame generation artifacts at low native FPS**: At ~15–20 base FPS, FSR 3.1 can produce noticeable character-edge shimmering and rectangular ghosting trails behind moving vehicles (upstream LARP + FSR 3.1 limitation; disabling FSR for native TAA or pairing native TAA with external Lossless Scaling looks cleaner).
-  - **Non-RT lighting & reflections** still differ from hardware DXR in some scenes, and **AMD RDNA 1** long-session stability is still under active investigation.
+  - **Non-RT lighting & reflections** still differ from hardware DXR in some scenes (the revised diffuse path uses depth-validated reprojected screen rays with a fallback), and **AMD RDNA 1** long-session stability is still under active investigation.
 - Experimental source changes and maintainer-only diagnostics are described in [the stability audit testing guide](docs/rdna1-audit-testing.md). Normal players should use the default settings.
 - **Hardware Performance Ceiling**:
   - Older GPUs lacking hardware Mesh Shaders and DXR must pay extra compute-emulation and `wave64 → wave32` translation overhead. Typical native performance on Volta / Pascal / RDNA 1 is around **15–25 FPS**, so both visual fidelity and smoothness are inherently limited compared to modern RTX / RDNA 2+ cards.
@@ -200,7 +200,7 @@ cargo build --release -p larp
 | `LARP_MESH_EMULATION` | Auto | Force compute-based mesh shader emulation (`1`) |
 | `LARP_NO_BARYCENTRICS` | Auto | Disable `SV_Barycentrics` / `attributeAtVertex` emission (`1`) |
 | `LARP_ALLOW_NO_RT` | `0` | Allow running without hardware DXR Tier 1.1 (`1`) |
-| `LARP_RT_MISS` | Auto (`1` on non-DXR-1.1 GPUs) | Lower ray-query sites as clean misses without DXR Tier 1.1 (`0` to disable). Eliminates 61 `0x80070057` pipeline refusals and uninitialized VRAM blue/white/rainbow specks (credited to [`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10), GPL-3.0) |
+| `LARP_RT_MISS` | Auto (`1` on non-DXR-1.1 GPUs) | Lower ray-query sites as clean misses without DXR Tier 1.1 (`0` to disable). Explicit `1` also disables the host RT builder on capable GPUs for same-GPU A/B testing. Eliminates 61 `0x80070057` pipeline refusals and uninitialized VRAM blue/white/rainbow specks (credited to [`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10), GPL-3.0) |
 | `LARP_MESH_EMU_BATCH` | `1` | Enable 3-phase batched mesh emulation (`1` / `0`) |
 | `LARP_MESH_EMU_COMPACT` | `0` | Opt-in GPU stream compaction → `DrawIndexedInstanced` (`1`) |
 | `LARP_MESH_EMU_MB` | `8` (per slot) | Intermediate buffer size **per ring slot** in MiB (`RING = 64` slots; unset = `8 MiB × 64 = 512 MiB` total). **Do NOT set `128` on 6–8 GB GPUs** (`128 × 64 = 8,192 MiB`!). |
@@ -264,7 +264,7 @@ Measured across the first **40,000** square depth-only shadow mesh draws in-worl
 ### 5. Technical Architecture & Key Fixes
 1. **Compute-Based Mesh Shader Emulation (`cs_6_6` + Unpack `vs_6_6`)**: Translates `HwStage::Ms` -> `cs_6_6` with explicit DXIL `WaveSize`, synthesized unpack `vs_6_6`, finite off-screen degenerate culling `(-2, -2, -2, 1)`, 64-slot ring buffer, deferred OM/RS state batching, `PREP_FAST` UAV barrier, `LARP_SKIP_PIPELINES` support, and DRED command markers.
 2. **No-Barycentrics Fallback & Perspective UV Fix**: Auto-disables `SV_Barycentrics` / `attributeAtVertex` and uses perspective interpolation (`mode = 2`) for `Eval::Weights` float inputs (fixing black in-game phone UI).
-3. **Non-RT Indirect GI & Water Reflection Fallback (`ambient.rs`)**: 128-thread `groupshared` `gather` + 64-thread `mean`, `ExecuteIndirect` `Role::Miss` water reflection fix, and heuristic scene-adaptive floor (`room_luma * 0.25`, capped `<= 0.15`, min `0.02`; `0.0` on RT GPUs).
+3. **Non-RT Indirect GI & Water Reflection Fallback (`ambient.rs`)**: 128-thread `groupshared` `gather` + 64-thread `mean`, `ExecuteIndirect` `Role::Miss` water reflection fix, and heuristic scene-adaptive floor (`room_luma * 0.25`, capped `<= 0.15`, min `0.01`; `0.0` on RT GPUs).
 4. **Cross-Queue Sparse Tile Sync (`host.rs`, `sparse.rs`)**: Waits for copy & compute queues before all `UpdateTileMappings` calls (maps + unmaps) and signals `tiles_fence` on geometry unmaps (fixes D3D12 debug error `1047`).
 5. **Typed UAV Store Guard & Shader Cache (`VSH2`)**: Per-format cached `UAV_TYPED_STORE` guard and emulation-aware `translation_fingerprint()`.
 

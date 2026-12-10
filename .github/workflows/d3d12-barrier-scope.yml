@@ -5,6 +5,7 @@ on:
       - fix/rdna1-barriers-rendering
     paths:
       - tests/d3d12-repro/**
+      - tools/calibrate-lighting.py
       - .github/workflows/d3d12-barrier-scope.yml
       - larp/crates/larp-gpu/**
       - larp/crates/larp-shader/**
@@ -105,6 +106,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m pip install numpy pillow
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/d3d12-repro/lighting_calibration_test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/d3d12-repro/lighting_visibility_test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc.FullName -T cs_6_0 -E trace_lighting -Fo lighting_screen_ray.dxil tests/d3d12-repro/lighting_screen_ray.hlsl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc.FullName -T cs_6_0 -D USE_HISTORY=1 -E trace_lighting -Fo lighting_screen_ray_history.dxil tests/d3d12-repro/lighting_screen_ray.hlsl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/d3d12-repro/room_cpu.py room_unpack_amd.ll room/cpu
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Validate shadow passes without DXR
@@ -127,6 +136,10 @@ jobs:
           if (-not $vs) { throw 'MSVC unavailable' }
           $command = 'call "{0}\Common7\Tools\VsDevCmd.bat" -arch=x64 && cl /nologo /std:c++17 /EHsc /W4 /I"{1}\include" tests\d3d12-repro\render_compare.cpp /Fe:render_compare.exe /link d3d12.lib dxgi.lib d3dcompiler.lib' -f $vs,$sdk
           cmd /d /c $command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/d3d12-repro/ambient_source.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\render_compare.exe --ambient
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\render_compare.exe --compact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -159,7 +172,7 @@ jobs:
         run: |
           cargo test --locked -p larp-gpu --lib 'barriers::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p larp-gpu --lib 'fsr::history::'
+          cargo test --locked -p larp-gpu --lib 'fsr::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'shader_replace::tests::no_ray_variant'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -167,7 +180,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'copyheaps::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p larp-gpu --lib ambient::tests::the_passes_compile
+          cargo test --locked -p larp-gpu --lib ambient::tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-shader --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

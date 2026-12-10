@@ -4454,7 +4454,7 @@ impl State {
         use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, RADIANCE, Role, Views};
         use windows::Win32::Graphics::Dxgi::Common::{
             DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
-            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
         };
         if role == Role::Miss && !crate::ambient::specular_on() {
             return false;
@@ -4547,6 +4547,7 @@ impl State {
                 size: [of.Width as u32, of.Height],
                 slices: 1,
                 depth_size: [of.Width as u32, of.Height],
+                history_depth: false,
             });
         }
         let depth = match role {
@@ -4578,6 +4579,7 @@ impl State {
                         size: [of.Width as u32, of.Height],
                         slices: 1,
                         depth_size: [of.Width as u32, of.Height],
+                        history_depth: false,
                     });
                 }
                 found
@@ -4593,6 +4595,11 @@ impl State {
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
             depth_size: [seen.Width as u32, seen.Height],
+            history_depth: role == Role::Resolve
+                && (depth_like(&seen) || seen.Format == DXGI_FORMAT_R32_FLOAT)
+                && (seen.Width, seen.Height) == (of.Width, of.Height)
+                && seen.SampleDesc.Count == 1 && of.SampleDesc.Count == 1
+                && seen.DepthOrArraySize == 1 && of.DepthOrArraySize == 1,
         })
     }
 
