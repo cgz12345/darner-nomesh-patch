@@ -17,7 +17,16 @@ def extract(file, name, kind="fn"):
         raise ValueError(name)
     start = match.start()
     if kind in ("const", "static"):
-        return code[start:code.index(";", match.end()) + 1]
+        level = 0
+        for token in re.finditer(r'"(?:\\.|[^"\\])*"|[(){}\[\];]', code[match.end():]):
+            value = token.group()
+            if value in ("(", "{", "["):
+                level += 1
+            elif value in (")", "}", "]"):
+                level -= 1
+            elif value == ";" and level == 0:
+                return code[start:match.end() + token.end()]
+        raise ValueError(f"unterminated {kind} {name}")
     pos = code.index("{", match.end()) + 1
     level = 1
     while level:
