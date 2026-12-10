@@ -78,3 +78,21 @@ The experimental change is maintained as a separate incremental patch (`patches/
 For the later local fast/performance experiment, apply `patches/larp-nomesh-fast-performance-experimental.patch` after these two patches. See [cross-project audit](nomesh-cross-project-audit.md). This third patch is not a validated release.
 
 For the next local RDNA1 stability experiment apply `patches/larp-nomesh-barycentrics-stability-experimental.patch` after the preceding three patches. See [controlled barycentric and mirror retest](rdna1-barycentric-stability.md) for issue #13 findings and the revised experimental default.
+
+
+## Streaming and save recovery development branch
+
+After the preceding four patches and `patches/larp-nomesh-fsr-fg-experimental.patch`, apply
+`patches/larp-nomesh-streaming-experimental.patch`. The vendored source already includes them.
+This is an experimental development build, not a stable release.
+
+- [Upstream #5264](https://github.com/larpcity/larp/pull/5264): a torn manifest cannot replace the last complete save; existing saves remain readable. Additional logs distinguish quota, disk, blob size, and submission errors. This does not establish the cause of the autosave popup in our #11.
+- [Upstream #2689](https://github.com/larpcity/larp/pull/2689): keep the title's category budgets while lowering the overall streaming budget. `LARP_STREAM_CATEGORIES=scale` restores the old behavior for A/B tests.
+- [Upstream #2203](https://github.com/larpcity/larp/pull/2203): while the title waits for regional streaming, loan budget only up to known available GPU memory and the original title limit; restore the reduced budget as the usage falls. No loan with unknown or zero headroom.
+- [Upstream #4495](https://github.com/larpcity/larp/pull/4495) and [#2346](https://github.com/larpcity/larp/pull/2346): use 32 MiB streamed texture blocks and 64 MiB card-local placed-buffer heaps on adapters below 10 GiB. Other adapters and system memory pools are unchanged.
+
+All four changes avoid shader cache key changes. The existing NoMesh and FSR toggles are retained.
+Do not assume that the menu, phone, autosave popup, or FPS improves until a same-save hardware test confirms it.
+Compare the default configuration with the previous version on 6/8 GiB AMD and NVIDIA adapters;
+check ESC, map, phone, region transitions, autosave/manual save and reload; collect the complete log
+and memory/streaming refusal reports. Use `LARP_STREAM_CATEGORIES=scale` for an isolated category-budget comparison.

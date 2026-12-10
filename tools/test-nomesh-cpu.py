@@ -11,12 +11,12 @@ def source(file):
 
 def extract(file, name, kind="fn"):
     code = source(file)
-    pattern = r"(?m)^([ \t]*(?:#\[[^\n]+\]\n[ \t]*)*)(?:pub\(crate\) )?(?:unsafe )?" + kind + r" " + name + r"\b"
+    pattern = r"(?m)^([ \t]*(?:#\[[^\n]+\]\n[ \t]*)*)(?:pub(?:\(crate\))? )?(?:unsafe )?" + kind + r" " + name + r"\b"
     match = re.search(pattern, code)
     if not match:
         raise ValueError(name)
     start = match.start()
-    if kind == "const":
+    if kind in ("const", "static"):
         return code[start:code.index(";", match.end()) + 1]
     pos = code.index("{", match.end()) + 1
     level = 1
@@ -29,6 +29,10 @@ parts = ["#![allow(dead_code)]", "use std::{collections::BTreeMap, time::Duratio
 for name in ["RING", "MAX_GROUP_CAP", "COMPACT_IB_OFFSET"]:
     parts.append(extract("mesh_emu.rs", name, "const"))
 parts.extend([extract("pager.rs", "REFUSALS_EVERY", "const"), extract("pager.rs", "Refused", "struct")])
+parts.extend([extract("pager.rs", "LOAN_STEP", "const"), "const MIB: u64 = 1 << 20;"])
+parts.extend([extract("texheap.rs", "BLOCK", "const"), extract("heaps.rs", "HEAP", "const"), extract("heaps.rs", "Kind", "enum")])
+parts.extend([extract("cardmem.rs", "ROOM_UNIT", "const"), extract("cardmem.rs", "NO_FIGURES", "const")])
+parts.append("use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};")
 files = {
     "shadow.rs": [
         "changed_runs_scalar", "for_each_changed_run_scalar", "for_each_changed_run_avx2",
@@ -48,7 +52,15 @@ files = {
     ],
     "wcdemand.rs": ["live_covers", "in_place_write_requires_one_whole_live_allocation"],
     "pager.rs": ["stream_budget_starved", "refused", "starvation_requires_a_full_period_and_budget_refusals",
-                 "auto_stream_budget", "auto_stream_budget_only_lowers_small_cards_without_an_asked_budget"],
+                 "auto_stream_budget", "auto_stream_budget_only_lowers_small_cards_without_an_asked_budget",
+                 "category_budget", "category_budgets_keep_the_titles_by_default",
+                 "loan", "loan_ceiling", "repaid", "a_loan_fits_the_hand_out_and_a_step_up_to_the_ceiling",
+                 "the_ceiling_is_the_use_and_the_cards_room_never_the_budget",
+                 "a_budget_lent_steps_back_with_the_use_and_never_under_it"],
+    "cardmem.rs": ["publish_room", "read_room", "a_look_is_read_with_its_own_room", "room_of",
+                   "a_reader_never_pairs_one_looks_count_with_anothers_room"],
+    "heaps.rs": ["heap_size_for", "small_card_heap_sizes_keep_system_memory_pools_unchanged"],
+    "texheap.rs": ["block_size_for", "small_cards_use_smaller_texture_blocks"],
     "wcheap.rs": ["mirror_mode_for", "write_combined_heap_mirror_modes_are_explicit"],
     "perf_flags.rs": ["flag_on", "unset_or_other_values_leave_the_optimization_on",
                        "zero_or_off_turn_it_off_even_with_spaces"],
@@ -68,6 +80,24 @@ parts.extend(extract("host.rs", name) for name in [
 ])
 for file, names in files.items():
     parts.extend(extract(file, name) for name in names)
+save = "../../larp-hle/src/modules/xgamesave.rs"
+parts.append("""use std::{io::Write as _, path::{Path, PathBuf}, sync::Mutex};
+type HRESULT = i32;
+mod tracing {
+    macro_rules! log_warn { (dir = %$dir:expr, %$e:ident, $message:literal) => { let _ = ($dir, $e, $message); } }
+    pub(crate) use log_warn as warn;
+}""")
+for name in ["READABLE", "MANIFEST", "BLOB_COUNT", "NO_ACCESS", "OUT_OF_LOCAL_STORAGE", "BLOB_NOT_FOUND"]:
+    parts.append(extract(save, name, "const"))
+parts.extend([extract(save, "SAVES", "static"), extract(save, "Version", "struct"),
+              extract(save, "Version", "impl"), extract(save, "Source", "enum"),
+              extract(save, "Container", "struct")])
+parts.extend(extract(save, name) for name in [
+    "saves_lock", "file_name", "container_dir", "manifest", "parse_manifest", "version_number",
+    "current", "current_named", "commit", "io_error", "read",
+    "a_newer_version_with_a_torn_manifest_does_not_displace_the_last_complete_save",
+    "the_blob_count_keeps_old_and_empty_saves_readable",
+])
 with tempfile.TemporaryDirectory(prefix="nomesh-cpu-") as tmp:
     harness = Path(tmp) / "tests.rs"
     binary = Path(tmp) / ("tests.exe" if os.name == "nt" else "tests")

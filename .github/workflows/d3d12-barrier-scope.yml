@@ -20,6 +20,8 @@ on:
       - patches/larp-nomesh-fast-performance-experimental.patch
       - patches/larp-nomesh-barycentrics-stability-experimental.patch
       - patches/larp-nomesh-fsr-fg-experimental.patch
+      - patches/larp-nomesh-streaming-experimental.patch
+      - larp/crates/larp-hle/**
   workflow_dispatch:
 permissions:
   contents: read
@@ -171,7 +173,7 @@ jobs:
 
   larp:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Launcher defaults and explicit switch regression
@@ -181,6 +183,10 @@ jobs:
         working-directory: larp
         shell: pwsh
         run: .\tools\fetch-ffx.ps1
+      - name: Portable source regression tests
+        working-directory: larp
+        shell: pwsh
+        run: python ../tools/test-nomesh-cpu.py
       - name: Production barrier unit tests
         working-directory: larp
         shell: pwsh
@@ -209,7 +215,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'host::automatic_shader_modes'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p larp-gpu --lib 'pager::auto_stream_budget'
+          cargo test --locked -p larp-gpu --lib 'pager::'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'cardmem::tests'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'small_card'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-hle --lib 'xgamesave::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'host::dred_markers_never_attribute'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -243,7 +255,8 @@ jobs:
             'patches/larp-nomesh-barycentrics-experimental.patch',
             'patches/larp-nomesh-fast-performance-experimental.patch',
             'patches/larp-nomesh-barycentrics-stability-experimental.patch',
-            'patches/larp-nomesh-fsr-fg-experimental.patch'
+            'patches/larp-nomesh-fsr-fg-experimental.patch',
+            'patches/larp-nomesh-streaming-experimental.patch'
           )
           foreach ($patch in $patches) {
             git -C upstream apply --check "../$patch"
