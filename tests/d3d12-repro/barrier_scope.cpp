@@ -54,9 +54,20 @@ static bool run(const char* name, bool separate, bool fixed) {
     td.Format = DXGI_FORMAT_R8_UINT;
     td.SampleDesc.Count = 1;
     td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    ComPtr<ID3D12Device10> device10;
+    check(device.As(&device10), "ID3D12Device10");
+    D3D12_RESOURCE_DESC1 td1{};
+    td1.Dimension = td.Dimension;
+    td1.Width = td.Width;
+    td1.Height = td.Height;
+    td1.DepthOrArraySize = td.DepthOrArraySize;
+    td1.MipLevels = td.MipLevels;
+    td1.Format = td.Format;
+    td1.SampleDesc = td.SampleDesc;
+    td1.Layout = td.Layout;
     ComPtr<ID3D12Resource> texture;
-    check(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &td,
-        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)), "Create texture");
+    check(device10->CreateCommittedResource3(&gpu, D3D12_HEAP_FLAG_NONE, &td1,
+        D3D12_BARRIER_LAYOUT_COPY_DEST, nullptr, nullptr, 0, nullptr, IID_PPV_ARGS(&texture)), "Create texture");
     texture->SetName(L"synthetic title texture 8x5 f62");
 
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -154,7 +165,7 @@ static bool run(const char* name, bool separate, bool fixed) {
                 description.find("SyncAfter") != std::string::npos) matching = true;
         }
     }
-    bool expected = separate || fixed ? errors == 0 : matching;
+    bool expected = separate || fixed ? errors == 0 : matching && errors == 1;
     std::printf("[%s] errors=%u matching=%d result=%s\n", name, errors, matching, expected ? "PASS" : "FAIL");
     return expected;
 }
