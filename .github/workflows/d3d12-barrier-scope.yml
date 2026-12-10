@@ -222,7 +222,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'mvfg::motion_scale'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p larp-gpu --lib 'shadow::tests::difference_bounds'
+          cargo test --locked -p larp-gpu --lib 'shadow::difference_bounds_match_scalar'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'pipeline::manifest::tests'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
