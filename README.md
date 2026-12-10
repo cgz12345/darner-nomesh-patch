@@ -62,7 +62,7 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
 
 ### Step 2: Launch the Game (Just Double-Click!)
 1. Double-click **`Play-LARP-NoMesh.cmd`** inside `D:\larp-nomesh\`.
-2. On first run, **drag and drop your game folder** (or `game_scarlett_master.exe`) into the terminal window and press **Enter**, then choose your shadow preset and 6 GB VRAM option if applicable. Full shadows are recommended for correct lighting.
+2. On first run, **drag and drop your game folder** (or `game_scarlett_master.exe`) into the terminal window and press **Enter**, and the launcher starts with full shadows and an automatically chosen streaming budget. AMD/NVIDIA compatibility is detected from the selected D3D12 device; no GPU-specific configuration is needed. Use `-Reconfigure` for optional tuning.
    - Your settings are saved in `larp-nomesh-config.json` — next time, just double-click `Play-LARP-NoMesh.cmd` to launch directly! (Delete `larp-nomesh-config.json` to run setup again.)
    - For a source build or updated executable, copy the entire matching `target/shader-replace/` tree, including `no-ray/`, `heap-2097152/` and other sidecars.
    - Persistent `data\`, `cache\`, and `logs\` folders are created automatically beside `larp.exe`.
@@ -100,17 +100,10 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
   - **Upscaler**: `fsr` (`balanced` or `performance`, sharpening `0.2`–`0.3`)
   - **Frame Generation**: `fsr` (`2x`, cleanest) or `mvfg` (`3x`, smoothest 60 FPS)
   - **Texture Detail**: `default` (keep full textures if you have 12–16 GB VRAM)
-- **6 GB VRAM GPUs (e.g. GTX 1060 6 GB, RX 5600 XT)**: Pass `--stream-budget 3000` (e.g. `.\larp.exe run --execute --console series-s --stream-budget 3000 ...`) and leave `LARP_MESH_EMU_MB` **unset** (default `8 MiB × 64 = 512 MiB` total) to avoid VRAM exhaustion / infinite loading screens.
+- **6 GB VRAM GPUs (e.g. GTX 1060 6 GB, RX 5600 XT)**: The streaming budget and mesh scratch pool are automatically reduced for small cards. Leave `LARP_MESH_EMU_MB` unset unless diagnosing a specific issue.
 
 ### Alternative: Using Inside an Existing Official LARP Folder
-If you already have an official LARP folder (`Larp\bin\`), simply replace `Larp\bin\larp.exe` with our `larp.exe` from the Release zip and add these environment variables to your launch script:
-```powershell
-$env:LARP_MESH_EMULATION = '1'
-$env:LARP_NO_BARYCENTRICS = '1'
-$env:LARP_ALLOW_NO_RT = '1'
-$env:LARP_AMBIENT_SPECULAR = '0.75,0.0'
-$env:LARP_SKIP_SHADOW_MESH = 'far'
-```
+Extract the full matching release package into a clean folder and use its launcher. If using your own launch command, the executable automatically selects the native or fallback mesh, barycentric and ray tracing paths. Do not force simulation on a GPU with native support. Do not mix older replacement shaders or runtime files with a new executable.
 
 ---
 
@@ -202,8 +195,9 @@ cargo build --release -p larp
 | `LARP_ALLOW_NO_RT` | `0` | Allow running without hardware DXR Tier 1.1 (`1`) |
 | `LARP_RT_MISS` | Auto (`1` on non-DXR-1.1 GPUs) | Lower ray-query sites as clean misses without DXR Tier 1.1 (`0` to disable). Explicit `1` also disables the host RT builder on capable GPUs for same-GPU A/B testing. Eliminates 61 `0x80070057` pipeline refusals and uninitialized VRAM blue/white/rainbow specks (credited to [`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10), GPL-3.0) |
 | `LARP_MESH_EMU_BATCH` | `1` | Enable 3-phase batched mesh emulation (`1` / `0`) |
-| `LARP_MESH_EMU_COMPACT` | `0` | Opt-in GPU stream compaction → `DrawIndexedInstanced` (`1`) |
-| `LARP_MESH_EMU_MB` | `8` (per slot) | Intermediate buffer size **per ring slot** in MiB (`RING = 64` slots; unset = `8 MiB × 64 = 512 MiB` total). **Do NOT set `128` on 6–8 GB GPUs** (`128 × 64 = 8,192 MiB`!). |
+| `LARP_MESH_EMU_COMPACT` | `0` | Opt-in GPU stream compaction → `DrawIndexedInstanced` (`1`); eligible single draws also work when batching is off |
+| `LARP_MESH_FAST` | `0` | Experimental direct and eligible single-record indirect mesh dispatch: index-only CS and recomputed vertex shader (Windows non-AMD only; requires DXIL validation; incompatible pipelines retain the original path). |
+| `LARP_MESH_EMU_MB` | `8` (per slot) | Intermediate buffer size per slot (2–1024 MiB). 32 slots on small budgets, up to 64 otherwise. Excessive settings are rejected before allocation; logs report the selected pool and any capacity reduction. |
 | `LARP_HEAP_FIRST_LANE` | `1` (Win AMD) / `0` (NVIDIA) | Scalarize uniform pixel-shader heap indices via `WaveReadLaneFirst` (fixes Windows `amdxc64.dll` view-heap page faults) |
 | `LARP_NO_LIVE_QUADS` | Five reported hashes (Win AMD) / `0` (other hosts) | Exit killed pixel-shader lanes at discard instead of keeping 2×2 quads live (`0`, `all`, or comma-separated 16-hex hashes) |
 | `LARP_LOOP_EXIT` / `LARP_JOIN_EDGES` | `1` (Windows) / `0` (Wine) | Loop exit & empty-edge merging for AMD register pressure (cuts VGPR spills from 256 → 72) |
@@ -262,7 +256,7 @@ Measured across the first **40,000** square depth-only shadow mesh draws in-worl
   - `~2.1 ms`: FSR 3.1 upscaling + frame generation.
 
 ### 5. Technical Architecture & Key Fixes
-1. **Compute-Based Mesh Shader Emulation (`cs_6_6` + Unpack `vs_6_6`)**: Translates `HwStage::Ms` -> `cs_6_6` with explicit DXIL `WaveSize`, synthesized unpack `vs_6_6`, finite off-screen degenerate culling `(-2, -2, -2, 1)`, 64-slot ring buffer, deferred OM/RS state batching, `PREP_FAST` UAV barrier, `LARP_SKIP_PIPELINES` support, and DRED command markers.
+1. **Compute-Based Mesh Shader Emulation (`cs_6_6` + Unpack `vs_6_6`)**: Translates `HwStage::Ms` -> `cs_6_6` with explicit DXIL `WaveSize`, synthesized unpack `vs_6_6`, finite off-screen degenerate culling `(-2, -2, -2, 1)`, adaptive 32–64-slot ring buffer, deferred OM/RS state batching, `PREP_FAST` UAV barrier, `LARP_SKIP_PIPELINES` support, and DRED command markers.
 2. **No-Barycentrics Fallback & Perspective UV Fix**: Auto-disables `SV_Barycentrics` / `attributeAtVertex` and uses perspective interpolation (`mode = 2`) for `Eval::Weights` float inputs (fixing black in-game phone UI).
 3. **Non-RT Indirect GI & Water Reflection Fallback (`ambient.rs`)**: 128-thread `groupshared` `gather` + 64-thread `mean`, `ExecuteIndirect` `Role::Miss` water reflection fix, and heuristic scene-adaptive floor (`room_luma * 0.25`, capped `<= 0.15`, min `0.01`; `0.0` on RT GPUs).
 4. **Cross-Queue Sparse Tile Sync (`host.rs`, `sparse.rs`)**: Waits for copy & compute queues before all `UpdateTileMappings` calls (maps + unmaps) and signals `tiles_fence` on geometry unmaps (fixes D3D12 debug error `1047`).

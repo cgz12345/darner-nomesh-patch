@@ -367,6 +367,10 @@ pub(crate) struct Shader {
     pub emu_srv: Option<V>,
     /// The emulated mesh shader's root-constant CBV handle (`b0` in [`MESH_EMU_SPACE`]).
     pub emu_cbv: Option<V>,
+    emu_srv1: Option<V>,
+    emu_uav1: Option<V>,
+    pub vertex_lanes: bool,
+    pub refused: Option<&'static str>,
 }
 
 impl Shader {
@@ -457,6 +461,10 @@ impl Shader {
             emu_uav: None,
             emu_srv: None,
             emu_cbv: None,
+            emu_srv1: None,
+            emu_uav1: None,
+            vertex_lanes: false,
+            refused: None,
         }
     }
 
@@ -498,6 +506,8 @@ impl Shader {
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
+    pub fn uses_lds(&self) -> bool { self.lds.is_some() }
+
     pub fn op(
         &mut self,
         block: usize,
@@ -509,6 +519,7 @@ impl Shader {
     ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
+        if self.vertex_lanes && self.refused.is_none() { self.refused = vertex_refusal(name); }
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -630,6 +641,22 @@ impl Shader {
         h
     }
 
+    pub fn emu_uav1_handle(&mut self) -> V {
+        if let Some(h) = self.emu_uav1 {
+            return h;
+        }
+        let r = self.m.i32(1);
+        let bind = [r, r, self.m.i32(MESH_EMU_SPACE), self.m.i8(1)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
+        let h = self.annotate(block, h, 11 | 0x1000, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.emu_uav1 = Some(h);
+        h
+    }
+
     /// Raw SRV handle for emulated mesh input / slot map (`t0` in [`MESH_EMU_SPACE`]).
     pub fn emu_srv_handle(&mut self) -> V {
         if let Some(h) = self.emu_srv {
@@ -651,6 +678,29 @@ impl Shader {
         let h = self.annotate(block, h, 11, 0);
         self.flags |= flags::RAW_BUFFERS;
         self.emu_srv = Some(h);
+        h
+    }
+
+    pub fn emu_srv1_handle(&mut self) -> V {
+        if let Some(h) = self.emu_srv1 {
+            return h;
+        }
+        let r = self.m.i32(1);
+        let bind = [r, r, self.m.i32(MESH_EMU_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
+        self.emu_srv1 = Some(h);
         h
     }
 
@@ -985,7 +1035,9 @@ impl Shader {
             || !self.root_srvs.is_empty()
             || !self.root_uavs.is_empty()
             || self.emu_uav.is_some()
+            || self.emu_uav1.is_some()
             || self.emu_srv.is_some()
+            || self.emu_srv1.is_some()
             || self.emu_cbv.is_some()
         {
             let empty = self.m.md_str("");
@@ -1064,7 +1116,7 @@ impl Shader {
                 cbvs = Some(self.m.md_node(cbv_list));
             }
             let mut srvs = None;
-            if !self.root_srvs.is_empty() || self.emu_srv.is_some() {
+            if !self.root_srvs.is_empty() || self.emu_srv.is_some() || self.emu_srv1.is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
@@ -1123,10 +1175,31 @@ impl Shader {
                         dxil_kind: 11,
                     });
                 }
+                if self.emu_srv1.is_some() {
+                    let id = list.len() as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, MESH_EMU_SPACE)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, 0)),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 4,
+                        space: MESH_EMU_SPACE,
+                        register: 1,
+                        dxil_kind: 11,
+                    });
+                }
                 srvs = Some(self.m.md_node(list));
             }
             let mut uavs = None;
-            if !self.root_uavs.is_empty() || self.emu_uav.is_some() {
+            if !self.root_uavs.is_empty() || self.emu_uav.is_some() || self.emu_uav1.is_some() {
                 let ty = self
                     .m
                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
@@ -1180,6 +1253,29 @@ impl Shader {
                         kind: 7,
                         space: MESH_EMU_SPACE,
                         register: 0,
+                        dxil_kind: 11,
+                    });
+                }
+                if self.emu_uav1.is_some() {
+                    let id = list.len() as u32;
+                    let ops = vec![
+                        Some(i32c(&mut self, id)),
+                        Some(self.m.md_value(u)),
+                        Some(empty),
+                        Some(i32c(&mut self, MESH_EMU_SPACE)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 1)),
+                        Some(i32c(&mut self, 11)),
+                        Some(no),
+                        Some(no),
+                        Some(no),
+                        None,
+                    ];
+                    list.push(Some(self.m.md_node(ops)));
+                    bindings.push(Binding {
+                        kind: 7,
+                        space: MESH_EMU_SPACE,
+                        register: 1,
                         dxil_kind: 11,
                     });
                 }
@@ -1734,4 +1830,22 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     let out = f();
     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
     (out, all)
+}
+
+fn vertex_refusal(name: &str) -> Option<&'static str> {
+    const PREFIXES: [(&str, &str); 12] = [
+        ("wave", "mesh vertex mode: a wave operation"),
+        ("quad", "mesh vertex mode: a quad operation"),
+        ("barrier", "mesh vertex mode: a group barrier"),
+        ("atomic", "mesh vertex mode: an atomic"),
+        ("rawBufferStore", "mesh vertex mode: a buffer write"),
+        ("bufferStore", "mesh vertex mode: a buffer write"),
+        ("textureStore", "mesh vertex mode: a texture write"),
+        ("threadId", "mesh vertex mode: a compute id"),
+        ("groupId", "mesh vertex mode: a compute id"),
+        ("flattenedThreadIdInGroup", "mesh vertex mode: a compute id"),
+        ("emitIndices", "mesh vertex mode: a mesh operation"),
+        ("setMeshOutputCounts", "mesh vertex mode: a mesh operation"),
+    ];
+    PREFIXES.iter().find(|(p, _)| name.starts_with(p)).map(|&(_, why)| why)
 }

@@ -184,7 +184,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    (if process_budget == 0 { physical } else { process_budget.min(physical) } / 3) & !0xFFFF
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -1160,6 +1160,12 @@ fn refusals_line(
     )
 }
 
+fn stream_budget_starved(r: Refused, since: Option<std::time::Duration>) -> bool {
+    r.budget >= 10_000 && since.is_some_and(|d| d >= REFUSALS_EVERY)
+}
+
+static STARVED_SAID: AtomicBool = AtomicBool::new(false);
+
 static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
 /// [`Refusals::held`] as of the last report, so a report with nothing
 /// refused and nothing held skips the lock.
@@ -1205,6 +1211,12 @@ pub(crate) fn line(frames: f64) {
         let (used, budget) = title_use();
         let from = budget_from(BUDGET_FROM.load(Relaxed));
         tracing::info!("{}", refusals_line(r, since, used, budget, from));
+        if stream_budget_starved(r, since) && !STARVED_SAID.swap(true, Relaxed) {
+            tracing::warn!(
+                "streaming budget starvation: {} budget refusals with {:.1} MiB in use of {:.1} MiB ({from}); repeated load requests may cause stalls or missing detail. Check actual GPU memory headroom before raising the streaming budget",
+                r.budget, mb(used), mb(budget),
+            );
+        }
     }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
@@ -1264,6 +1276,17 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn starvation_requires_a_full_period_and_budget_refusals() {
+        let period = Some(REFUSALS_EVERY);
+        assert!(!stream_budget_starved(refused(10_000, 0, 0, 0), None));
+        assert!(!stream_budget_starved(refused(9_999, 0, 0, 0), period));
+        assert!(!stream_budget_starved(refused(0, 0, 1_000_000, 0), period));
+        assert!(!stream_budget_starved(refused(10_000, 0, 0, 0), Some(Duration::from_secs(1))));
+        assert!(stream_budget_starved(refused(10_000, 0, 0, 0), period));
+        assert!(stream_budget_starved(refused(85_935_404, 0, 0, 0), period));
+    }
+
+    #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
         // An asked-for budget always stands, whatever the card.
@@ -1273,6 +1296,7 @@ mod tests {
         // physical memory, gated on the physical size being under 10 GiB.
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
+        assert_eq!(auto_stream_budget(0, 0, 6 << 30), 2 << 30);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);

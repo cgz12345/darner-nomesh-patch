@@ -5,6 +5,9 @@ on:
       - test
     paths:
       - tests/d3d12-repro/**
+      - tests/nomesh-switch-matrix.ps1
+      - examples/Launch-LARP-NoMesh.ps1
+      - tools/test-nomesh-cpu.py
       - tools/calibrate-lighting.py
       - .github/workflows/d3d12-barrier-scope.yml
       - larp/crates/larp-gpu/**
@@ -13,6 +16,8 @@ on:
       - larp/apps/larp/build.rs
       - patches/larp-nomesh-compat.patch
       - patches/larp-nomesh-barycentrics-experimental.patch
+      - patches/larp-nomesh-fast-performance-experimental.patch
+      - patches/larp-nomesh-barycentrics-stability-experimental.patch
   workflow_dispatch:
 permissions:
   contents: read
@@ -167,6 +172,9 @@ jobs:
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+      - name: Launcher defaults and explicit switch regression
+        shell: pwsh
+        run: .\tests\nomesh-switch-matrix.ps1
       - name: Production barrier unit tests
         working-directory: larp
         shell: pwsh
@@ -188,6 +196,12 @@ jobs:
           cargo test --locked -p larp-gpu --lib 'dlssfg::frame_generation_'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'wcheap::mirror_mode_tests'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'host::automatic_shader_modes'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'pager::auto_stream_budget'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'host::dred_markers_never_attribute'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'copyheaps::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -215,11 +229,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git -C upstream apply ../patches/larp-nomesh-compat.patch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C upstream apply --check ../patches/larp-nomesh-barycentrics-experimental.patch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git -C upstream apply ../patches/larp-nomesh-barycentrics-experimental.patch
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $paths = Get-Content patches/larp-nomesh-barycentrics-experimental.patch | Where-Object { $_ -match '^\+\+\+ b/' } | ForEach-Object { $_.Substring(6) }
+          $patches = @(
+            'patches/larp-nomesh-barycentrics-experimental.patch',
+            'patches/larp-nomesh-fast-performance-experimental.patch',
+            'patches/larp-nomesh-barycentrics-stability-experimental.patch'
+          )
+          foreach ($patch in $patches) {
+            git -C upstream apply --check "../$patch"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            git -C upstream apply "../$patch"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $paths = Get-Content $patches | Where-Object { $_ -match '^\+\+\+ b/' } | ForEach-Object { $_.Substring(6) } | Sort-Object -Unique
           foreach ($path in $paths) {
             git diff --no-index --ignore-cr-at-eol -- "upstream/$path" "larp/$path"
             if ($LASTEXITCODE -ne 0) { throw "Experimental patch differs from vendored source: $path" }

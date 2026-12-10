@@ -2732,35 +2732,44 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
+fn automatic_shader_modes(mesh: Option<bool>, bary: Option<bool>, force_mesh: bool, force_bary: bool) -> (bool, bool) {
+    (mesh != Some(true) || force_mesh, bary != Some(true) || force_bary)
+}
+
 fn require_shader_caps(device: &ID3D12Device) {
     let barycentrics = barycentrics_supported(device);
-    let mesh_shaders = mesh_shaders_supported(device);
-    match required_shader_caps(barycentrics, mesh_shaders) {
+    let mesh = mesh_shaders_supported(device);
+    let (emulation, no_barycentrics) = automatic_shader_modes(
+        mesh, barycentrics,
+        std::env::var_os("LARP_MESH_EMULATION").is_some_and(|v| v == "1"),
+        std::env::var_os("LARP_NO_BARYCENTRICS").is_some_and(|v| v == "1"),
+    );
+    larp_shader::emit::set_mesh_emulation(emulation);
+    larp_shader::emit::set_no_barycentrics(no_barycentrics);
+    tracing::info!(?mesh, ?barycentrics, mesh_emulation = emulation, no_barycentrics,
+        "automatic GPU compatibility profile");
+    match required_shader_caps(barycentrics, mesh) {
         RequiredShaderCaps::Supported => {}
-        RequiredShaderCaps::Unknown {
-            barycentrics_unknown,
-            mesh_shaders_unknown,
-        } => {
-            tracing::warn!(
-                "host device: {} support could not be read; continuing without startup refusal",
-                shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
-            );
+        RequiredShaderCaps::Refused { missing_barycentrics, missing_mesh_shaders } => {
+            tracing::warn!(missing_barycentrics, missing_mesh_shaders, "host device: missing native features; enabling compatibility fallbacks");
         }
-        RequiredShaderCaps::Refused {
-            missing_barycentrics,
-            missing_mesh_shaders,
-        } => {
-            if missing_mesh_shaders {
-                larp_shader::emit::set_mesh_emulation(true);
+        RequiredShaderCaps::Unknown { barycentrics_unknown, mesh_shaders_unknown } => {
+            tracing::warn!(barycentrics_unknown, mesh_shaders_unknown, "host device: incomplete feature probe; using conservative fallback");
+        }
+    }
+}
+
+#[test]
+fn automatic_shader_modes_respect_hardware_and_explicit_forcing() {
+    for mesh in [None, Some(false), Some(true)] {
+        for bary in [None, Some(false), Some(true)] {
+            for force_mesh in [false, true] {
+                for force_bary in [false, true] {
+                    let (emulate, approximate) = automatic_shader_modes(mesh, bary, force_mesh, force_bary);
+                    assert_eq!(!emulate, mesh == Some(true) && !force_mesh);
+                    assert_eq!(!approximate, bary == Some(true) && !force_bary);
+                }
             }
-            if missing_barycentrics {
-                larp_shader::emit::set_no_barycentrics(true);
-            }
-            tracing::warn!(
-                missing_barycentrics,
-                missing_mesh_shaders,
-                "host device: lacking native mesh/barycentrics; enabling compute mesh emulation and no-barycentrics fallback"
-            );
         }
     }
 }
@@ -3297,9 +3306,6 @@ fn create() -> windows::core::Result<Host> {
         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
         let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
         let vendor_id = adapter_desc.as_ref().map(|d| d.VendorId);
-        crate::wcheap::set_host_mirror_default(adapter_desc.as_ref().is_some_and(|d|
-            d.VendorId == 0x1002 && d.DeviceId == 0x731f && !on_wine()
-        ));
         let nvidia = vendor_id == Some(0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
@@ -6981,14 +6987,17 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut used = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if used > 0 && from <= ranges[used - 1].1 {
+            ranges[used - 1].1 = ranges[used - 1].1.max(to);
+        } else {
+            ranges[used] = (from, to);
+            used += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(used);
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -6998,14 +7007,28 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    let mut used = 0;
+    for read in 0..ranges.len() {
+        let (owner, from, to) = ranges[read];
+        if used > 0 && ranges[used - 1].0 == owner && from <= ranges[used - 1].2 {
+            ranges[used - 1].2 = ranges[used - 1].2.max(to);
+        } else {
+            ranges[used] = (owner, from, to);
+            used += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(used);
+}
+
+#[cfg(test)]
+#[test]
+fn joining_ranges_compacts_in_place_without_changing_coverage() {
+    let mut ranges = vec![(1, 4), (9, 10)];
+    join_ranges(&mut ranges, [(3, 5), (5, 9), (5, 8), (20, 30), (14, 14)]);
+    assert_eq!(ranges, [(1, 10), (20, 30)]);
+    let mut owned = vec![(1, 1, 4), (2, 3, 5)];
+    join_copy_ranges(&mut owned, [(1, 4, 9), (2, 1, 3), (2, 9, 10), (2, 7, 7)]);
+    assert_eq!(owned, [(1, 1, 9), (2, 1, 5), (2, 9, 10)]);
 }
 
 /// Whether anything is in the air.
@@ -7588,11 +7611,11 @@ fn relay_hand_back(back: &[Declared]) {
     let found = crate::shadow::find_all(&work);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
-    let (mut now, mut title) = (Vec::new(), Vec::new());
+    let (mut now, mut title, mut runs) = (Vec::new(), Vec::new(), Vec::new());
     for ((shadow, from, to), found) in work.iter().zip(found) {
         let mut written = 0;
         for (at, n) in found {
-            written += shadow.relay_merge(at, n, &mut now, &mut title);
+            written += shadow.relay_merge(at, n, &mut now, &mut title, &mut runs);
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -8010,41 +8033,7 @@ impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
-        static MESH: OnceLock<bool> = OnceLock::new();
-        *MESH.get_or_init(|| {
-            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
-            let force_emu = std::env::var_os("LARP_MESH_EMULATION")
-                .is_some_and(|v| v == "1");
-            if !mesh || force_emu {
-                larp_shader::emit::set_mesh_emulation(true);
-            }
-            let mut opts3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
-            let bary_ok = unsafe {
-                self.device
-                    .CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS3,
-                        (&raw mut opts3).cast(),
-                        size_of_val(&opts3) as u32,
-                    )
-                    .is_ok()
-            };
-            let barycentrics = bary_ok && opts3.BarycentricsSupported.as_bool();
-            let force_no_bary = std::env::var_os("LARP_NO_BARYCENTRICS")
-                .is_some_and(|v| v == "1");
-            if !barycentrics || force_no_bary {
-                larp_shader::emit::set_no_barycentrics(true);
-            }
-            let effective_mesh = mesh && !force_emu;
-            tracing::info!(
-                mesh,
-                effective_mesh,
-                barycentrics,
-                mesh_emulation = larp_shader::emit::mesh_emulation(),
-                no_barycentrics = larp_shader::emit::no_barycentrics(),
-                "host mesh shader and barycentric support"
-            );
-            effective_mesh
-        })
+        !larp_shader::emit::mesh_emulation()
     }
 
     /// The host device as `ID3D12Device10` if it reports relaxed format
@@ -10286,18 +10275,15 @@ impl Host {
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
                 let mut back: Vec<Declared> = Vec::new();
+                let mut index: FastMap<usize, usize> = FastMap::default();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
-                                }
-                            }
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
+                        let idx = *index.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                            let idx = back.len();
+                            back.push((shadow.clone(), Vec::new()));
+                            idx
+                        });
+                        back[idx].1.extend_from_slice(ranges);
                     }
                 }
                 relay_hand_back(&back);
@@ -11945,7 +11931,47 @@ impl Host {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
         };
+        struct ListSnapshot {
+            raw: usize,
+            label: String,
+            notes: Vec<Note>,
+            pipelines: Vec<String>,
+        }
+        let mut snapshots: Vec<ListSnapshot> = Vec::new();
+        let mut append = |r: &HostList, label: String| {
+            let raw = r.list.as_raw() as usize;
+            if snapshots.len() >= DRED_MAX_NODES || snapshots.iter().any(|r| r.raw == raw) {
+                return;
+            }
+            snapshots.push(ListSnapshot {
+                raw,
+                label,
+                notes: r.notes.try_lock().ok().filter(|n| n.len() <= DRED_MAX_HISTORY)
+                    .map(|n| n.clone()).unwrap_or_default(),
+                pipelines: r.pipelines.try_lock().ok()
+                    .map(|p| p.iter().cloned().collect()).unwrap_or_default(),
+            });
+        };
+        for (i, r) in runs.iter().enumerate() {
+            append(r, format!("current list {i}, id {}", r.id()));
+        }
+        let queued = if let Ok(line) = LINE.try_lock() {
+            for f in flights_of(&line) {
+                for (pos, &i) in f.order.iter().enumerate() {
+                    if let Some(list) = f.lists.get(i) {
+                        let r = list.host();
+                        append(r, format!("submission {}, list {pos}, id {}", f.number, r.id()));
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
         let mut text = String::new();
+        if !queued {
+            text.push_str("; queued list metadata unavailable: submission lock held");
+        }
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
@@ -12011,8 +12037,8 @@ impl Host {
                     break;
                 };
                 let done = dred_read(p.pLastBreadcrumbValue).map_or(0, |v| *v);
-                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+                let ours = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                let index = snapshots.iter().position(|r| Some(r.raw) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
@@ -12049,28 +12075,20 @@ impl Host {
                         "; a list stopped at command {done} of {} (op {})",
                         p.BreadcrumbCount, history[done as usize].0
                     ));
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let Ok(notes) = r.notes.try_lock() else { return Vec::new() };
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
+                    let list = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                    let run = snapshots.iter().find(|r| Some(r.raw) == list);
+                    let mut markers = Vec::new();
+                    if let Some(r) = run {
+                        text.push_str(&format!(", {}, pipelines {:?}", r.label, r.pipelines));
+                        match pair_dred_markers(&history, &r.notes, fault_va) {
+                            Ok(paired) => markers = paired,
+                            Err(count) => text.push_str(&format!(", marker count mismatch ({count} runtime, {} recorded)", r.notes.len())),
+                        }
+                    } else {
+                        text.push_str(", no matching command list metadata");
+                    }
                     if done > 0 {
                         text.push_str(&in_flight(&history, &markers, done as usize));
-                    } else if let Some(r) = run {
-                        if let Ok(pipelines) = r.pipelines.try_lock() {
-                            text.push_str(&format!(", its pipelines {pipelines:?}"));
-                        }
                     }
                 }
                 plain = p.pNext;
@@ -12361,6 +12379,10 @@ impl HostList {
         d.mesh_emu_batch_mask |= bit;
         d.mesh_emu_batch.push(item);
         self.mesh_emu_holding.store(true, Ordering::Relaxed);
+        drop(d);
+        if !crate::mesh_emu::batch_enabled() {
+            self.flush_mesh_emu();
+        }
     }
 
     /// Number of times [`HostList::flush_mesh_emu`] has emitted commands into
@@ -15478,7 +15500,7 @@ impl Meter {
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
-        crate::shadow::back_line(frames);
+        crate::shadow::back_line(frames, back_ms);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
@@ -18874,6 +18896,38 @@ fn sign_extended_fault(va: u64) -> Option<u64> {
 
 /// Where the faulting address `va` lies against a range `(start, bytes)` a
 /// command reads.
+fn pair_dred_markers(
+    history: &[D3D12_AUTO_BREADCRUMB_OP], notes: &[Note], fault_va: Option<u64>,
+) -> Result<Vec<(u32, String)>, usize> {
+    let count = history.iter().filter(|&&op| op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
+    if count != notes.len() {
+        return Err(count);
+    }
+    Ok(history.iter().enumerate()
+        .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        .zip(notes.iter())
+        .map(|((at, _), (note, range))| {
+            let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+            (at as u32, format!("{note}{}", place.unwrap_or_default()))
+        }).collect())
+}
+
+#[test]
+fn dred_markers_never_attribute_a_truncated_history_to_another_shader() {
+    let history = [
+        D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+        D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+        D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+    ];
+    let notes = [("indirect A".into(), None), ("dispatch B".into(), None)];
+    assert_eq!(pair_dred_markers(&history, &notes, None).unwrap(),
+        vec![(0, "indirect A".into()), (2, "dispatch B".into())]);
+    assert_eq!(pair_dred_markers(&history, &notes[..1], None), Err(2));
+    assert!(in_flight(&history, &pair_dred_markers(&history, &notes, None).unwrap(), 1)
+        .contains("indirect A"));
+}
+
 fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
     let end = start + bytes;
     if va < start {

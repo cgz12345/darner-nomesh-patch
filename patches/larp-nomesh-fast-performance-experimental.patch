@@ -1,0 +1,2379 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 7967152..0141323 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -5768,7 +5768,17 @@ impl State {
+         if cap == 0 {
+             return false;
+         }
+-        let can_batch = crate::mesh_emu::batch_enabled()
++        if let Some(fast) = emu.fast.as_ref()
++            && Self::mesh_emu_batch_safe(&emu.cs_stage)
++            && p.stages.iter().all(Self::mesh_emu_batch_safe)
++        {
++            let fast_cap = crate::mesh_emu::fast_index_capacity(bufs.compact_bytes, emu.info.max_primitives, cap);
++            if fast_cap != 0 {
++                return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
++            }
++        }
++        let batching = crate::mesh_emu::batch_enabled();
++        let can_batch = crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
+             && Self::mesh_emu_batch_safe(&emu.cs_stage)
+             && p.stages.iter().all(Self::mesh_emu_batch_safe);
+ 
+@@ -5848,7 +5858,11 @@ impl State {
+                     base += count;
+                 }
+             }
+-            crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
++            if batching {
++                crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
++            } else {
++                crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
++            }
+             crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
+             crate::mesh_emu::STAT_DIRECT_VERTS
+                 .fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+@@ -5931,6 +5945,186 @@ impl State {
+         true
+     }
+ 
++    fn dispatch_mesh_fast(
++        &mut self,
++        list: &HostList,
++        p: &HostPipeline,
++        emu: &crate::pipeline::host::EmulatedMeshPipeline,
++        fast: &crate::pipeline::host::FastMeshPipeline,
++        bufs: &crate::mesh_emu::Buffers,
++        total: u32,
++        cap: u32,
++    ) -> bool {
++        list.flush_mesh_emu();
++        self.sync_mesh_emu_flush(list);
++        let l = &list.list;
++        let mut base = 0;
++        while base < total {
++            let count = (total - base).min(cap);
++            let slot = bufs.next_slot();
++            if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
++                return false;
++            }
++            let out_before = list.mesh_emu_take_output(slot.index);
++            let ib_before = list.mesh_emu_take_compact(slot.index);
++            crate::mesh_emu::transition(l, &slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            crate::mesh_emu::transition(l, &slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            unsafe {
++                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
++                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
++                if let Some(param) = emu.cs_base_param {
++                    l.SetComputeRoot32BitConstant(param, base, 0);
++                }
++                if let Some(param) = emu.cs_map_param {
++                    l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
++                }
++                l.Dispatch(count, 1, 1);
++            }
++            crate::mesh_emu::transition(l, &slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++            crate::mesh_emu::transition(l, &slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE);
++            if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
++                return false;
++            }
++            self.targets_used(list);
++            let vertices = count * emu.info.max_primitives * 3;
++            unsafe {
++                self.sent.set(list, false, fast.gfx_srv_param, Arg::Srv, slot.output_va);
++                l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, base, 0);
++                l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
++                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++                if !crate::mesh_emu::skip_draw() {
++                    if fast.indexed {
++                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
++                            BufferLocation: slot.compact_va,
++                            SizeInBytes: vertices * 4,
++                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
++                        }));
++                        self.input_index = None;
++                        l.DrawIndexedInstanced(vertices, 1, 0, 0, 0);
++                    } else {
++                        l.DrawInstanced(vertices, 1, 0, 0);
++                    }
++                }
++            }
++            base += count;
++        }
++        if self.topology_set && self.topology != 4 {
++            let t = self.topology;
++            self.topology_set = false;
++            self.set_topology(list, t);
++        }
++        crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
++        crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
++        crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
++        crate::mesh_emu::STAT_DIRECT_VERTS.fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
++        if !fast.used.swap(true, Ordering::Relaxed) {
++            tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast direct executed");
++        }
++        DRAWN.fetch_add(1, Ordering::Relaxed);
++        true
++    }
++
++    fn execute_indirect_mesh_fast(
++        &mut self,
++        list: &HostList,
++        p: &HostPipeline,
++        emu: &crate::pipeline::host::EmulatedMeshPipeline,
++        fast: &crate::pipeline::host::FastMeshPipeline,
++        bufs: &crate::mesh_emu::Buffers,
++        args_base: u64,
++        args_off: u32,
++        cap: u32,
++    ) -> bool {
++        list.flush_mesh_emu();
++        self.sync_mesh_emu_flush(list);
++        let slot = bufs.next_slot();
++        let l = &list.list;
++        crate::mesh_emu::uav_barrier_all(l);
++        let ind_before = list.mesh_emu_take_indirect(slot.index);
++        let out_before = list.mesh_emu_take_output(slot.index);
++        let ib_before = list.mesh_emu_take_compact(slot.index);
++        crate::mesh_emu::transitions(l, &[
++            (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++            (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++            (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++        ]);
++        let prep = [cap, emu.info.max_primitives, args_off, 0];
++        unsafe {
++            l.SetComputeRootSignature(&bufs.prep_fast_root);
++            l.SetPipelineState(&bufs.prep_fast_pso);
++            l.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
++            l.SetComputeRootShaderResourceView(1, args_base);
++            l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
++            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect prep slot={} {}", slot.index, p.name));
++            crate::cardzones::own(list, "mesh fast indirect prepare");
++            l.Dispatch(1, 1, 1);
++        }
++        self.host_roots[1] = 0;
++        self.host_pipeline = 0;
++        crate::mesh_emu::transition(l, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
++        if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
++            crate::mesh_emu::transitions(l, &[
++                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
++            ]);
++            return false;
++        }
++        unsafe {
++            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
++            l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
++            if let Some(param) = emu.cs_base_param {
++                l.SetComputeRoot32BitConstant(param, 0, 0);
++            }
++            if let Some(param) = emu.cs_map_param {
++                l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
++            }
++            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect compute slot={} {}", slot.index, p.name));
++            crate::cardzones::own(list, "mesh fast indirect compute");
++            l.ExecuteIndirect(&bufs.dispatch_sig, 1, &slot.indirect, 0, None, 0);
++        }
++        crate::mesh_emu::transitions(l, &[
++            (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++            (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
++        ]);
++        if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
++            return false;
++        }
++        self.targets_used(list);
++        unsafe {
++            self.sent.set(list, false, fast.gfx_srv_param, Arg::Srv, slot.output_va);
++            l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, 0, 0);
++            l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
++            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            if !crate::mesh_emu::skip_draw() {
++                crate::mesh_emu::note_dred(list, || format!("mesh fast indirect raster slot={} {}", slot.index, p.name));
++                crate::cardzones::own(list, "mesh fast indirect raster");
++                if fast.indexed {
++                    l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
++                        BufferLocation: slot.compact_va,
++                        SizeInBytes: cap * emu.info.max_primitives * 12,
++                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
++                    }));
++                    self.input_index = None;
++                    l.ExecuteIndirect(&bufs.draw_indexed_sig, 1, &slot.indirect, crate::mesh_emu::INDIRECT_DRAW_OFFSET, None, 0);
++                } else {
++                    l.ExecuteIndirect(&bufs.draw_sig, 1, &slot.indirect, crate::mesh_emu::INDIRECT_DRAW_OFFSET, None, 0);
++                }
++            }
++        }
++        if self.topology_set && self.topology != 4 {
++            let t = self.topology;
++            self.topology_set = false;
++            self.set_topology(list, t);
++        }
++        crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
++        crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
++        if !fast.used.swap(true, Ordering::Relaxed) {
++            tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast indirect executed");
++        }
++        DRAWN.fetch_add(1, Ordering::Relaxed);
++        true
++    }
++
+     /// Runs an indirect `DispatchMesh` through `PREP_FAST`/`PREP` CS ->
+     /// indirect compute dispatch -> indirect `DrawInstanced`, using 3-phase
+     /// 32-draw batching for `single_fast` read-only draws.
+@@ -5979,8 +6173,17 @@ impl State {
+         list.keep(&args.buffer);
+ 
+         let single_fast = safe_max == 1 && counter.is_none();
++        if single_fast
++            && let Some(fast) = emu.fast.as_ref()
++            && Self::mesh_emu_batch_safe(&emu.cs_stage)
++            && p.stages.iter().all(Self::mesh_emu_batch_safe)
++            && crate::mesh_emu::fast_index_capacity(bufs.compact_bytes, emu.info.max_primitives, cap) == cap
++        {
++            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, cap);
++        }
++        let batching = crate::mesh_emu::batch_enabled();
+         let can_batch = single_fast
+-            && crate::mesh_emu::batch_enabled()
++            && crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
+             && Self::mesh_emu_batch_safe(&emu.cs_stage)
+             && p.stages.iter().all(Self::mesh_emu_batch_safe);
+ 
+@@ -6029,7 +6232,11 @@ impl State {
+                 pre_om: Vec::new(),
+                 dred_label: crate::host::dred_on().then(|| p.name.clone()),
+             });
+-            crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
++            if batching {
++                crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
++            } else {
++                crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
++            }
+             DRAWN.fetch_add(1, Ordering::Relaxed);
+             return true;
+         }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 9781c4c..a03d34a 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -6981,14 +6981,17 @@ fn touches_other(
+ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+     ranges.sort_unstable();
+-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+-    for &(from, to) in ranges.iter() {
+-        match out.last_mut() {
+-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+-            _ => out.push((from, to)),
++    let mut used = 0;
++    for read in 0..ranges.len() {
++        let (from, to) = ranges[read];
++        if used > 0 && from <= ranges[used - 1].1 {
++            ranges[used - 1].1 = ranges[used - 1].1.max(to);
++        } else {
++            ranges[used] = (from, to);
++            used += 1;
+         }
+     }
+-    *ranges = out;
++    ranges.truncate(used);
+ }
+ 
+ /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
+@@ -6998,14 +7001,28 @@ fn join_copy_ranges(
+ ) {
+     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
+     ranges.sort_unstable();
+-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
+-    for &(owner, from, to) in ranges.iter() {
+-        match out.last_mut() {
+-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
+-            _ => out.push((owner, from, to)),
++    let mut used = 0;
++    for read in 0..ranges.len() {
++        let (owner, from, to) = ranges[read];
++        if used > 0 && ranges[used - 1].0 == owner && from <= ranges[used - 1].2 {
++            ranges[used - 1].2 = ranges[used - 1].2.max(to);
++        } else {
++            ranges[used] = (owner, from, to);
++            used += 1;
+         }
+     }
+-    *ranges = out;
++    ranges.truncate(used);
++}
++
++#[cfg(test)]
++#[test]
++fn joining_ranges_compacts_in_place_without_changing_coverage() {
++    let mut ranges = vec![(1, 4), (9, 10)];
++    join_ranges(&mut ranges, [(3, 5), (5, 9), (5, 8), (20, 30), (14, 14)]);
++    assert_eq!(ranges, [(1, 10), (20, 30)]);
++    let mut owned = vec![(1, 1, 4), (2, 3, 5)];
++    join_copy_ranges(&mut owned, [(1, 4, 9), (2, 1, 3), (2, 9, 10), (2, 7, 7)]);
++    assert_eq!(owned, [(1, 1, 9), (2, 1, 5), (2, 9, 10)]);
+ }
+ 
+ /// Whether anything is in the air.
+@@ -7588,11 +7605,11 @@ fn relay_hand_back(back: &[Declared]) {
+     let found = crate::shadow::find_all(&work);
+     #[cfg(feature = "diagnostics")]
+     crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
+-    let (mut now, mut title) = (Vec::new(), Vec::new());
++    let (mut now, mut title, mut runs) = (Vec::new(), Vec::new(), Vec::new());
+     for ((shadow, from, to), found) in work.iter().zip(found) {
+         let mut written = 0;
+         for (at, n) in found {
+-            written += shadow.relay_merge(at, n, &mut now, &mut title);
++            written += shadow.relay_merge(at, n, &mut now, &mut title, &mut runs);
+         }
+         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
+         #[cfg(feature = "diagnostics")]
+@@ -10286,18 +10303,15 @@ impl Host {
+                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
+                 self.relay_card_back(&plans, fetch);
+                 let mut back: Vec<Declared> = Vec::new();
++                let mut index: FastMap<usize, usize> = FastMap::default();
+                 for flight in &flights {
+                     for (shadow, ranges) in &flight.back {
+-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
+-                            Some((_, all)) => {
+-                                for range in ranges {
+-                                    if !all.contains(range) {
+-                                        all.push(*range);
+-                                    }
+-                                }
+-                            }
+-                            None => back.push((shadow.clone(), ranges.clone())),
+-                        }
++                        let idx = *index.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
++                            let idx = back.len();
++                            back.push((shadow.clone(), Vec::new()));
++                            idx
++                        });
++                        back[idx].1.extend_from_slice(ranges);
+                     }
+                 }
+                 relay_hand_back(&back);
+@@ -12361,6 +12375,10 @@ impl HostList {
+         d.mesh_emu_batch_mask |= bit;
+         d.mesh_emu_batch.push(item);
+         self.mesh_emu_holding.store(true, Ordering::Relaxed);
++        drop(d);
++        if !crate::mesh_emu::batch_enabled() {
++            self.flush_mesh_emu();
++        }
+     }
+ 
+     /// Number of times [`HostList::flush_mesh_emu`] has emitted commands into
+@@ -15478,7 +15496,7 @@ impl Meter {
+         crate::heapfeed::line(frames);
+         copy_line(frames);
+         presents_ahead_line();
+-        crate::shadow::back_line(frames);
++        crate::shadow::back_line(frames, back_ms);
+         {
+             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+             if passes + compares > 0.0 {
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index 1aea69f..86ac4e2 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -22,6 +22,8 @@ pub(crate) static STAT_FLUSHES: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static STAT_FLUSH_ITEMS: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static STAT_DIRECT_GROUPS: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static STAT_DIRECT_VERTS: AtomicU64 = AtomicU64::new(0);
++pub(crate) static STAT_FAST_DIRECT: AtomicU64 = AtomicU64::new(0);
++pub(crate) static STAT_FAST_INDIRECT: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Logs per-frame mesh emulation breakdown alongside `host.rs`'s 5s FPS summary.
+ pub(crate) fn report(frames: f64) {
+@@ -37,12 +39,14 @@ pub(crate) fn report(frames: f64) {
+     let fi = STAT_FLUSH_ITEMS.swap(0, Ordering::Relaxed);
+     let dg = STAT_DIRECT_GROUPS.swap(0, Ordering::Relaxed);
+     let dv = STAT_DIRECT_VERTS.swap(0, Ordering::Relaxed);
++    let fd = STAT_FAST_DIRECT.swap(0, Ordering::Relaxed);
++    let fi_fast = STAT_FAST_INDIRECT.swap(0, Ordering::Relaxed);
+     if db + di + ib + ii + sk + fl == 0 {
+         return;
+     }
+     let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
+     tracing::info!(
+-        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}",
++        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0}",
+         (db + di) as f64 / frames,
+         db as f64 / frames,
+         di as f64 / frames,
+@@ -54,6 +58,8 @@ pub(crate) fn report(frames: f64) {
+         sk as f64 / frames,
+         dg as f64 / frames,
+         (dv as f64 / frames) / 1_000_000.0,
++        fd as f64 / frames,
++        fi_fast as f64 / frames,
+     );
+ }
+ 
+@@ -63,10 +69,7 @@ use windows::core::s;
+ 
+ use crate::host::{Host, host};
+ 
+-/// Number of output buffer slots in the ring. Using 64 slots (at 8 MiB each =
+-/// 512 MiB on 16 GB HBM2 V100) gives 4 parallel render threads 16 non-colliding
+-/// slots each, cutting premature flushes and Compute<->Graphics barriers in half
+-/// with the same VRAM footprint, while falling back to 4 MiB / 2 MiB on 8 GB cards.
++/// Maximum number of output buffer slots in the ring.
+ pub(crate) const RING: usize = 64;
+ 
+ /// Fallback per-slot sizes for the intermediate vertex/primitive output buffer.
+@@ -111,7 +114,7 @@ pub(crate) struct Slot {
+ 
+ /// Shared host-side resources for emulated mesh shader execution.
+ pub(crate) struct Buffers {
+-    pub(crate) slots: [Slot; RING],
++    pub(crate) slots: Vec<Slot>,
+     pub(crate) next: AtomicUsize,
+     pub(crate) output_bytes: u64,
+     pub(crate) compact_bytes: u64,
+@@ -359,7 +362,7 @@ pub(crate) fn note_dred(list: &crate::host::HostList, what: impl FnOnce() -> Str
+ /// Returns whether 3-phase emulated mesh batching is enabled (default: on).
+ pub(crate) fn batch_enabled() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_BATCH").is_none_or(|v| v != "0"))
++    *ON.get_or_init(|| batch_enabled_for(std::env::var("LARP_MESH_EMU_BATCH").ok().as_deref()))
+ }
+ 
+ /// Returns whether GPU primitive stream compaction (`COMPACT` -> `DrawIndexedInstanced`)
+@@ -367,18 +370,50 @@ pub(crate) fn batch_enabled() -> bool {
+ /// set `LARP_MESH_EMU_COMPACT=1` to enable).
+ pub(crate) fn compact_enabled() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("LARP_MESH_EMU_COMPACT").is_some_and(|v| v == "1"))
++    *ON.get_or_init(|| compact_enabled_for(std::env::var("LARP_MESH_EMU_COMPACT").ok().as_deref()))
+ }
+ 
+ pub(crate) fn batch_limit() -> usize {
+     static LIMIT: OnceLock<usize> = OnceLock::new();
+-    *LIMIT.get_or_init(|| {
+-        std::env::var("LARP_MESH_EMU_BATCH_LIMIT")
+-            .ok()
+-            .and_then(|v| v.parse::<usize>().ok())
+-            .filter(|&v| (1..=RING).contains(&v))
+-            .unwrap_or(RING)
+-    })
++    *LIMIT.get_or_init(|| batch_limit_for(std::env::var("LARP_MESH_EMU_BATCH_LIMIT").ok().as_deref()))
++}
++
++fn batch_enabled_for(value: Option<&str>) -> bool {
++    value != Some("0")
++}
++
++fn compact_enabled_for(value: Option<&str>) -> bool {
++    value == Some("1")
++}
++
++pub(crate) fn queue_enabled_for(batch: bool, compact: bool) -> bool {
++    batch || compact
++}
++
++fn batch_limit_for(value: Option<&str>) -> usize {
++    value.and_then(|v| v.parse::<usize>().ok())
++        .filter(|&v| (1..=RING).contains(&v))
++        .unwrap_or(RING)
++}
++
++fn fast_enabled_for(value: Option<&str>, amd: bool, wine: bool, clear: bool, guard: bool) -> bool {
++    value == Some("1") && !amd && !wine && !clear && !guard
++}
++
++pub(crate) fn fast_enabled(h: &Host) -> bool {
++    fast_enabled_for(
++        std::env::var("LARP_MESH_FAST").ok().as_deref(),
++        h.is_amd(),
++        crate::host::on_wine(),
++        std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1"),
++        larp_shader::emit::mesh_position_guard_enabled(),
++    )
++}
++
++fn mesh_output_size_for(value: Option<&str>) -> Option<u64> {
++    value.and_then(|v| v.parse::<u64>().ok())
++        .filter(|&mb| (2..=1024).contains(&mb))
++        .map(|mb| mb << 20)
+ }
+ 
+ pub(crate) fn safe_indirect_count(available: u64, stride: u32, max: u32, offset: u32) -> u32 {
+@@ -396,6 +431,14 @@ pub(crate) fn safe_indirect_count(available: u64, stride: u32, max: u32, offset:
+         .min(1 + (last - offset) / stride) as u32
+ }
+ 
++pub(crate) fn fast_index_capacity(bytes: u64, max_primitives: u32, cap: u32) -> u32 {
++    let stride = u64::from(max_primitives) * 12;
++    if stride == 0 {
++        return 0;
++    }
++    cap.min((bytes / stride).min(u64::from(u32::MAX) / stride) as u32)
++}
++
+ fn compact_fits(bytes: u64, groups: u32, max_primitives: u32) -> bool {
+     let indices = u64::from(groups) * u64::from(max_primitives);
+     indices <= bytes.saturating_sub(COMPACT_IB_OFFSET) / 12
+@@ -440,6 +483,7 @@ pub(crate) fn flush_batch(
+     let mut pre_cs_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
+         [None; RING * 2];
+     let mut n_pre_cs = 0usize;
++    crate::cardzones::own(list, "mesh emulation prepare");
+ 
+     if use_compact {
+         let mut to_prep_uav: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
+@@ -591,6 +635,7 @@ pub(crate) fn flush_batch(
+     transitions_opt(l, &pre_cs_buf[..n_pre_cs]);
+ 
+     // Phase 2: All emulated mesh compute dispatches back-to-back.
++    crate::cardzones::own(list, "mesh emulation compute");
+     let mut cur_cs_root = 0usize;
+     let mut cur_cs_pso = 0usize;
+     let mut prev_cs: Option<&PendingMeshDraw> = None;
+@@ -682,6 +727,7 @@ pub(crate) fn flush_batch(
+     // Phase 2.5: Compact non-culled primitive indices into `slot.compact` (`IndexBuffer`
+     // + `D3D12_DRAW_INDEXED_ARGUMENTS`) so 60-80% culled triangles never enter IA/VS.
+     if use_compact {
++        crate::cardzones::own(list, "mesh emulation compact");
+         uav_barrier_all(l);
+         let max_compact_indices = ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32;
+         unsafe {
+@@ -740,6 +786,7 @@ pub(crate) fn flush_batch(
+     }
+ 
+     // Phase 3: All unpack-VS + PS graphics draws back-to-back.
++    crate::cardzones::own(list, "mesh emulation raster");
+     let mut cur_gfx_root = 0usize;
+     let mut cur_gfx_pso = 0usize;
+     let mut prev_gfx: Option<&PendingMeshDraw> = None;
+@@ -1067,6 +1114,7 @@ void main() {
+     uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+     out_ind.Store3(0, uint3(emitted, 1, 1));
+     out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
++    out_ind.Store(32, 0u);
+ }
+ "#;
+ 
+@@ -1173,24 +1221,45 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+ }
+ "#;
+ 
++fn mesh_memory_limit(dedicated: u64, budget: u64) -> u64 {
++    match (dedicated, budget) {
++        (0, b) => b,
++        (d, 0) => d,
++        (d, b) => d.min(b),
++    }
++}
++
++fn mesh_ring_size(memory: u64) -> usize {
++    if memory != 0 && memory <= 8 << 30 { 32 } else { RING }
++}
++
++fn mesh_pool_bytes(size: u64, compact_size: u64, slots: usize) -> u64 {
++    (size.next_multiple_of(64 << 10) + compact_size.next_multiple_of(64 << 10) + (128 << 10))
++        .saturating_mul(slots as u64)
++}
++
++fn mesh_pool_allowed(size: u64, compact_size: u64, slots: usize, memory: u64) -> bool {
++    let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
++    mesh_pool_bytes(size, compact_size, slots) <= allowance
++}
++
+ fn create_buffers(h: &Host) -> Option<Buffers> {
+-    let custom_bytes = std::env::var("LARP_MESH_EMU_MB")
+-        .ok()
+-        .and_then(|v| v.parse::<u64>().ok())
+-        .filter(|&mb| mb >= 8 && mb <= 1024)
+-        .map(|mb| mb << 20);
++    let custom_bytes = mesh_output_size_for(std::env::var("LARP_MESH_EMU_MB").ok().as_deref());
+ 
++    let memory = mesh_memory_limit(h.adapter_memory(), h.video_memory_groups().map_or(0, |groups| groups[0][0]));
++    let preferred_ring = mesh_ring_size(memory);
+     let mut chosen = None;
+-    let candidates: Vec<u64> = custom_bytes
+-        .into_iter()
+-        .chain(OUTPUT_FALLBACK_SIZES.iter().copied())
+-        .collect();
++    let mut candidates = Vec::new();
++    for size in custom_bytes.into_iter().chain(OUTPUT_FALLBACK_SIZES.iter().copied()) {
++        if !candidates.contains(&size) {
++            candidates.push(size);
++        }
++    }
+ 
++    let fast = fast_enabled(h);
+     let mut compact_size = COMPACT_FALLBACK_SIZES[0];
+-    for size in candidates {
+-        let mut made = Vec::with_capacity(RING);
+-        let mut ok = true;
+-        compact_size = if !compact_enabled() {
++    'sizes: for size in candidates {
++        compact_size = if !compact_enabled() && !fast {
+             64 << 10
+         } else if size >= (8 << 20) {
+             COMPACT_FALLBACK_SIZES[0]
+@@ -1199,52 +1268,65 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+         } else {
+             COMPACT_FALLBACK_SIZES[2]
+         };
+-        for idx in 0..RING {
+-            let Some(output) = h.uav_buffer_now(size) else {
+-                ok = false;
+-                break;
+-            };
+-            let Some(indirect) = h.uav_buffer_now(64) else {
+-                ok = false;
+-                break;
+-            };
+-            let Some(slot_map) = h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4) else {
+-                ok = false;
+-                break;
+-            };
+-            let Some(compact) = h.uav_buffer_now(compact_size) else {
+-                ok = false;
++        for count in [preferred_ring, 32].into_iter().take(if preferred_ring == 32 { 1 } else { 2 }) {
++            if !mesh_pool_allowed(size, compact_size, count, memory) {
++                tracing::warn!(output_mb = size >> 20, ring = count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
++                continue;
++            }
++            let mut made = Vec::with_capacity(count);
++            let mut ok = true;
++            for idx in 0..count {
++                let Some(output) = h.uav_buffer_now(size) else {
++                    ok = false;
++                    break;
++                };
++                let Some(indirect) = h.uav_buffer_now(64) else {
++                    ok = false;
++                    break;
++                };
++                let Some(slot_map) = h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4) else {
++                    ok = false;
++                    break;
++                };
++                let Some(compact) = h.uav_buffer_now(compact_size) else {
++                    ok = false;
++                    break;
++                };
++                // SAFETY: valid GPU buffers.
++                let (output_va, indirect_va, slot_map_va, compact_va) = unsafe {
++                    (
++                        output.GetGPUVirtualAddress(),
++                        indirect.GetGPUVirtualAddress(),
++                        slot_map.GetGPUVirtualAddress(),
++                        compact.GetGPUVirtualAddress(),
++                    )
++                };
++                made.push(Slot {
++                    index: idx,
++                    output,
++                    output_va,
++                    indirect,
++                    indirect_va,
++                    slot_map,
++                    slot_map_va,
++                    compact,
++                    compact_va,
++                });
++            }
++            if ok && made.len() == count {
++                chosen = Some((size, made));
++                break 'sizes;
++            }
++            if preferred_ring == 32 {
+                 break;
+-            };
+-            // SAFETY: valid GPU buffers.
+-            let (output_va, indirect_va, slot_map_va, compact_va) = unsafe {
+-                (
+-                    output.GetGPUVirtualAddress(),
+-                    indirect.GetGPUVirtualAddress(),
+-                    slot_map.GetGPUVirtualAddress(),
+-                    compact.GetGPUVirtualAddress(),
+-                )
+-            };
+-            made.push(Slot {
+-                index: idx,
+-                output,
+-                output_va,
+-                indirect,
+-                indirect_va,
+-                slot_map,
+-                slot_map_va,
+-                compact,
+-                compact_va,
+-            });
+-        }
+-        if ok && made.len() == RING {
+-            chosen = Some((size, made));
+-            break;
++            }
+         }
+     }
+ 
+-    let (output_bytes, slots_vec) = chosen?;
+-    let slots: [Slot; RING] = slots_vec.try_into().ok()?;
++    let (output_bytes, slots) = chosen?;
++    if output_bytes < custom_bytes.unwrap_or(8 << 20) {
++        tracing::warn!(output_mb = output_bytes >> 20, "mesh emulation scratch capacity reduced; large draws may be clipped");
++    }
+ 
+     let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
+     let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
+@@ -1264,11 +1346,13 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+     tracing::info!(
+         output_mb = output_bytes >> 20,
+         compact_kb = compact_size >> 10,
+-        ring = RING,
++        ring = slots.len(),
++        pool_mb = mesh_pool_bytes(output_bytes, compact_size, slots.len()) >> 20,
+         max_group_cap = MAX_GROUP_CAP,
+         batch = batch_enabled(),
+         batch_limit = batch_limit(),
+         compact = compact_enabled(),
++        fast,
+         out_va_range = format_args!("{out_va_min:#x}..{out_va_max:#x}"),
+         "mesh emulation runtime buffers ready"
+     );
+@@ -1816,6 +1900,57 @@ mod tests {
+         assert!(compact_fits(2 << 20, 256, 256));
+     }
+ 
++    #[test]
++    fn mesh_pool_scales_slots_not_geometry_capacity() {
++        assert_eq!(mesh_ring_size(mesh_memory_limit(8 << 30, 6810 << 20)), 32);
++        assert_eq!(mesh_ring_size(mesh_memory_limit(16 << 30, 14 << 30)), 64);
++        assert_eq!(mesh_ring_size(0), 64);
++        assert_eq!(mesh_memory_limit(0, 6 << 30), 6 << 30);
++        assert_eq!(mesh_memory_limit(8 << 30, 0), 8 << 30);
++        assert!(mesh_pool_allowed(8 << 20, 64 << 10, 32, 6 << 30));
++        assert!(!mesh_pool_allowed(128 << 20, 2 << 20, 32, 8 << 30));
++        assert_eq!(mesh_pool_bytes(8 << 20, 64 << 10, 32), 262 << 20);
++        assert_eq!(mesh_pool_bytes(8 << 20, 64 << 10, 64), 524 << 20);
++        assert!(!mesh_pool_allowed(128 << 20, 64 << 10, 32, 0));
++    }
++
++    #[test]
++    fn mesh_switch_matrix() {
++        for batch in [false, true] {
++            for compact in [false, true] {
++                assert_eq!(queue_enabled_for(batch, compact), batch || compact);
++            }
++        }
++        for value in [None, Some("0"), Some("1"), Some("invalid")] {
++            assert_eq!(batch_enabled_for(value), value != Some("0"));
++            assert_eq!(compact_enabled_for(value), value == Some("1"));
++            for amd in [false, true] {
++                for wine in [false, true] {
++                    for clear in [false, true] {
++                        for guard in [false, true] {
++                            assert_eq!(fast_enabled_for(value, amd, wine, clear, guard), value == Some("1") && !amd && !wine && !clear && !guard);
++                        }
++                    }
++                }
++            }
++        }
++        for (value, expected) in [(None, 64), (Some("0"), 64), (Some("1"), 1), (Some("16"), 16), (Some("64"), 64), (Some("65"), 64)] {
++            assert_eq!(batch_limit_for(value), expected);
++        }
++        for (value, expected) in [(None, None), (Some("1"), None), (Some("2"), Some(2 << 20)), (Some("4"), Some(4 << 20)), (Some("8"), Some(8 << 20)), (Some("1024"), Some(1024 << 20)), (Some("1025"), None)] {
++            assert_eq!(mesh_output_size_for(value), expected);
++        }
++    }
++
++    #[test]
++    fn fast_indirect_never_reduces_original_group_capacity() {
++        assert_eq!(fast_index_capacity(65536, 0, 4096), 0);
++        assert_eq!(fast_index_capacity(65536, 64, 128), 85);
++        assert_eq!(fast_index_capacity(2 << 20, 64, 128), 128);
++        assert_eq!(fast_index_capacity(128 * 12, 1, 128), 128);
++        assert_eq!(fast_index_capacity(128 * 12 - 1, 1, 128), 127);
++    }
++
+     #[test]
+     fn mesh_group_cap_never_exceeds_allocation() {
+         assert_eq!(bounded_group_cap(4096, 0, 4096), 0);
+@@ -1838,7 +1973,7 @@ mod tests {
+             return;
+         };
+         let bufs = buffers().expect("mesh_emu buffers");
+-        assert_eq!(bufs.slot_count(), RING);
++        assert!((32..=RING).contains(&bufs.slot_count()));
+ 
+         let emu = larp_shader::emit::MeshEmu {
+             threads: 128,
+@@ -1988,7 +2123,7 @@ mod tests {
+             std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), output_data, output_bytes as usize);
+         }
+         let compact = compact_enabled();
+-        let read_stride = if compact { COMPACT_IB_OFFSET + 5 * 2 * 3 * 4 } else { 32 };
++        let read_stride = if compact { COMPACT_IB_OFFSET + 5 * 2 * 3 * 4 } else { 36 };
+         let readback = h.read_back_buffer(Pool::ReadBack, 128 * read_stride).expect("readback");
+ 
+         let alloc: ID3D12CommandAllocator = unsafe {
+@@ -2019,7 +2154,7 @@ mod tests {
+         }
+ 
+         for i in 0..128u32 {
+-            let slot = bufs.slot(i as usize % RING);
++            let slot = bufs.slot(i as usize % bufs.slot_count());
+             let direct = i % 4 == 0;
+             let groups = if direct { 5 } else { 2 };
+             transition(&list, &slot.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+@@ -2108,7 +2243,7 @@ mod tests {
+                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
+             } else {
+                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+-                unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride, &slot.indirect, 0, 32) };
++                unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride, &slot.indirect, 0, read_stride) };
+                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+             }
+             transition(&list, &slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+@@ -2154,6 +2289,9 @@ mod tests {
+             } else {
+                 assert_eq!(&result[..3], &[groups, 1, 1]);
+                 assert_eq!(&result[4..8], &[groups * emu.max_primitives * 3, 1, 0, 0]);
++                if i % 4 != 0 {
++                    assert_eq!(result[8], 0, "indexed StartInstanceLocation for draw {i}");
++                }
+             }
+         }
+         unsafe { readback.Unmap(0, None) };
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 211e3b2..34538a5 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -1160,6 +1160,12 @@ fn refusals_line(
+     )
+ }
+ 
++fn stream_budget_starved(r: Refused, since: Option<std::time::Duration>) -> bool {
++    r.budget >= 10_000 && since.is_some_and(|d| d >= REFUSALS_EVERY)
++}
++
++static STARVED_SAID: AtomicBool = AtomicBool::new(false);
++
+ static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
+ /// [`Refusals::held`] as of the last report, so a report with nothing
+ /// refused and nothing held skips the lock.
+@@ -1205,6 +1211,12 @@ pub(crate) fn line(frames: f64) {
+         let (used, budget) = title_use();
+         let from = budget_from(BUDGET_FROM.load(Relaxed));
+         tracing::info!("{}", refusals_line(r, since, used, budget, from));
++        if stream_budget_starved(r, since) && !STARVED_SAID.swap(true, Relaxed) {
++            tracing::warn!(
++                "streaming budget starvation: {} budget refusals with {:.1} MiB in use of {:.1} MiB ({from}); repeated load requests may cause stalls or missing detail. Check actual GPU memory headroom before raising the streaming budget",
++                r.budget, mb(used), mb(budget),
++            );
++        }
+     }
+     // The registry walk and allocator lock below are only for the debug
+     // line. Do not stop a title present or streaming worker for a hidden line.
+@@ -1263,6 +1275,17 @@ mod tests {
+     use super::*;
+     use std::time::{Duration, Instant};
+ 
++    #[test]
++    fn starvation_requires_a_full_period_and_budget_refusals() {
++        let period = Some(REFUSALS_EVERY);
++        assert!(!stream_budget_starved(refused(10_000, 0, 0, 0), None));
++        assert!(!stream_budget_starved(refused(9_999, 0, 0, 0), period));
++        assert!(!stream_budget_starved(refused(0, 0, 1_000_000, 0), period));
++        assert!(!stream_budget_starved(refused(10_000, 0, 0, 0), Some(Duration::from_secs(1))));
++        assert!(stream_budget_starved(refused(10_000, 0, 0, 0), period));
++        assert!(stream_budget_starved(refused(85_935_404, 0, 0, 0), period));
++    }
++
+     #[test]
+     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
+         const MIB: u64 = 1 << 20;
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 5a84110..cccc4d5 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -552,6 +552,33 @@ impl Stage {
+     }
+ }
+ 
++pub(crate) struct FastMeshPipeline {
++    pub(crate) cs_pso: ID3D12PipelineState,
++    pub(crate) cs_root: ID3D12RootSignature,
++    pub(crate) cs_ib_param: u32,
++    pub(crate) gfx_pso: ID3D12PipelineState,
++    pub(crate) gfx_root: ID3D12RootSignature,
++    pub(crate) gfx_stages: Vec<Stage>,
++    pub(crate) gfx_srv_param: u32,
++    pub(crate) gfx_base_param: u32,
++    pub(crate) gfx_map_param: u32,
++    pub(crate) indexed: bool,
++    pub(crate) used: std::sync::atomic::AtomicBool,
++}
++
++fn mesh_fast_interface_matches(a: &larp_shader::emit::HostShader, b: &larp_shader::emit::HostShader) -> bool {
++    a.user_data == b.user_data
++        && a.root_cbvs == b.root_cbvs
++        && a.root_srvs == b.root_srvs
++        && a.root_uavs == b.root_uavs
++        && a.samplers == b.samplers
++        && a.static_samplers == b.static_samplers
++        && a.root_indexed_views == b.root_indexed_views
++        && a.half_views == b.half_views
++        && a.slot_views == b.slot_views
++        && a.constant_reads == b.constant_reads
++}
++
+ /// Compute + unpack-VS pipeline state for a mesh shader emulated on GPUs
+ /// without hardware mesh shaders (`LARP_MESH_EMULATION=1`).
+ pub(crate) struct EmulatedMeshPipeline {
+@@ -567,6 +594,7 @@ pub(crate) struct EmulatedMeshPipeline {
+     pub(crate) cs_map_param: Option<u32>,
+     /// Root parameter index of `t0, space 3` (raw SRV output buffer) on `HostPipeline::root`.
+     pub(crate) gfx_srv_param: u32,
++    pub(crate) fast: Option<FastMeshPipeline>,
+ }
+ 
+ pub(crate) struct HostPipeline {
+@@ -1050,6 +1078,111 @@ impl HostPipeline {
+                 }
+             };
+             crate::host::name(&gfx_pso, || format!("mesh-emu-gfx {shaders:?}"));
++            let fast = (|| -> Option<FastMeshPipeline> {
++                if !crate::mesh_emu::fast_enabled(host)
++                    || ms_translated.replaced || ms_translated.stores
++                    || ms_translated.stores_by_address || ms_translated.stores_images
++                    || !ms_translated.host.root_uavs.is_empty()
++                    || quad_stage.is_some()
++                {
++                    return None;
++                }
++                use larp_shader::emit::{self, validator::Validator};
++                let mut cs = emit::translate_mesh_index_only(&ms_shader.container).ok()?;
++                let (mut vs, indexed) = match emit::translate_mesh_vertex_indexed(&ms_shader.container, &emu_meta, ps_dxil) {
++                    Ok(vs) => (vs, true),
++                    Err(_) => (emit::translate_mesh_vertex(&ms_shader.container, &emu_meta, ps_dxil).ok()?, false),
++                };
++                if !mesh_fast_interface_matches(&ms_translated.host, &cs)
++                    || !mesh_fast_interface_matches(&ms_translated.host, &vs)
++                    || cs.mesh_emu.as_ref() != Some(&emu_meta)
++                {
++                    return None;
++                }
++                let mut validator = Validator::load(Validator::default_path().as_deref()).ok()?;
++                validator.validate(&mut cs.dxil).ok()?;
++                validator.validate(&mut vs.dxil).ok()?;
++                let descriptor = |kind, register, visibility| D3D12_ROOT_PARAMETER1 {
++                    ParameterType: kind,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
++                            ShaderRegister: register,
++                            RegisterSpace: emit::MESH_EMU_SPACE,
++                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
++                        },
++                    },
++                    ShaderVisibility: visibility,
++                };
++                let cs_ib_param = cs_params.len() as u32;
++                cs_params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1, D3D12_SHADER_VISIBILITY_ALL));
++                let (cs_root, cs_blob) = root_signature(&host.device, &cs_params, &cs_samplers, true).ok()?;
++                let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                    pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
++                    CS: D3D12_SHADER_BYTECODE {
++                        pShaderBytecode: cs.dxil.as_ptr().cast(),
++                        BytecodeLength: cs.dxil.len(),
++                    },
++                    ..Default::default()
++                };
++                let name = super::blobs::name("mesh-fast-cs", &cs_blob, &[&cs.dxil], "");
++                let cs_pso = super::blobs::pipeline(&name, "mesh-fast-cs", |cached| unsafe {
++                    host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
++                }).ok()?;
++                let mut params = Vec::new();
++                let mut ranges = Vec::new();
++                let mut samplers = Vec::new();
++                let mut bound = vec![push_stage(ms_shader, D3D12_SHADER_VISIBILITY_VERTEX, false,
++                    &mut params, &mut ranges, &mut samplers)?];
++                for &(shader, visibility, sq) in stages.iter().skip(1) {
++                    bound.push(push_stage(shader, visibility, sq, &mut params, &mut ranges, &mut samplers)?);
++                }
++                let gfx_srv_param = params.len() as u32;
++                params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, D3D12_SHADER_VISIBILITY_VERTEX));
++                let gfx_base_param = params.len() as u32;
++                params.push(D3D12_ROOT_PARAMETER1 {
++                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
++                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
++                        Constants: D3D12_ROOT_CONSTANTS {
++                            ShaderRegister: 0,
++                            RegisterSpace: emit::MESH_EMU_SPACE,
++                            Num32BitValues: 1,
++                        },
++                    },
++                    ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
++                });
++                let gfx_map_param = params.len() as u32;
++                params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1, D3D12_SHADER_VISIBILITY_VERTEX));
++                let (gfx_root, gfx_blob) = root_signature(&host.device, &params, &samplers, false).ok()?;
++                let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
++                    pRootSignature: unsafe { std::mem::transmute_copy(&gfx_root) },
++                    VS: D3D12_SHADER_BYTECODE {
++                        pShaderBytecode: vs.dxil.as_ptr().cast(),
++                        BytecodeLength: vs.dxil.len(),
++                    },
++                    PS: ps_code,
++                    BlendState: host_blend(&g.blend, &g.targets),
++                    SampleMask: sample_mask,
++                    RasterizerState: g.rasterizer,
++                    DepthStencilState: g.depth,
++                    IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
++                    PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++                    NumRenderTargets: g.targets.NumRenderTargets,
++                    RTVFormats: g.targets.RTFormats,
++                    DSVFormat: g.depth_format,
++                    SampleDesc: g.samples,
++                    ..Default::default()
++                };
++                let name = super::blobs::name("mesh-fast-gfx", &gfx_blob, &[&vs.dxil, ps_dxil.unwrap_or(&[])], &state);
++                let gfx_pso = super::blobs::pipeline(&name, "mesh-fast-gfx", |cached| unsafe {
++                    host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
++                }).ok()?;
++                tracing::info!(shader = %ms_shader.hash, indexed, "mesh fast pipeline accepted");
++                Some(FastMeshPipeline {
++                    cs_pso, cs_root, cs_ib_param, gfx_pso, gfx_root,
++                    gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed,
++                    used: std::sync::atomic::AtomicBool::new(false),
++                })
++            })();
+             return Some(HostPipeline {
+                 compute: false,
+                 mesh: true,
+@@ -1074,6 +1207,7 @@ impl HostPipeline {
+                     cs_base_param,
+                     cs_map_param,
+                     gfx_srv_param,
++                    fast,
+                 }),
+             });
+         }
+diff --git a/crates/larp-gpu/src/safecopy.rs b/crates/larp-gpu/src/safecopy.rs
+index 0fc6617..99f0f3c 100644
+--- a/crates/larp-gpu/src/safecopy.rs
++++ b/crates/larp-gpu/src/safecopy.rs
+@@ -285,6 +285,29 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+     }
+ }
+ 
++#[cfg(target_arch = "x86_64")]
++#[test]
++fn in_place_write_preserves_bytes_between_runs() {
++    let source = [1u8; 16];
++    let mut dest = [9u8; 16];
++    assert!(write_known(source.as_ptr(), dest.as_mut_ptr(), 3));
++    assert!(write_known(source.as_ptr(), dest[8..].as_mut_ptr(), 5));
++    assert_eq!(dest, [1, 1, 1, 9, 9, 9, 9, 9, 1, 1, 1, 1, 1, 9, 9, 9]);
++}
++
++pub(crate) fn write_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
++    #[cfg(target_arch = "x86_64")]
++    {
++        install();
++        unsafe { larp_read_in_place(dst, src, len) == 0 }
++    }
++    #[cfg(not(target_arch = "x86_64"))]
++    {
++        let _ = (src, dst, len);
++        false
++    }
++}
++
+ /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
+ /// it did not (the source is not known readable, the runtime is changing
+ /// the range's mapping, or reads in place are off): the caller then reads
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 1393b12..e86e8e6 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -646,13 +646,13 @@ impl Flights {
+ /// that write. Each caller sets the reference itself. (The merge of a
+ /// waited-for submission stores the merged stretch back into the copy.)
+ fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
+-    for (a, n) in changed_runs(now, was) {
++    for_each_changed_run(now, was, |a, n| {
+         let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
+         if title != card {
+             title.copy_from_slice(card);
+             runs.push((at + a, n));
+         }
+-    }
++    });
+ }
+ 
+ /// Stores the runs of a merge ([`merge_piece`]) into title memory: `runs`
+@@ -667,7 +667,7 @@ fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut V
+ /// between runs are not written, so the kernel's write watch marks only
+ /// the pages of runs; a title write between them marks its own.
+ ///
+-/// What it costs: one kernel write (`crate::host::write_mapped`) per run,
++/// Each run is written separately, directly when safe and through the kernel otherwise,
+ /// all of them inside the one hold of the guards' lock, which a title
+ /// write to a guarded block anywhere waits for. A stretch of values the
+ /// card changed in some bytes and not others (floats whose high byte
+@@ -677,14 +677,31 @@ fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
+     let (Some(&(first, _)), Some(&(last, n))) = (runs.first(), runs.last()) else {
+         return 0;
+     };
+-    crate::watch::our_write(start + first, last + n - first, || {
+-        for &(a, n) in runs {
+-            crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n);
++    let began = std::time::Instant::now();
++    let cover = last + n - first;
++    let fast = crate::watch::our_write(start + first, cover, || {
++        let write = |in_place| {
++            let mut fast = 0;
++            for &(a, n) in runs {
++                let dst = (start + a) as *mut u8;
++                let src = bytes[a..a + n].as_ptr();
++                if in_place && crate::safecopy::write_known(src, dst, n) {
++                    fast += 1;
++                } else {
++                    crate::host::write_mapped(dst, src, n);
++                }
++            }
++            fast
++        };
++        if crate::regions::in_committed_heap(start + first, cover) {
++            if let Some(fast) = crate::wcdemand::with_live_write(start + first, cover, || write(true)) {
++                return fast;
++            }
+         }
++        write(false)
+     });
+     let stored: usize = runs.iter().map(|&(_, n)| n).sum();
+-    #[cfg(feature = "diagnostics")]
+-    for (count, v) in STORED.iter().zip([1, runs.len(), last + n - first, stored]) {
++    for (count, v) in STORED.iter().zip([1, runs.len(), cover, stored, began.elapsed().as_micros() as usize, fast]) {
+         count.fetch_add(v as u64, Ordering::Relaxed);
+     }
+     stored
+@@ -693,8 +710,7 @@ fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)]) -> usize {
+ /// Diagnostics, since the last frame-rate line, of [`store_runs`]: stores,
+ /// their runs, the bytes from each store's first run to its last, and the
+ /// bytes stored ([`back_line`] says them).
+-#[cfg(feature = "diagnostics")]
+-static STORED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
++static STORED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+ 
+ /// `[from, to)` without the ranges of `skip`, in order.
+ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+@@ -1232,22 +1248,27 @@ static BACK_CLASS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+ /// (per frame). A copy of a title buffer can go to the card's memory,
+ /// where the card does the search ([`CARD_LEAST`]); a
+ /// window outside buffers cannot as the code stands.
+-pub(crate) fn back_line(frames: f64) {
+-    #[cfg(feature = "diagnostics")]
+-    {
+-        let s = STORED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
+-        if s[0] > 0.0 {
+-            tracing::debug!(
+-                "what the card changed, stored into title memory per frame: {:.1} stores of {:.1} runs, {:.1} KB stored \
+-                 of {:.1} KB from each store's first run to its last",
+-                s[0],
+-                s[1],
+-                s[3] / 1024.0,
+-                s[2] / 1024.0,
++pub(crate) fn back_line(frames: f64, back_ms: f64) {
++    let s = STORED.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
++    let c = BACK_CLASS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
++    if s[0] > 0.0 {
++        tracing::debug!(
++            "what the card changed, stored into title memory per frame: {:.1} stores of {:.1} runs, {:.1} KB stored of {:.1} KB from each store's first run to its last",
++            s[0], s[1], s[3] / 1024.0, s[2] / 1024.0,
++        );
++    }
++    if back_ms >= 100.0 {
++        static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
++        let now = std::time::Instant::now();
++        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
++        if last.is_none_or(|then| now.saturating_duration_since(then) >= std::time::Duration::from_secs(30)) {
++            *last = Some(now);
++            tracing::info!(
++                "slow copyback per frame: {back_ms:.1} ms landing, {:.1} MiB window scans, {:.1} MiB buffer scans ({:.1} MiB large), {:.0} stores, {:.0} changed runs ({:.0} in place), {:.2} MiB stored, {:.0} ranges scanned, {:.1} ms in title stores and write notifications",
++                c[2] / 1048576.0, c[3] / 1048576.0, c[4] / 1048576.0, s[0], s[1], s[5], s[3] / 1048576.0, c[5] + c[6], s[4] / 1000.0,
+             );
+         }
+     }
+-    let c: Vec<f64> = BACK_CLASS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+     if c.iter().all(|&v| v == 0.0) {
+         return;
+     }
+@@ -1315,12 +1336,17 @@ pub(crate) fn merged_stats() -> [u64; 3] {
+ /// The runs of bytes where `now` differs from `was` (of one length), as
+ /// (offset, bytes) in order: every differing byte is in a run and no equal
+ /// byte is.
++#[cfg(test)]
+ fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+-    let n = now.len().min(was.len());
+     let mut runs = Vec::new();
++    for_each_changed_run_scalar(now, was, |a, n| runs.push((a, n)));
++    runs
++}
++
++fn for_each_changed_run_scalar(now: &[u8], was: &[u8], mut emit: impl FnMut(usize, usize)) {
++    let n = now.len().min(was.len());
+     let mut i = 0;
+     while i < n {
+-        // Equal bytes, eight at a time while they last.
+         while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+             i += 8;
+         }
+@@ -1334,80 +1360,76 @@ fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+         while i < n && now[i] != was[i] {
+             i += 1;
+         }
+-        runs.push((first, i - first));
++        emit(first, i - first);
+     }
+-    runs
+ }
+ 
+ #[cfg(target_arch = "x86_64")]
+ #[target_feature(enable = "avx2")]
+-unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
++unsafe fn for_each_changed_run_avx2(now: &[u8], was: &[u8], mut emit: impl FnMut(usize, usize)) {
+     use std::arch::x86_64::{__m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8};
+ 
+     let n = now.len().min(was.len());
+-    let now_ptr = now.as_ptr();
+-    let was_ptr = was.as_ptr();
+-    let mut runs = Vec::new();
++    let mut open: Option<usize> = None;
+     let mut i = 0;
+-    while i < n {
+-        // Skip equal bytes 32 at a time using AVX2 unaligned loads.
+-        while i + 32 <= n {
+-            // SAFETY: i + 32 <= n <= now.len(), was.len(), and _mm256_loadu_si256
+-            // permits arbitrary byte alignment.
+-            let eq = unsafe {
+-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+-            };
+-            if eq == u32::MAX {
+-                i += 32;
+-            } else {
+-                i += (!eq).trailing_zeros() as usize;
+-                break;
++    while i + 32 <= n {
++        let mask = unsafe {
++            let a = _mm256_loadu_si256(now.as_ptr().add(i) as *const __m256i);
++            let b = _mm256_loadu_si256(was.as_ptr().add(i) as *const __m256i);
++            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32)
++        };
++        if mask == 0 {
++            if let Some(start) = open.take() {
++                emit(start, i - start);
+             }
+-        }
+-        while i + 8 <= n && now[i..i + 8] == was[i..i + 8] {
+-            i += 8;
+-        }
+-        while i < n && now[i] == was[i] {
+-            i += 1;
+-        }
+-        if i >= n {
+-            break;
+-        }
+-        let first = i;
+-        // Skip differing bytes 32 at a time using AVX2 unaligned loads.
+-        while i + 32 <= n {
+-            // SAFETY: i + 32 <= n <= now.len(), was.len().
+-            let eq = unsafe {
+-                let a = _mm256_loadu_si256(now_ptr.add(i) as *const __m256i);
+-                let b = _mm256_loadu_si256(was_ptr.add(i) as *const __m256i);
+-                _mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32
+-            };
+-            if eq == 0 {
+-                i += 32;
+-            } else {
+-                i += eq.trailing_zeros() as usize;
+-                break;
++        } else if mask == u32::MAX {
++            open.get_or_insert(i);
++        } else {
++            let mut bits = mask;
++            if let Some(start) = open.take() {
++                let leading = bits.trailing_ones();
++                emit(start, i + leading as usize - start);
++                bits &= u32::MAX << leading;
++            }
++            while bits != 0 {
++                let first = bits.trailing_zeros();
++                let len = (bits >> first).trailing_ones();
++                let end = first + len;
++                if end == 32 {
++                    open = Some(i + first as usize);
++                    break;
++                }
++                emit(i + first as usize, len as usize);
++                bits &= u32::MAX << end;
+             }
+         }
+-        while i < n && now[i] != was[i] {
+-            i += 1;
++        i += 32;
++    }
++    while i < n {
++        if now[i] != was[i] {
++            open.get_or_insert(i);
++        } else if let Some(start) = open.take() {
++            emit(start, i - start);
+         }
+-        runs.push((first, i - first));
++        i += 1;
++    }
++    if let Some(start) = open {
++        emit(start, n - start);
+     }
+-    runs
+ }
+ 
+-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
++fn for_each_changed_run(now: &[u8], was: &[u8], emit: impl FnMut(usize, usize)) {
+     #[cfg(target_arch = "x86_64")]
+-    {
+-        if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+-            // SAFETY: runtime AVX2 feature check succeeded above.
+-            return unsafe { changed_runs_avx2(now, was) };
+-        }
++    if now.len().min(was.len()) >= 32 && std::arch::is_x86_feature_detected!("avx2") {
++        return unsafe { for_each_changed_run_avx2(now, was, emit) };
+     }
+-    changed_runs_scalar(now, was)
++    for_each_changed_run_scalar(now, was, emit);
++}
++
++fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
++    let mut runs = Vec::new();
++    for_each_changed_run(now, was, |a, n| runs.push((a, n)));
++    runs
+ }
+ 
+ /// Host copies alive (also those only a list, a descriptor pass or a
+@@ -2506,7 +2528,9 @@ impl Shadow {
+     /// and puts the title's bytes into the copy and the snapshot: the two
+     /// never see each other half done. `now` and `title` are scratch
+     /// memory. Returns the bytes written to title memory.
+-    pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
++    pub(crate) fn relay_merge(
++        &self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>, runs: &mut Vec<(usize, usize)>,
++    ) -> usize {
+         let start = self.start as usize;
+         if self.card.is_some() || self.owned || n == 0 || at + n > self.len as usize {
+             return 0;
+@@ -2549,10 +2573,10 @@ impl Shadow {
+             race(5, || format!("copy {id}: merge of {:#x}+{n:#x} left, title memory not there", start + at));
+             return 0;
+         }
+-        let mut runs = Vec::new();
+-        merge_piece(now, held, title, 0, &mut runs);
++        runs.clear();
++        merge_piece(now, held, title, 0, runs);
+         held.copy_from_slice(now);
+-        store_runs(start + at, title, &runs)
++        store_runs(start + at, title, runs)
+     }
+ 
+     /// After [`Shadow::copy_back_with`] of a submission's ranges: every submitted
+@@ -5019,6 +5043,53 @@ mod tests {
+         assert_eq!(window_of(0x403f_ff00, 0x4040_0001, WINDOW), (0x4000_0000, 2 * WINDOW));
+     }
+ 
++    #[test]
++    fn merge_preserves_concurrent_title_bytes_outside_changed_runs() {
++        let mut seed = 0x123456789abcdef0u64;
++        for size in [1, 7, 31, 32, 33, 64, 257, 4096] {
++            for _ in 0..64 {
++                let mut was = vec![0u8; size];
++                let mut now = vec![0u8; size];
++                let mut title = vec![0u8; size];
++                for i in 0..size {
++                    seed ^= seed << 13;
++                    seed ^= seed >> 7;
++                    seed ^= seed << 17;
++                    was[i] = seed as u8;
++                    now[i] = if seed & 3 == 0 { (seed >> 8) as u8 } else { was[i] };
++                    title[i] = (seed >> 16) as u8;
++                }
++                let original = title.clone();
++                let mut runs = Vec::new();
++                merge_piece(&now, &was, &mut title, 17, &mut runs);
++                let mut written = original.clone();
++                for (at, len) in runs {
++                    let at = at - 17;
++                    assert!((at..at + len).all(|i| now[i] != was[i]));
++                    written[at..at + len].copy_from_slice(&title[at..at + len]);
++                }
++                for i in 0..size {
++                    let expected = if now[i] != was[i] { now[i] } else { original[i] };
++                    assert_eq!(title[i], expected);
++                    assert_eq!(written[i], expected);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn changed_runs_exhaustive_masks_crossing_vector_boundary() {
++        let a = [0u8; 96];
++        for mask in 0..=u16::MAX {
++            let mut b = a;
++            for bit in 0..16 {
++                b[24 + bit] = ((mask >> bit) & 1) as u8;
++            }
++            b[40..64].fill(1);
++            assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
++        }
++    }
++
+     #[test]
+     fn changed_runs_matches_scalar_across_edge_cases_and_fuzz() {
+         // Empty, short, and exact-boundary lengths.
+@@ -5069,7 +5140,7 @@ mod tests {
+                     // Sparse 1..64 byte runs.
+                     for _ in 0..12 {
+                         let off = (next() as usize) % len;
+-                        let run = 1 + ((next() as usize) % 64).min(len - off);
++                        let run = (1 + (next() as usize) % 64).min(len - off);
+                         for j in off..off + run {
+                             b[j] ^= 1;
+                         }
+diff --git a/crates/larp-gpu/src/wcdemand.rs b/crates/larp-gpu/src/wcdemand.rs
+index 940ee69..e73ad55 100644
+--- a/crates/larp-gpu/src/wcdemand.rs
++++ b/crates/larp-gpu/src/wcdemand.rs
+@@ -89,6 +89,41 @@ fn live() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+     LIVE.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
++fn live_covers(allocations: &BTreeMap<usize, usize>, at: usize, end: usize) -> bool {
++    at < end && allocations.range(..=at).next_back().is_some_and(|(&start, &size)| {
++        start.checked_add(size).is_some_and(|last| end <= last)
++    })
++}
++
++#[test]
++fn in_place_write_requires_one_whole_live_allocation() {
++    let allocations = BTreeMap::from([(0x1000, 0x1000), (0x2000, 0x1000), (0x4000, 0x1000)]);
++    assert!(live_covers(&allocations, 0x1010, 0x2000));
++    assert!(!live_covers(&allocations, 0x1fff, 0x2001));
++    assert!(!live_covers(&allocations, 0x3000, 0x3001));
++    assert!(!live_covers(&allocations, 0x4000, 0x4000));
++    assert!(!live_covers(&allocations, 0x4fff, 0x5001));
++}
++
++pub(crate) fn with_live_write<R>(at: usize, len: usize, write: impl FnOnce() -> R) -> Option<R> {
++    let end = at.checked_add(len)?;
++    let base = RANGE[0].load(Relaxed);
++    let limit = RANGE[1].load(Relaxed);
++    if base == 0 || end <= base || at >= limit {
++        return Some(write());
++    }
++    if at < base || end > limit {
++        return None;
++    }
++    let allocations = live();
++    if !live_covers(&allocations, at, end) {
++        return None;
++    }
++    let result = write();
++    drop(allocations);
++    Some(result)
++}
++
+ /// The allocator object `allocator` handed out `[at, at + len)`: its pages
+ /// are committed before the caller has the address.
+ pub fn allocated(allocator: usize, at: usize, len: usize) {
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index ba4cd84..4fd8366 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -508,6 +508,61 @@ struct MeshEmuVals {
+     prim_stride_bytes: u32,
+ }
+ 
++thread_local! {
++    static MESH_VS: std::cell::RefCell<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>> = const { std::cell::RefCell::new(None) };
++    static MESH_INDEX_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    static MESH_VS_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++}
++pub(super) fn mesh_fast_translation() -> bool {
++    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some())
++}
++pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
++    let _reset = MeshScopeReset(Some(MESH_VS_INDEXED.replace(true)), None, None);
++    f()
++}
++
++/// Runs `f` with an emulated mesh program lowered as the vertex program of its draw
++/// ([`super::translate_mesh_vertex`]): `SV_VertexID` names the group, primitive and corner;
++/// the corner's vertex is read from the index word the compute step wrote, and the program
++/// runs as that vertex's thread, writing `plan`'s outputs instead of the buffer.
++pub(super) fn with_mesh_vertex<R>(plan: Vec<super::mesh_emu::UnpackOutput>, f: impl FnOnce() -> R) -> R {
++    let _reset = MeshScopeReset(None, Some(MESH_VS.replace(Some(std::rc::Rc::new(plan)))), None);
++    f()
++}
++
++/// Runs `f` with emulated mesh programs writing their index words and per-primitive values
++/// only, not their vertices ([`super::translate_mesh_index_only`]): the vertex program
++/// computes those ([`with_mesh_vertex`]).
++pub(super) fn with_mesh_index_only<R>(f: impl FnOnce() -> R) -> R {
++    let _reset = MeshScopeReset(None, None, Some(MESH_INDEX_ONLY.replace(true)));
++    f()
++}
++
++struct MeshScopeReset(
++    Option<bool>,
++    Option<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>>,
++    Option<bool>,
++);
++
++impl Drop for MeshScopeReset {
++    fn drop(&mut self) {
++        if let Some(v) = self.0 { MESH_VS_INDEXED.set(v); }
++        if let Some(v) = self.1.take() { MESH_VS.set(v); }
++        if let Some(v) = self.2 { MESH_INDEX_ONLY.set(v); }
++    }
++}
++
++struct VsState {
++    plan: std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>,
++    /// The primitive is culled: its position lies outside the clip volume.
++    culled: Option<V>,
++    /// Per vertex record dword: the outputs (plan index, column) that take it.
++    slots: HashMap<u32, Vec<(usize, u8)>>,
++    /// The mesh group input (`v5`) and the joins that carry only it: the same in every lane of
++    /// the group (`io.rs` refuses a program that reads it other than by first lane).
++    group: HashSet<Value>,
++}
++
+ struct MeshEmuState {
+     threads: u32,
+     max_vertices: u32,
+@@ -537,6 +592,7 @@ struct Lower<'a> {
+     s: Shader,
+     x: &'a Parts<'a>,
+     mesh_emu: Option<MeshEmuState>,
++    vs: Option<VsState>,
+     bad: &'a HashMap<Value, Why>,
+     lane_fail: HashMap<Value, Why>,
+     vals: HashMap<Value, Val>,
+@@ -3226,9 +3282,10 @@ impl<'a> Lower<'a> {
+         }
+         let mut no_barrier = HashSet::new();
+         let mut mesh_emu = None;
++        let mut vs = None;
+         if let StageIo::Ms(ms) = &x.native.io {
+             s.prims = x.prims.clone();
+-            if super::mesh_emulation() {
++            if super::mesh_emulation() || mesh_fast_translation() {
+                 // The group in whole console waves: the emulated compute
+                 // program's threads are the host wave size's multiple.
+                 let wave = if x.native.wave64 { 64 } else { 32 };
+@@ -3259,6 +3316,37 @@ impl<'a> Lower<'a> {
+                     reads_group_id: false,
+                     vals: None,
+                 });
++                if let Some(plan) = MESH_VS.with(|v| v.borrow().clone()) {
++                    s.inputs = vec![SigElement {
++                        name: "SV_VertexID".into(),
++                        index: 0,
++                        kind: 1,
++                        comp: 5,
++                        interp: 0,
++                        row: Some(0),
++                        col: 0,
++                        cols: 1,
++                        usage: 1,
++                        half: false,
++                    }];
++                    s.vertex_lanes = true;
++                    let mut group: HashSet<Value> =
++                        x.io.inputs.iter().filter(|i| i.1 == Input::MeshGroup).map(|i| i.0).collect();
++                    loop {
++                        let more: Vec<Value> = p
++                            .blocks
++                            .iter()
++                            .flat_map(|b| &b.phis)
++                            .filter(|f| !group.contains(&f.value) && f.args.iter().any(|a| group.contains(a)) && f.args.iter().all(|a| group.contains(a) || *a == f.value))
++                            .map(|f| f.value)
++                            .collect();
++                        if more.is_empty() {
++                            break;
++                        }
++                        group.extend(more);
++                    }
++                    vs = Some(VsState { plan, culled: None, slots: HashMap::new(), group });
++                }
+             } else {
+                 s.threads = Some([ms.threads, 1, 1]);
+                 s.mesh = Some(super::shader::Mesh {
+@@ -3303,14 +3391,18 @@ impl<'a> Lower<'a> {
+                 }
+             }
+         }
++        let vs_all = if vs.is_some() { all_lane_blocks(x.st) } else { None };
+         let own_bits: super::own_bits::OwnBits = match &exchange {
+             Some((_, false, _)) if !LOCAL_WAVES.get() => {
+                 super::own_bits::find(p, x.st)
+             }
++            None if vs_all.is_some() => super::own_bits::find(p, x.st),
+             _ => Default::default(),
+         };
+-        let made_of = match &exchange {
+-            Some((_, false, all)) if CONSOLE_BRANCHES.get() && !LOCAL_WAVES.get() => {
++        let made_of = match (&exchange, &vs_all) {
++            (Some((_, false, all)), _) | (None, Some(all))
++                if (CONSOLE_BRANCHES.get() || vs_all.is_some()) && !LOCAL_WAVES.get() =>
++            {
+                 let mut per_lane = x.res.waterfall.reads.clone();
+                 per_lane.extend(own_bits.totals.iter().chain(&own_bits.alike).copied());
+                 scalar_made(p, x.st, all, &per_lane)
+@@ -3319,8 +3411,9 @@ impl<'a> Lower<'a> {
+         };
+         // a console wave in two host waves that exchange: the first-lane reads that need no
+         // exchange ([`with_made`])
+-        let scalars = match &exchange {
+-            Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
++        let scalars = match (&exchange, &vs_all) {
++            (Some((_, false, all)), _) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
++            (None, Some(all)) => super::made::find(p, x.st, all),
+             _ => Default::default(),
+         };
+         Lower {
+@@ -3375,6 +3468,7 @@ impl<'a> Lower<'a> {
+             local_any: LOCAL_ANY.get(),
+             uniform: match &exchange {
+                 Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
++                None => vs_all.as_ref().map_or_else(HashSet::new, |all| lane_uniform(p, x.st, all)),
+                 _ => HashSet::new(),
+             },
+             whole_blocks: &fixed.whole_blocks,
+@@ -3444,6 +3538,7 @@ impl<'a> Lower<'a> {
+             user_zero: None,
+             user_zero_loading: false,
+             mesh_emu,
++            vs,
+         }
+     }
+ 
+@@ -4190,6 +4285,15 @@ impl<'a> Lower<'a> {
+         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
+         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+         let cmp_samplers = self.s.cmp_samplers;
++        if let Some(vs) = &self.vs {
++            if let Some(why) = self.s.refused { return Err(unsupported(0, why)); }
++            if self.s.lds_dwords != 0 || self.s.uses_lds() { return Err(unsupported(0, "mesh vertex mode: thread-group shared memory")); }
++            if self.writes_uavs { return Err(unsupported(0, "mesh vertex mode: UAV writes")); }
++            self.s.threads = None;
++            self.s.wave_size = None;
++            self.s.lds_dwords = 0;
++            self.s.outputs = vs.plan.iter().map(|o| o.sig.clone()).collect();
++        }
+         let wave_size = self.s.wave_size;
+         #[cfg(all(test, windows))]
+         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
+@@ -4332,7 +4436,7 @@ impl<'a> Lower<'a> {
+                     m.reads_group_id = true;
+                     let local_group = m.vals.as_ref().expect("mesh emu init").local_group;
+                     let cbv = self.s.emu_cbv_handle();
+-                    let srv = self.s.emu_srv_handle();
++                    let srv = if self.vs.is_some() { self.s.emu_srv1_handle() } else { self.s.emu_srv_handle() };
+                     let c = self.cur;
+                     let i32t = self.s.t.i32;
+                     let k0 = self.s.m.i32(0);
+@@ -6891,6 +6995,7 @@ impl<'a> Lower<'a> {
+     /// plus the lane index. (A bijection while each host wave holds a
+     /// wave-aligned run of flat ids, as the console's waves do.)
+     fn thread_id(&mut self, c: u8) -> Val {
++        if self.vs.is_some() { return Val::I32(if c == 0 { self.mesh_thread() } else { self.s.m.i32(0) }); }
+         if !self.console_lanes && !self.s.flat_group() {
+             return self.compute_id("threadIdInGroup.i32", 95, c);
+         }
+@@ -6992,6 +7097,13 @@ impl<'a> Lower<'a> {
+         let prim_stride_bytes = prim_dwords * 4;
+         let group_bytes = prim_offset_bytes + max_primitives * prim_stride_bytes;
+ 
++        if self.vs.is_some() {
++            let m = self.mesh_emu.as_mut().expect("mesh emu");
++            m.max_vertices = max_vertices;
++            m.max_primitives = max_primitives;
++            self.mesh_vs_init(max_vertices, max_primitives, group_bytes, [index_bytes, vertex_stride_bytes, prim_offset_bytes, prim_stride_bytes]);
++            return Ok(());
++        }
+         let e = self.s.entry;
+         let i32t = self.s.t.i32;
+         let uav = self.s.emu_uav_handle();
+@@ -7026,7 +7138,203 @@ impl<'a> Lower<'a> {
+     }
+ 
+     /// Mesh emulation: every primitive this lane owns starts culled.
++    fn mesh_vs_init(&mut self, max_vertices: u32, max_primitives: u32, group_bytes: u32, [index_bytes, vertex_stride_bytes, prim_offset_bytes, prim_stride_bytes]: [u32; 4]) {
++        let e = self.s.entry;
++        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
++        let buf = self.s.emu_srv_handle();
++        let undef = self.s.m.undef(i32t);
++        let (k0, k8) = (self.s.m.i32(0), self.s.m.i8(0));
++        let vid = self.s.op(e, "loadInput.i32", Attr::ReadNone, i32t, 4, &[k0, k0, k8, undef]);
++        let gb = self.s.m.i32(group_bytes);
++        let align4 = self.s.m.i32(4);
++        let (local_group, prim, corner, culled, group_base) = if MESH_VS_INDEXED.get() {
++            // indexed: the vertex itself; no primitive or corner (the plan has no output that
++            // needs them), and culled primitives are degenerate in the index buffer
++            let mv = self.s.m.i32(max_vertices);
++            let local_group = self.s.m.bin(e, Bin::UDiv, vid, mv);
++            let v = self.s.m.bin(e, Bin::URem, vid, mv);
++            self.flat = Some(v);
++            let group_base = self.s.m.bin(e, Bin::Mul, local_group, gb);
++            (local_group, k0, k0, self.s.m.bool(false), group_base)
++        } else {
++            let k3 = self.s.m.i32(3);
++            let tri = self.s.m.bin(e, Bin::UDiv, vid, k3);
++            let corner = self.s.m.bin(e, Bin::URem, vid, k3);
++            let mp = self.s.m.i32(max_primitives);
++            let local_group = self.s.m.bin(e, Bin::UDiv, tri, mp);
++            let prim = self.s.m.bin(e, Bin::URem, tri, mp);
++            let group_base = self.s.m.bin(e, Bin::Mul, local_group, gb);
++            let k2 = self.s.m.i32(2);
++            let prim_byte = self.s.m.bin(e, Bin::Shl, prim, k2);
++            let idx_off = self.s.m.bin(e, Bin::Add, group_base, prim_byte);
++            let mask1 = self.s.m.i8(1);
++            let word = self.s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[buf, idx_off, undef, mask1, align4]);
++            let word = self.s.m.extract(e, word, 0);
++            let word = self.s.m.cast(e, Cast::Bitcast, word, i32t);
++            let culled = self.s.m.cmp(e, pred::SLT, word, k0);
++            let k10 = self.s.m.i32(10);
++            let shift = self.s.m.bin(e, Bin::Mul, corner, k10);
++            let v = self.s.m.bin(e, Bin::LShr, word, shift);
++            let k3ff = self.s.m.i32(super::corner_index_mask());
++            let v = self.s.m.bin(e, Bin::And, v, k3ff);
++            let mv = self.s.m.i32(max_vertices);
++            let inside = self.s.m.cmp(e, pred::IULT, v, mv);
++            let last = self.s.m.i32(max_vertices - 1);
++            let v = self.s.m.select(e, inside, v, last);
++            self.flat = Some(v);
++            (local_group, prim, corner, culled, group_base)
++        };
++        let ps = self.s.m.i32(prim_stride_bytes);
++        let p_rel = self.s.m.bin(e, Bin::Mul, prim, ps);
++        let po = self.s.m.i32(prim_offset_bytes);
++        let p_off = self.s.m.bin(e, Bin::Add, po, p_rel);
++        let p_base = self.s.m.bin(e, Bin::Add, group_base, p_off);
++        let plan = std::rc::Rc::clone(&self.vs.as_ref().expect("vertex mode").plan);
++        let mut slots: HashMap<u32, Vec<(usize, u8)>> = HashMap::new();
++        let zero_f = self.s.m.f32(0);
++        for (id, out) in plan.iter().enumerate() {
++            use super::mesh_emu::OutputSource as Src;
++            let float = out.sig.comp == 9 || out.sig.kind == 3;
++            let id_k = self.s.m.i32(id as u32);
++            let store = |l: &mut Self, c: u8, x: V| {
++                let col = l.s.m.i8(c);
++                let (suffix, x) = if float { (".f32", x) } else { (".i32", l.s.m.cast(e, Cast::Bitcast, x, i32t)) };
++                l.s.op(e, &format!("storeOutput{suffix}"), Attr::NoUnwind, l.s.t.void, 5, &[id_k, k0, col, x]);
++            };
++            match out.src {
++                Src::Vertex { dword_offset, avail_cols } => {
++                    for c in 0..out.sig.cols {
++                        let seed = if out.sig.kind == 3 {
++                            let outside = self.s.m.f32(if c == 3 { 1.0f32.to_bits() } else { (-2.0f32).to_bits() });
++                            self.s.m.select(e, culled, outside, zero_f)
++                        } else { zero_f };
++                        store(self, c, seed);
++                        if c < avail_cols {
++                            slots.entry(dword_offset + u32::from(c)).or_default().push((id, c));
++                        }
++                    }
++                }
++                Src::Prim { dword_offset, avail_cols } => {
++                    let n = out.sig.cols.min(avail_cols).min(4);
++                    let loaded = (n > 0).then(|| {
++                        let addr = if dword_offset == 0 {
++                            p_base
++                        } else {
++                            let d = self.s.m.i32(dword_offset * 4);
++                            self.s.m.bin(e, Bin::Add, p_base, d)
++                        };
++                        let mask = self.s.m.i8((1u8 << n) - 1);
++                        self.s.op(e, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139, &[buf, addr, undef, mask, align4])
++                    });
++                    for c in 0..out.sig.cols {
++                        let x = match loaded {
++                            Some(r) if c < n => self.s.m.extract(e, r, u32::from(c)),
++                            _ => zero_f,
++                        };
++                        store(self, c, x);
++                    }
++                }
++                Src::Weights => {
++                    for c in 0..out.sig.cols {
++                        // 1 >> (corner ^ c): 1 at corner c, 0 at the others
++                        let ck = self.s.m.i32(u32::from(c));
++                        let x = self.s.m.bin(e, Bin::Xor, corner, ck);
++                        let one = self.s.m.i32(1);
++                        let w = self.s.m.bin(e, Bin::LShr, one, x);
++                        let f = self.s.m.cast(e, Cast::UiToFp, w, f32t);
++                        store(self, c, f);
++                    }
++                }
++                Src::Zero | Src::Corner { .. } => {
++                    for c in 0..out.sig.cols {
++                        store(self, c, zero_f);
++                    }
++                }
++            }
++        }
++        let vs = self.vs.as_mut().expect("vertex mode");
++        vs.culled = Some(culled);
++        vs.slots = slots;
++        let m = self.mesh_emu.as_mut().expect("mesh emu");
++        m.vals = Some(MeshEmuVals {
++            uav: buf,
++            local_group,
++            group_base,
++            flat_lt_verts: None,
++            flat_lt_prims: None,
++            index_bytes,
++            vertex_stride_bytes,
++            prim_offset_bytes,
++            prim_stride_bytes,
++        });
++    }
++
++    /// The mesh vertex mode: the vertex record dwords `converted` (slot, value) as the outputs
++    /// that read them; culled positions lie outside the clip volume.
++    fn store_vs_outputs(&mut self, converted: &[(u32, V)]) {
++        let c = self.cur;
++        let f32t = self.s.t.f32;
++        let k0 = self.s.m.i32(0);
++        let vs = self.vs.as_ref().expect("vertex mode");
++        let culled = vs.culled.expect("vertex mode init");
++        let plan = std::rc::Rc::clone(&vs.plan);
++        let targets: Vec<(V, Vec<(usize, u8)>)> =
++            converted.iter().map(|&(slot, x)| (x, vs.slots.get(&slot).cloned().unwrap_or_default())).collect();
++        for (x, outs) in targets {
++            for (id, col) in outs {
++                let sig = &plan[id].sig;
++                let float = sig.comp == 9 || sig.kind == 3;
++                let mut v = if float { self.s.m.cast(c, Cast::Bitcast, x, f32t) } else { x };
++                if sig.kind == 3 {
++                    let outside = self.s.m.f32(if col == 3 { 1.0f32.to_bits() } else { (-2.0f32).to_bits() });
++                    v = self.s.m.select(c, culled, outside, v);
++                }
++                let (id_k, col_k) = (self.s.m.i32(id as u32), self.s.m.i8(col));
++                let suffix = if float { ".f32" } else { ".i32" };
++                self.s.op(c, &format!("storeOutput{suffix}"), Attr::NoUnwind, self.s.t.void, 5, &[id_k, k0, col_k, v]);
++            }
++        }
++    }
++
++    fn mesh_emu_vals(&self) -> &MeshEmuVals {
++        self.mesh_emu.as_ref().expect("mesh emu").vals.as_ref().expect("mesh emu init")
++    }
++
++    fn mesh_ib_first_vertex(&mut self) -> V {
++        let local_group = self.mesh_emu_vals().local_group;
++        let mv = self.mesh_emu.as_ref().expect("mesh emu").max_vertices;
++        let mv = self.s.m.i32(mv);
++        self.s.m.bin(self.cur, Bin::Mul, local_group, mv)
++    }
++
++    /// The mesh vertex mode's index buffer (`u1` in `MESH_EMU_SPACE`): the triangle of primitive
++    /// `prim` of the lane's group, three 32-bit indices at `(group * max_primitives + prim) * 12`.
++    fn mesh_ib_store(&mut self, prim: V, indices: [V; 3]) {
++        let local_group = self.mesh_emu_vals().local_group;
++        let mp = self.mesh_emu.as_ref().expect("mesh emu").max_primitives;
++        let c = self.cur;
++        let mp = self.s.m.i32(mp);
++        let tri = self.s.m.bin(c, Bin::Mul, local_group, mp);
++        let tri = self.s.m.bin(c, Bin::Add, tri, prim);
++        let k12 = self.s.m.i32(12);
++        let addr = self.s.m.bin(c, Bin::Mul, tri, k12);
++        let ib = self.s.emu_uav1_handle();
++        let undef = self.s.m.undef(self.s.t.i32);
++        let mask = self.s.m.i8(0b111);
++        let align4 = self.s.m.i32(4);
++        let void = self.s.t.void;
++        self.s.op(
++            self.cur,
++            "rawBufferStore.i32",
++            Attr::NoUnwind,
++            void,
++            140,
++            &[ib, addr, undef, indices[0], indices[1], indices[2], undef, mask, align4],
++        );
++    }
++
+     fn mesh_emu_prologue(&mut self) {
++        if self.vs.is_some() { return; }
+         let (uav, group_base, flat_lt_prims) = {
+             let v = self
+                 .mesh_emu
+@@ -7056,8 +7364,12 @@ impl<'a> Lower<'a> {
+             140,
+             &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
+         );
++        if MESH_INDEX_ONLY.get() {
++            let first = self.mesh_ib_first_vertex();
++            self.mesh_ib_store(flat, [first; 3]);
++        }
+         self.end_guarded(at, &[]);
+-        if std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1") {
++        if !MESH_INDEX_ONLY.get() && std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1") {
+             let m = self.mesh_emu.as_ref().expect("mesh emu");
+             let v = m.vals.as_ref().expect("mesh emu init");
+             let position = m.vertex_sigs.iter().position(|o| o.kind == 3 && o.cols == 4)
+@@ -11967,6 +12279,12 @@ impl<'a> Lower<'a> {
+                     }),
+                     _ => true,
+                 };
++                if let Some(vs) = &self.vs {
++                    let group = matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
++                        if inst.read(Reg::V(reg)).is_some_and(|x| vs.group.contains(&x)));
++                    if alike || group { return int(self, a); }
++                    return Err("mesh vertex mode: a first-lane read of a value that differs between lanes");
++                }
+                 if alike && self.alike.is_some() {
+                     // Every lane of the console wave holds the same there (`alike`), inside
+                     // EXEC or not: the first lane's value is this lane's own. No other lane
+@@ -15546,6 +15864,7 @@ impl<'a> Lower<'a> {
+     }
+ 
+     fn emit_indices_emu(&mut self, e: &Export, guard: Option<V>) -> Result<(), Why> {
++        if self.vs.is_some() { return Ok(()); }
+         let v = e.values[0].ok_or("a primitive export without its indices")?;
+         let x = self.i32_of(v)?;
+         let (uav, group_base, flat_lt_prims, max_vertices) = {
+@@ -15564,12 +15883,14 @@ impl<'a> Lower<'a> {
+         let mut culled = self.s.m.cmp(c, pred::SLT, x, z);
+         let mask = self.s.m.i32(super::corner_index_mask());
+         let mv = self.s.m.i32(max_vertices);
++        let mut corners = [z; 3];
+         for k in 0..3u32 {
+             let shift = self.s.m.i32(10 * k);
+             let i = self.s.m.bin(c, Bin::LShr, x, shift);
+             let i = self.s.m.bin(c, Bin::And, i, mask);
+             let past = self.s.m.cmp(c, pred::IUGE, i, mv);
+             culled = self.s.m.bin(c, Bin::Or, culled, past);
++            corners[k as usize] = i;
+         }
+         let cull_word = self.s.m.i32(0x8000_0000);
+         let packed = self.s.m.select(c, culled, cull_word, x);
+@@ -15588,6 +15909,16 @@ impl<'a> Lower<'a> {
+             140,
+             &[uav, addr, undef, packed, undef, undef, undef, mask1, align4],
+         );
++        if MESH_INDEX_ONLY.get() {
++            let first = self.mesh_ib_first_vertex();
++            let c = self.cur;
++            let mut tri = [first; 3];
++            for (t, i) in tri.iter_mut().zip(corners) {
++                let v = self.s.m.bin(c, Bin::Add, first, i);
++                *t = self.s.m.select(c, culled, first, v);
++            }
++            self.mesh_ib_store(flat, tri);
++        }
+         self.end_guarded(at, &[]);
+         Ok(())
+     }
+@@ -15601,6 +15932,7 @@ impl<'a> Lower<'a> {
+         if stores.is_empty() {
+             return Ok(());
+         }
++        if (primitive && self.vs.is_some()) || (!primitive && MESH_INDEX_ONLY.get()) { return Ok(()); }
+         let mut items: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(stores.len());
+         for &(id, col, value, half) in stores {
+             let x = self.i32_of(value)?;
+@@ -15672,6 +16004,7 @@ impl<'a> Lower<'a> {
+             }
+             converted.push((slot, x));
+         }
++        if self.vs.is_some() { self.store_vs_outputs(&converted); self.end_guarded(at, &[]); return Ok(()); }
+         let stride = self.s.m.i32(stride_bytes);
+         let rel = self.s.m.bin(c, Bin::Mul, flat, stride);
+         let off = if base_offset == 0 {
+diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
+index 9c6d7b0..8069cb3 100644
+--- a/crates/larp-shader/src/emit/mesh_emu.rs
++++ b/crates/larp-shader/src/emit/mesh_emu.rs
+@@ -94,7 +94,7 @@ impl MeshEmu {
+ }
+ 
+ #[derive(Clone, Copy)]
+-enum OutputSource {
++pub(super) enum OutputSource {
+     Vertex { dword_offset: u32, avail_cols: u8 },
+     Prim { dword_offset: u32, avail_cols: u8 },
+     Zero,
+@@ -102,9 +102,9 @@ enum OutputSource {
+     Corner { k: u32, dword_offset: u32, avail_cols: u8 },
+ }
+ 
+-struct UnpackOutput {
+-    sig: SigElement,
+-    src: OutputSource,
++pub(super) struct UnpackOutput {
++    pub(super) sig: SigElement,
++    pub(super) src: OutputSource,
+ }
+ 
+ /// Generates a `vs_6_6` DXIL container that unpacks `emu`'s raw buffer (`t0,
+@@ -419,6 +419,14 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
+     Ok(s.finish())
+ }
+ 
++pub(super) fn vertex_plan(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<UnpackOutput>, ShaderError> {
++    let plan = build_output_plan(emu, ps_dxil)?;
++    if plan.iter().any(|o| matches!(o.src, OutputSource::Corner { .. })) {
++        return Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode: another corner's attribute" });
++    }
++    Ok(plan)
++}
++
+ fn build_output_plan(
+     emu: &MeshEmu,
+     ps_dxil: Option<&[u8]>,
+@@ -738,6 +746,67 @@ mod tests {
+         }
+     }
+ 
++    fn fixture_fast_mesh<F>(lds_bytes: u32, body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
++    where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
++        use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
++        let mut words = Vec::new();
++        for (reg, value) in [0u32, 0, 0, 1.0f32.to_bits(), 0x0020_0400].into_iter().enumerate() {
++            words.extend([0x7e00_02ff | (reg as u32) << 17, value]);
++        }
++        words.extend_from_slice(body);
++        words.extend([0xf800_00cf, 0x0302_0100, 0xf800_0941, 4, 0xbf81_0000]);
++        let native = NativeProgram {
++            stage: HwStage::Ms, wave64: false, vgprs: 8, layout: Vec::new(), used: Vec::new(),
++            io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads: 32, max_vertices: 3, max_primitives: 1, topology: 2, lds_bytes }),
++            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
++        };
++        let sig = super::super::container::signature(&[SigElement {
++            name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4,
++            row: Some(0), col: 0, cols: 4, usage: 15, half: false,
++        }], false);
++        let c = crate::dxbc::Container { digest: [0;16], version: (0,0), size: 0, parts: vec![crate::dxbc::Part { fourcc: FourCC::OSG1, offset: 0, data: &sig }], raw: &[] };
++        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
++        let st = crate::structure::structure(&p).expect("structure");
++        let io = crate::io::raise(&p, &native).expect("io");
++        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
++        f(&c, &native, &p, &st, &io, &res)
++    }
++
++    #[test]
++    fn fast_mesh_fixture_emits_index_and_vertex_shaders() {
++        use super::super::{emit, lower};
++        let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).expect("index compute");
++        let emu = cs.mesh_emu.as_ref().expect("mesh layout");
++        assert_eq!((emu.max_vertices, emu.max_primitives), (3,1));
++        for indexed in [false, true] {
++            let plan = vertex_plan(emu, None).expect("plan");
++            let vs = lower::with_mesh_vertex(plan, || {
++                if indexed { lower::with_mesh_vertex_indexed(|| fixture_fast_mesh(0, &[], emit)) }
++                else { fixture_fast_mesh(0, &[], emit) }
++            }).expect("vertex");
++            let c = Container::parse(&vs.dxil).expect("DXIL");
++            let ins = super::super::signature(c.part(FourCC::ISG1).unwrap().data).unwrap();
++            assert_eq!(ins[0].name, "SV_VertexID");
++            let out = super::super::signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
++            assert!(out.iter().any(|s| s.kind == 3 && s.cols == 4));
++            assert_eq!(vs.mesh_emu.as_ref().unwrap().group_bytes(), emu.group_bytes());
++        }
++        assert!(!lower::mesh_fast_translation());
++    }
++
++    #[test]
++    fn fast_mesh_refuses_shared_memory_and_restores_translation_scope() {
++        use super::super::{emit, lower};
++        let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).unwrap();
++        let plan = vertex_plan(cs.mesh_emu.as_ref().unwrap(), None).unwrap();
++        let rejected = lower::with_mesh_vertex(plan, || fixture_fast_mesh(256, &[], emit));
++        assert!(rejected.is_err());
++        assert!(!lower::mesh_fast_translation());
++        let unwound = std::panic::catch_unwind(|| lower::with_mesh_index_only(|| panic!("scope test")));
++        assert!(unwound.is_err());
++        assert!(!lower::mesh_fast_translation());
++    }
++
+     #[test]
+     fn unpack_vs_depth_only_builds_valid_dxil_container() {
+         let emu = sample_emu();
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 0893d9e..cf7febe 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -152,6 +152,7 @@ pub fn set_mesh_emulation(on: bool) {
+ 
+ /// See [`set_mesh_emulation`].
+ pub fn mesh_emulation() -> bool {
++    if lower::mesh_fast_translation() { return true; }
+     if MESH_EMULATION.load(std::sync::atomic::Ordering::Relaxed) {
+         return true;
+     }
+@@ -430,6 +431,52 @@ pub struct UserData {
+ 
+ /// Translates the vertex, pixel, compute or mesh program of a console
+ /// shader container.
++pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
++    lower::with_mesh_index_only(|| translate(container))
++}
++
++/// The mesh program of `container` as the `vs_6_6` of its emulated draw, in place of
++/// [`unpack_vertex_shader`]: `SV_VertexID` names the group, primitive and corner as there; the
++/// corner's vertex comes from the index word [`translate_mesh_index_only`]'s compute step
++/// wrote at `t0` (`emu`'s layout), and the program runs as that vertex's thread, its vertex
++/// written straight to the outputs `ps_dxil` reads. Per-primitive values are read from the
++/// buffer. The group base is `b0` and an indirect draw's slot map `t1` (both in
++/// `mesh_emu::MESH_EMU_SPACE`). Refused (use the unpack program) where the program needs
++/// other lanes, barriers or shared memory, writes memory, or an input reads another corner.
++pub fn translate_mesh_vertex(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
++    let plan = mesh_emu::vertex_plan(emu, ps_dxil)?;
++    let shader = lower::with_mesh_vertex(plan, || translate(container))?;
++    same_mesh_layout(shader, emu)
++}
++
++/// [`translate_mesh_vertex`] drawn indexed: `SV_VertexID` is `group * max_vertices + vertex`
++/// (the index buffer [`translate_mesh_index_only`]'s compute step writes at `u1` in
++/// `mesh_emu::MESH_EMU_SPACE`), so each vertex runs once and the hardware reuses it across the
++/// triangles that share it. Refused where an output the pixel program reads is per primitive or
++/// per corner (barycentric weights): those need the corner, which only the plain vertex mode has.
++pub fn translate_mesh_vertex_indexed(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
++    let plan = mesh_emu::vertex_plan(emu, ps_dxil)?;
++    if plan.iter().any(|o| {
++        matches!(o.src, mesh_emu::OutputSource::Prim { .. } | mesh_emu::OutputSource::Weights | mesh_emu::OutputSource::Corner { .. })
++    }) {
++        return Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode, indexed: an output per primitive or corner" });
++    }
++    let shader = lower::with_mesh_vertex_indexed(|| {
++        lower::with_mesh_vertex(plan, || translate(container))
++    })?;
++    same_mesh_layout(shader, emu)
++}
++
++/// `shader` if its mesh layout is `emu`'s (the compute step's): the same program, the same layout.
++fn same_mesh_layout(shader: HostShader, emu: &MeshEmu) -> Result<HostShader, ShaderError> {
++    // the same program, so the same layout as the compute step's
++    match &shader.mesh_emu {
++        Some(m) if m.max_vertices == emu.max_vertices && m.max_primitives == emu.max_primitives
++            && m.vertex_dwords == emu.vertex_dwords && m.prim_dwords == emu.prim_dwords => Ok(shader),
++        _ => Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode: a layout other than the compute step's" }),
++    }
++}
++
+ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+     let first = translate_for_host(container);
+     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 99de7d8..fcf992b 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -367,6 +367,10 @@ pub(crate) struct Shader {
+     pub emu_srv: Option<V>,
+     /// The emulated mesh shader's root-constant CBV handle (`b0` in [`MESH_EMU_SPACE`]).
+     pub emu_cbv: Option<V>,
++    emu_srv1: Option<V>,
++    emu_uav1: Option<V>,
++    pub vertex_lanes: bool,
++    pub refused: Option<&'static str>,
+ }
+ 
+ impl Shader {
+@@ -457,6 +461,10 @@ impl Shader {
+             emu_uav: None,
+             emu_srv: None,
+             emu_cbv: None,
++            emu_srv1: None,
++            emu_uav1: None,
++            vertex_lanes: false,
++            refused: None,
+         }
+     }
+ 
+@@ -498,6 +506,8 @@ impl Shader {
+     }
+ 
+     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
++    pub fn uses_lds(&self) -> bool { self.lds.is_some() }
++
+     pub fn op(
+         &mut self,
+         block: usize,
+@@ -509,6 +519,7 @@ impl Shader {
+     ) -> V {
+         #[cfg(test)]
+         record(|| name.to_owned());
++        if self.vertex_lanes && self.refused.is_none() { self.refused = vertex_refusal(name); }
+         // A buffer offset or element index stays below 2 GiB of bytes.
+         // Offsets the title computes from data wrap to near 2^32 (a record
+         // before the first, `(x - 1) * stride`); the console reads zeros
+@@ -630,6 +641,22 @@ impl Shader {
+         h
+     }
+ 
++    pub fn emu_uav1_handle(&mut self) -> V {
++        if let Some(h) = self.emu_uav1 {
++            return h;
++        }
++        let r = self.m.i32(1);
++        let bind = [r, r, self.m.i32(MESH_EMU_SPACE), self.m.i8(1)];
++        let bind = self.m.aggregate(self.t.bind, &bind);
++        let f = self.m.bool(false);
++        let block = self.entry;
++        let h = self.op(block, "createHandleFromBinding", Attr::ReadNone, self.t.handle, 217, &[bind, r, f]);
++        let h = self.annotate(block, h, 11 | 0x1000, 0);
++        self.flags |= flags::RAW_BUFFERS;
++        self.emu_uav1 = Some(h);
++        h
++    }
++
+     /// Raw SRV handle for emulated mesh input / slot map (`t0` in [`MESH_EMU_SPACE`]).
+     pub fn emu_srv_handle(&mut self) -> V {
+         if let Some(h) = self.emu_srv {
+@@ -654,6 +681,29 @@ impl Shader {
+         h
+     }
+ 
++    pub fn emu_srv1_handle(&mut self) -> V {
++        if let Some(h) = self.emu_srv1 {
++            return h;
++        }
++        let r = self.m.i32(1);
++        let bind = [r, r, self.m.i32(MESH_EMU_SPACE), self.m.i8(0)];
++        let bind = self.m.aggregate(self.t.bind, &bind);
++        let f = self.m.bool(false);
++        let block = self.entry;
++        let h = self.op(
++            block,
++            "createHandleFromBinding",
++            Attr::ReadNone,
++            self.t.handle,
++            217,
++            &[bind, r, f],
++        );
++        let h = self.annotate(block, h, 11, 0);
++        self.flags |= flags::RAW_BUFFERS;
++        self.emu_srv1 = Some(h);
++        h
++    }
++
+     /// Root constants CBV handle for emulated mesh base group (`b0` in [`MESH_EMU_SPACE`]).
+     pub fn emu_cbv_handle(&mut self) -> V {
+         if let Some(h) = self.emu_cbv {
+@@ -985,7 +1035,9 @@ impl Shader {
+             || !self.root_srvs.is_empty()
+             || !self.root_uavs.is_empty()
+             || self.emu_uav.is_some()
++            || self.emu_uav1.is_some()
+             || self.emu_srv.is_some()
++            || self.emu_srv1.is_some()
+             || self.emu_cbv.is_some()
+         {
+             let empty = self.m.md_str("");
+@@ -1064,7 +1116,7 @@ impl Shader {
+                 cbvs = Some(self.m.md_node(cbv_list));
+             }
+             let mut srvs = None;
+-            if !self.root_srvs.is_empty() || self.emu_srv.is_some() {
++            if !self.root_srvs.is_empty() || self.emu_srv.is_some() || self.emu_srv1.is_some() {
+                 let ty = self
+                     .m
+                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
+@@ -1123,10 +1175,31 @@ impl Shader {
+                         dxil_kind: 11,
+                     });
+                 }
++                if self.emu_srv1.is_some() {
++                    let id = list.len() as u32;
++                    let ops = vec![
++                        Some(i32c(&mut self, id)),
++                        Some(self.m.md_value(u)),
++                        Some(empty),
++                        Some(i32c(&mut self, MESH_EMU_SPACE)),
++                        Some(i32c(&mut self, 1)),
++                        Some(i32c(&mut self, 1)),
++                        Some(i32c(&mut self, 11)),
++                        Some(i32c(&mut self, 0)),
++                        None,
++                    ];
++                    list.push(Some(self.m.md_node(ops)));
++                    bindings.push(Binding {
++                        kind: 4,
++                        space: MESH_EMU_SPACE,
++                        register: 1,
++                        dxil_kind: 11,
++                    });
++                }
+                 srvs = Some(self.m.md_node(list));
+             }
+             let mut uavs = None;
+-            if !self.root_uavs.is_empty() || self.emu_uav.is_some() {
++            if !self.root_uavs.is_empty() || self.emu_uav.is_some() || self.emu_uav1.is_some() {
+                 let ty = self
+                     .m
+                     .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
+@@ -1183,6 +1256,29 @@ impl Shader {
+                         dxil_kind: 11,
+                     });
+                 }
++                if self.emu_uav1.is_some() {
++                    let id = list.len() as u32;
++                    let ops = vec![
++                        Some(i32c(&mut self, id)),
++                        Some(self.m.md_value(u)),
++                        Some(empty),
++                        Some(i32c(&mut self, MESH_EMU_SPACE)),
++                        Some(i32c(&mut self, 1)),
++                        Some(i32c(&mut self, 1)),
++                        Some(i32c(&mut self, 11)),
++                        Some(no),
++                        Some(no),
++                        Some(no),
++                        None,
++                    ];
++                    list.push(Some(self.m.md_node(ops)));
++                    bindings.push(Binding {
++                        kind: 7,
++                        space: MESH_EMU_SPACE,
++                        register: 1,
++                        dxil_kind: 11,
++                    });
++                }
+                 uavs = Some(self.m.md_node(list));
+             }
+             let mut samplers = None;
+@@ -1735,3 +1831,21 @@ pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+     let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
+     (out, all)
+ }
++
++fn vertex_refusal(name: &str) -> Option<&'static str> {
++    const PREFIXES: [(&str, &str); 12] = [
++        ("wave", "mesh vertex mode: a wave operation"),
++        ("quad", "mesh vertex mode: a quad operation"),
++        ("barrier", "mesh vertex mode: a group barrier"),
++        ("atomic", "mesh vertex mode: an atomic"),
++        ("rawBufferStore", "mesh vertex mode: a buffer write"),
++        ("bufferStore", "mesh vertex mode: a buffer write"),
++        ("textureStore", "mesh vertex mode: a texture write"),
++        ("threadId", "mesh vertex mode: a compute id"),
++        ("groupId", "mesh vertex mode: a compute id"),
++        ("flattenedThreadIdInGroup", "mesh vertex mode: a compute id"),
++        ("emitIndices", "mesh vertex mode: a mesh operation"),
++        ("setMeshOutputCounts", "mesh vertex mode: a mesh operation"),
++    ];
++    PREFIXES.iter().find(|(p, _)| name.starts_with(p)).map(|&(_, why)| why)
++}

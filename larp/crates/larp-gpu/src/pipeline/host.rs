@@ -552,6 +552,33 @@ impl Stage {
     }
 }
 
+pub(crate) struct FastMeshPipeline {
+    pub(crate) cs_pso: ID3D12PipelineState,
+    pub(crate) cs_root: ID3D12RootSignature,
+    pub(crate) cs_ib_param: u32,
+    pub(crate) gfx_pso: ID3D12PipelineState,
+    pub(crate) gfx_root: ID3D12RootSignature,
+    pub(crate) gfx_stages: Vec<Stage>,
+    pub(crate) gfx_srv_param: u32,
+    pub(crate) gfx_base_param: u32,
+    pub(crate) gfx_map_param: u32,
+    pub(crate) indexed: bool,
+    pub(crate) used: std::sync::atomic::AtomicBool,
+}
+
+fn mesh_fast_interface_matches(a: &larp_shader::emit::HostShader, b: &larp_shader::emit::HostShader) -> bool {
+    a.user_data == b.user_data
+        && a.root_cbvs == b.root_cbvs
+        && a.root_srvs == b.root_srvs
+        && a.root_uavs == b.root_uavs
+        && a.samplers == b.samplers
+        && a.static_samplers == b.static_samplers
+        && a.root_indexed_views == b.root_indexed_views
+        && a.half_views == b.half_views
+        && a.slot_views == b.slot_views
+        && a.constant_reads == b.constant_reads
+}
+
 /// Compute + unpack-VS pipeline state for a mesh shader emulated on GPUs
 /// without hardware mesh shaders (`LARP_MESH_EMULATION=1`).
 pub(crate) struct EmulatedMeshPipeline {
@@ -567,6 +594,7 @@ pub(crate) struct EmulatedMeshPipeline {
     pub(crate) cs_map_param: Option<u32>,
     /// Root parameter index of `t0, space 3` (raw SRV output buffer) on `HostPipeline::root`.
     pub(crate) gfx_srv_param: u32,
+    pub(crate) fast: Option<FastMeshPipeline>,
 }
 
 pub(crate) struct HostPipeline {
@@ -1050,6 +1078,111 @@ impl HostPipeline {
                 }
             };
             crate::host::name(&gfx_pso, || format!("mesh-emu-gfx {shaders:?}"));
+            let fast = (|| -> Option<FastMeshPipeline> {
+                if !crate::mesh_emu::fast_enabled(host)
+                    || ms_translated.replaced || ms_translated.stores
+                    || ms_translated.stores_by_address || ms_translated.stores_images
+                    || !ms_translated.host.root_uavs.is_empty()
+                    || quad_stage.is_some()
+                {
+                    return None;
+                }
+                use larp_shader::emit::{self, validator::Validator};
+                let mut cs = emit::translate_mesh_index_only(&ms_shader.container).ok()?;
+                let (mut vs, indexed) = match emit::translate_mesh_vertex_indexed(&ms_shader.container, &emu_meta, ps_dxil) {
+                    Ok(vs) => (vs, true),
+                    Err(_) => (emit::translate_mesh_vertex(&ms_shader.container, &emu_meta, ps_dxil).ok()?, false),
+                };
+                if !mesh_fast_interface_matches(&ms_translated.host, &cs)
+                    || !mesh_fast_interface_matches(&ms_translated.host, &vs)
+                    || cs.mesh_emu.as_ref() != Some(&emu_meta)
+                {
+                    return None;
+                }
+                let mut validator = Validator::load(Validator::default_path().as_deref()).ok()?;
+                validator.validate(&mut cs.dxil).ok()?;
+                validator.validate(&mut vs.dxil).ok()?;
+                let descriptor = |kind, register, visibility| D3D12_ROOT_PARAMETER1 {
+                    ParameterType: kind,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: register,
+                            RegisterSpace: emit::MESH_EMU_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                };
+                let cs_ib_param = cs_params.len() as u32;
+                cs_params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1, D3D12_SHADER_VISIBILITY_ALL));
+                let (cs_root, cs_blob) = root_signature(&host.device, &cs_params, &cs_samplers, true).ok()?;
+                let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: cs.dxil.as_ptr().cast(),
+                        BytecodeLength: cs.dxil.len(),
+                    },
+                    ..Default::default()
+                };
+                let name = super::blobs::name("mesh-fast-cs", &cs_blob, &[&cs.dxil], "");
+                let cs_pso = super::blobs::pipeline(&name, "mesh-fast-cs", |cached| unsafe {
+                    host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
+                }).ok()?;
+                let mut params = Vec::new();
+                let mut ranges = Vec::new();
+                let mut samplers = Vec::new();
+                let mut bound = vec![push_stage(ms_shader, D3D12_SHADER_VISIBILITY_VERTEX, false,
+                    &mut params, &mut ranges, &mut samplers)?];
+                for &(shader, visibility, sq) in stages.iter().skip(1) {
+                    bound.push(push_stage(shader, visibility, sq, &mut params, &mut ranges, &mut samplers)?);
+                }
+                let gfx_srv_param = params.len() as u32;
+                params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0, D3D12_SHADER_VISIBILITY_VERTEX));
+                let gfx_base_param = params.len() as u32;
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: 0,
+                            RegisterSpace: emit::MESH_EMU_SPACE,
+                            Num32BitValues: 1,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+                });
+                let gfx_map_param = params.len() as u32;
+                params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 1, D3D12_SHADER_VISIBILITY_VERTEX));
+                let (gfx_root, gfx_blob) = root_signature(&host.device, &params, &samplers, false).ok()?;
+                let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                    pRootSignature: unsafe { std::mem::transmute_copy(&gfx_root) },
+                    VS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: vs.dxil.as_ptr().cast(),
+                        BytecodeLength: vs.dxil.len(),
+                    },
+                    PS: ps_code,
+                    BlendState: host_blend(&g.blend, &g.targets),
+                    SampleMask: sample_mask,
+                    RasterizerState: g.rasterizer,
+                    DepthStencilState: g.depth,
+                    IBStripCutValue: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED,
+                    PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    NumRenderTargets: g.targets.NumRenderTargets,
+                    RTVFormats: g.targets.RTFormats,
+                    DSVFormat: g.depth_format,
+                    SampleDesc: g.samples,
+                    ..Default::default()
+                };
+                let name = super::blobs::name("mesh-fast-gfx", &gfx_blob, &[&vs.dxil, ps_dxil.unwrap_or(&[])], &state);
+                let gfx_pso = super::blobs::pipeline(&name, "mesh-fast-gfx", |cached| unsafe {
+                    host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
+                }).ok()?;
+                tracing::info!(shader = %ms_shader.hash, indexed, "mesh fast pipeline accepted");
+                Some(FastMeshPipeline {
+                    cs_pso, cs_root, cs_ib_param, gfx_pso, gfx_root,
+                    gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed,
+                    used: std::sync::atomic::AtomicBool::new(false),
+                })
+            })();
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1074,6 +1207,7 @@ impl HostPipeline {
                     cs_base_param,
                     cs_map_param,
                     gfx_srv_param,
+                    fast,
                 }),
             });
         }

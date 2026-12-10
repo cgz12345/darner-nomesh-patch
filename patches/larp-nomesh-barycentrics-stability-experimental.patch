@@ -1,0 +1,759 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 0141323..336b5e9 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -8320,7 +8320,7 @@ impl State {
+             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
+         });
+         #[cfg(not(feature = "diagnostics"))]
+-        list.note_program(|| self.program_text("indirect"));
++        list.note_program(|| self.program_text(&format!("indirect kind {kind} max {max} stride {stride}")));
+         #[cfg(feature = "diagnostics")]
+         self.draw_bytes(
+             list,
+@@ -8349,6 +8349,7 @@ impl State {
+                 for part in 0..crate::indirect::SPLIT {
+                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
++                    crate::mesh_emu::note_dred(list, || format!("indirect kind {kind} part {part} {}", p.name));
+                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                 }
+                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index a03d34a..49d32db 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2732,35 +2732,44 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
+ /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
+ /// (SM 6.6), before `require_ray_queries` runs so cards without these
+ /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
++fn automatic_shader_modes(mesh: Option<bool>, bary: Option<bool>, force_mesh: bool, force_bary: bool) -> (bool, bool) {
++    (mesh != Some(true) || force_mesh, bary != Some(true) || force_bary)
++}
++
+ fn require_shader_caps(device: &ID3D12Device) {
+     let barycentrics = barycentrics_supported(device);
+-    let mesh_shaders = mesh_shaders_supported(device);
+-    match required_shader_caps(barycentrics, mesh_shaders) {
++    let mesh = mesh_shaders_supported(device);
++    let (emulation, no_barycentrics) = automatic_shader_modes(
++        mesh, barycentrics,
++        std::env::var_os("LARP_MESH_EMULATION").is_some_and(|v| v == "1"),
++        std::env::var_os("LARP_NO_BARYCENTRICS").is_some_and(|v| v == "1"),
++    );
++    larp_shader::emit::set_mesh_emulation(emulation);
++    larp_shader::emit::set_no_barycentrics(no_barycentrics);
++    tracing::info!(?mesh, ?barycentrics, mesh_emulation = emulation, no_barycentrics,
++        "automatic GPU compatibility profile");
++    match required_shader_caps(barycentrics, mesh) {
+         RequiredShaderCaps::Supported => {}
+-        RequiredShaderCaps::Unknown {
+-            barycentrics_unknown,
+-            mesh_shaders_unknown,
+-        } => {
+-            tracing::warn!(
+-                "host device: {} support could not be read; continuing without startup refusal",
+-                shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
+-            );
++        RequiredShaderCaps::Refused { missing_barycentrics, missing_mesh_shaders } => {
++            tracing::warn!(missing_barycentrics, missing_mesh_shaders, "host device: missing native features; enabling compatibility fallbacks");
+         }
+-        RequiredShaderCaps::Refused {
+-            missing_barycentrics,
+-            missing_mesh_shaders,
+-        } => {
+-            if missing_mesh_shaders {
+-                larp_shader::emit::set_mesh_emulation(true);
+-            }
+-            if missing_barycentrics {
+-                larp_shader::emit::set_no_barycentrics(true);
++        RequiredShaderCaps::Unknown { barycentrics_unknown, mesh_shaders_unknown } => {
++            tracing::warn!(barycentrics_unknown, mesh_shaders_unknown, "host device: incomplete feature probe; using conservative fallback");
++        }
++    }
++}
++
++#[test]
++fn automatic_shader_modes_respect_hardware_and_explicit_forcing() {
++    for mesh in [None, Some(false), Some(true)] {
++        for bary in [None, Some(false), Some(true)] {
++            for force_mesh in [false, true] {
++                for force_bary in [false, true] {
++                    let (emulate, approximate) = automatic_shader_modes(mesh, bary, force_mesh, force_bary);
++                    assert_eq!(!emulate, mesh == Some(true) && !force_mesh);
++                    assert_eq!(!approximate, bary == Some(true) && !force_bary);
++                }
+             }
+-            tracing::warn!(
+-                missing_barycentrics,
+-                missing_mesh_shaders,
+-                "host device: lacking native mesh/barycentrics; enabling compute mesh emulation and no-barycentrics fallback"
+-            );
+         }
+     }
+ }
+@@ -3297,9 +3306,6 @@ fn create() -> windows::core::Result<Host> {
+         // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
+         let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+         let vendor_id = adapter_desc.as_ref().map(|d| d.VendorId);
+-        crate::wcheap::set_host_mirror_default(adapter_desc.as_ref().is_some_and(|d|
+-            d.VendorId == 0x1002 && d.DeviceId == 0x731f && !on_wine()
+-        ));
+         let nvidia = vendor_id == Some(0x10de);
+         larp_shader::emit::set_host_nvidia(nvidia);
+         if nvidia && larp_shader::emit::host_float_bits() != 0 {
+@@ -8027,41 +8033,7 @@ impl Host {
+     /// Whether the host runs mesh shaders at shader model 6.6 (translated
+     /// mesh shaders need both); logged once.
+     pub(crate) fn mesh_shaders(&self) -> bool {
+-        static MESH: OnceLock<bool> = OnceLock::new();
+-        *MESH.get_or_init(|| {
+-            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
+-            let force_emu = std::env::var_os("LARP_MESH_EMULATION")
+-                .is_some_and(|v| v == "1");
+-            if !mesh || force_emu {
+-                larp_shader::emit::set_mesh_emulation(true);
+-            }
+-            let mut opts3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+-            let bary_ok = unsafe {
+-                self.device
+-                    .CheckFeatureSupport(
+-                        D3D12_FEATURE_D3D12_OPTIONS3,
+-                        (&raw mut opts3).cast(),
+-                        size_of_val(&opts3) as u32,
+-                    )
+-                    .is_ok()
+-            };
+-            let barycentrics = bary_ok && opts3.BarycentricsSupported.as_bool();
+-            let force_no_bary = std::env::var_os("LARP_NO_BARYCENTRICS")
+-                .is_some_and(|v| v == "1");
+-            if !barycentrics || force_no_bary {
+-                larp_shader::emit::set_no_barycentrics(true);
+-            }
+-            let effective_mesh = mesh && !force_emu;
+-            tracing::info!(
+-                mesh,
+-                effective_mesh,
+-                barycentrics,
+-                mesh_emulation = larp_shader::emit::mesh_emulation(),
+-                no_barycentrics = larp_shader::emit::no_barycentrics(),
+-                "host mesh shader and barycentric support"
+-            );
+-            effective_mesh
+-        })
++        !larp_shader::emit::mesh_emulation()
+     }
+ 
+     /// The host device as `ID3D12Device10` if it reports relaxed format
+@@ -11959,7 +11931,47 @@ impl Host {
+             // vkd3d-proton has only the settings, as stubs: no data.
+             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
+         };
++        struct ListSnapshot {
++            raw: usize,
++            label: String,
++            notes: Vec<Note>,
++            pipelines: Vec<String>,
++        }
++        let mut snapshots: Vec<ListSnapshot> = Vec::new();
++        let mut append = |r: &HostList, label: String| {
++            let raw = r.list.as_raw() as usize;
++            if snapshots.len() >= DRED_MAX_NODES || snapshots.iter().any(|r| r.raw == raw) {
++                return;
++            }
++            snapshots.push(ListSnapshot {
++                raw,
++                label,
++                notes: r.notes.try_lock().ok().filter(|n| n.len() <= DRED_MAX_HISTORY)
++                    .map(|n| n.clone()).unwrap_or_default(),
++                pipelines: r.pipelines.try_lock().ok()
++                    .map(|p| p.iter().cloned().collect()).unwrap_or_default(),
++            });
++        };
++        for (i, r) in runs.iter().enumerate() {
++            append(r, format!("current list {i}, id {}", r.id()));
++        }
++        let queued = if let Ok(line) = LINE.try_lock() {
++            for f in flights_of(&line) {
++                for (pos, &i) in f.order.iter().enumerate() {
++                    if let Some(list) = f.lists.get(i) {
++                        let r = list.host();
++                        append(r, format!("submission {}, list {pos}, id {}", f.number, r.id()));
++                    }
++                }
++            }
++            true
++        } else {
++            false
++        };
+         let mut text = String::new();
++        if !queued {
++            text.push_str("; queued list metadata unavailable: submission lock held");
++        }
+         let mut fault_va = None;
+         // SAFETY: the outputs are the runtime's, valid while the device
+         // lives; nodes are walked as linked, histories have their counts.
+@@ -12025,8 +12037,8 @@ impl Host {
+                     break;
+                 };
+                 let done = dred_read(p.pLastBreadcrumbValue).map_or(0, |v| *v);
+-                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
+-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
++                let ours = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
++                let index = snapshots.iter().position(|r| Some(r.raw) == ours);
+                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
+                 node = p.pNext;
+             }
+@@ -12063,28 +12075,20 @@ impl Host {
+                         "; a list stopped at command {done} of {} (op {})",
+                         p.BreadcrumbCount, history[done as usize].0
+                     ));
+-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
+-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
+-                    // The k-th marker command is the k-th note.
+-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
+-                        let Ok(notes) = r.notes.try_lock() else { return Vec::new() };
+-                        history
+-                            .iter()
+-                            .enumerate()
+-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+-                            .zip(notes.iter())
+-                            .map(|((at, _), (note, range))| {
+-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
+-                            })
+-                            .collect()
+-                    });
++                    let list = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
++                    let run = snapshots.iter().find(|r| Some(r.raw) == list);
++                    let mut markers = Vec::new();
++                    if let Some(r) = run {
++                        text.push_str(&format!(", {}, pipelines {:?}", r.label, r.pipelines));
++                        match pair_dred_markers(&history, &r.notes, fault_va) {
++                            Ok(paired) => markers = paired,
++                            Err(count) => text.push_str(&format!(", marker count mismatch ({count} runtime, {} recorded)", r.notes.len())),
++                        }
++                    } else {
++                        text.push_str(", no matching command list metadata");
++                    }
+                     if done > 0 {
+                         text.push_str(&in_flight(&history, &markers, done as usize));
+-                    } else if let Some(r) = run {
+-                        if let Ok(pipelines) = r.pipelines.try_lock() {
+-                            text.push_str(&format!(", its pipelines {pipelines:?}"));
+-                        }
+                     }
+                 }
+                 plain = p.pNext;
+@@ -18892,6 +18896,38 @@ fn sign_extended_fault(va: u64) -> Option<u64> {
+ 
+ /// Where the faulting address `va` lies against a range `(start, bytes)` a
+ /// command reads.
++fn pair_dred_markers(
++    history: &[D3D12_AUTO_BREADCRUMB_OP], notes: &[Note], fault_va: Option<u64>,
++) -> Result<Vec<(u32, String)>, usize> {
++    let count = history.iter().filter(|&&op| op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
++    if count != notes.len() {
++        return Err(count);
++    }
++    Ok(history.iter().enumerate()
++        .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
++        .zip(notes.iter())
++        .map(|((at, _), (note, range))| {
++            let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
++            (at as u32, format!("{note}{}", place.unwrap_or_default()))
++        }).collect())
++}
++
++#[test]
++fn dred_markers_never_attribute_a_truncated_history_to_another_shader() {
++    let history = [
++        D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
++        D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
++        D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
++        D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
++    ];
++    let notes = [("indirect A".into(), None), ("dispatch B".into(), None)];
++    assert_eq!(pair_dred_markers(&history, &notes, None).unwrap(),
++        vec![(0, "indirect A".into()), (2, "dispatch B".into())]);
++    assert_eq!(pair_dred_markers(&history, &notes[..1], None), Err(2));
++    assert!(in_flight(&history, &pair_dred_markers(&history, &notes, None).unwrap(), 1)
++        .contains("indirect A"));
++}
++
+ fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
+     let end = start + bytes;
+     if va < start {
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 34538a5..21afacc 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -184,7 +184,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
+     if physical == 0 || physical >= (10 << 30) {
+         return 0;
+     }
+-    (process_budget.min(physical) / 3) & !0xFFFF
++    (if process_budget == 0 { physical } else { process_budget.min(physical) } / 3) & !0xFFFF
+ }
+ 
+ /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
+@@ -1296,6 +1296,7 @@ mod tests {
+         // physical memory, gated on the physical size being under 10 GiB.
+         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
++        assert_eq!(auto_stream_budget(0, 0, 6 << 30), 2 << 30);
+         // A larger adapter whose process budget currently sits below the
+         // gate (pressure, or a low --card-budget) is not a small card.
+         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
+diff --git a/crates/larp-gpu/src/wcheap.rs b/crates/larp-gpu/src/wcheap.rs
+index 78316dc..07f3b2a 100644
+--- a/crates/larp-gpu/src/wcheap.rs
++++ b/crates/larp-gpu/src/wcheap.rs
+@@ -206,32 +206,25 @@ enum Left {
+ #[cfg(feature = "diagnostics")]
+ const LEFTS: usize = 3;
+ 
+-static HOST_MIRROR_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+-
+-pub(crate) fn set_host_mirror_default(enabled: bool) {
+-    HOST_MIRROR_DEFAULT.store(enabled, std::sync::atomic::Ordering::Release);
+-}
+-
+-fn mirror_mode_for(value: Option<&str>, host_default: bool) -> u8 {
++fn mirror_mode_for(value: Option<&str>) -> u8 {
+     match value.map(str::trim) {
+-        Some("0") => 0,
+         Some("1") => 1,
+         Some("all") => 2,
+-        _ => u8::from(host_default),
++        _ => 0,
+     }
+ }
+ 
+ fn mirror_mode() -> u8 {
+-    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+-    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+-    let mode = mirror_mode_for(
+-        MODE.get_or_init(|| std::env::var("LARP_WCHEAP_MIRROR").ok()).as_deref(),
+-        HOST_MIRROR_DEFAULT.load(std::sync::atomic::Ordering::Acquire),
+-    );
+-    if mode != 0 && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+-        tracing::warn!(mode, "write-combined heap: mirrored-buffer fallback active (readback buffers preserved in mode 1)");
+-    }
+-    mode
++    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| {
++        let mode = mirror_mode_for(std::env::var("LARP_WCHEAP_MIRROR").ok().as_deref());
++        if mode != 0 {
++            tracing::warn!(mode, "write-combined heap: mirrored-buffer fallback active (readback buffers preserved in mode 1)");
++        } else {
++            tracing::info!(mode, "write-combined heap: original ownership policy active");
++        }
++        mode
++    })
+ }
+ 
+ /// The layer registers a buffer resource over `[start, start + len)`
+@@ -1601,11 +1594,10 @@ mod mirror_mode_tests {
+ 
+     #[test]
+     fn write_combined_heap_mirror_modes_are_explicit() {
+-        assert_eq!(mirror_mode_for(None, false), 0);
+-        assert_eq!(mirror_mode_for(None, true), 1);
+-        assert_eq!(mirror_mode_for(Some("0"), true), 0);
+-        assert_eq!(mirror_mode_for(Some("1"), false), 1);
+-        assert_eq!(mirror_mode_for(Some(" all "), false), 2);
+-        assert_eq!(mirror_mode_for(Some("invalid"), false), 0);
++        assert_eq!(mirror_mode_for(None), 0);
++        assert_eq!(mirror_mode_for(Some("0")), 0);
++        assert_eq!(mirror_mode_for(Some("1")), 1);
++        assert_eq!(mirror_mode_for(Some(" all ")), 2);
++        assert_eq!(mirror_mode_for(Some("invalid")), 0);
+     }
+ }
+diff --git a/crates/larp-shader/src/emit/bary_gs.rs b/crates/larp-shader/src/emit/bary_gs.rs
+index 6a346c4..0a4d439 100644
+--- a/crates/larp-shader/src/emit/bary_gs.rs
++++ b/crates/larp-shader/src/emit/bary_gs.rs
+@@ -34,6 +34,7 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
+     if inputs.iter().any(|e| e.row.is_none()) {
+         return Err(unsupported("a vertex shader output without a register"));
+     }
++    validate_raster_signature(&inputs)?;
+     for e in &mut inputs {
+         e.interp = match (e.kind, e.comp) {
+             (3, _) => 4,
+@@ -58,11 +59,23 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
+         return Err(unsupported("a vertex shader without a position"));
+     };
+ 
+-    let find = |of: &SigElement, col: u8| {
+-        inputs.iter().enumerate().find_map(|(id, o)| {
+-            let same = if of.kind == 0 { o.kind == 0 && o.name.eq_ignore_ascii_case(&of.name) && o.index == of.index } else { o.kind == of.kind && o.index == of.index };
+-            (same && col >= o.col && col < o.col + o.cols).then_some((id, col - o.col))
+-        })
++    let find = |of: &SigElement| {
++        let matches = |o: &SigElement| {
++            let same = if of.kind == 0 {
++                o.kind == 0 && o.name.eq_ignore_ascii_case(&of.name) && o.index == of.index
++            } else {
++                o.kind == of.kind && o.index == of.index
++            };
++            same && o.cols >= of.cols
++        };
++        let mut candidates = inputs.iter().enumerate().filter(|(_, o)| matches(o));
++        let (id, _) = candidates.next()?;
++        if candidates.next().is_none() {
++            return Some((id, 0));
++        }
++        let mut exact = inputs.iter().enumerate().filter(|(_, o)| matches(o) && o.col == of.col);
++        let (id, _) = exact.next()?;
++        exact.next().is_none().then_some((id, 0))
+     };
+     let mut outputs: Vec<(SigElement, Src)> = Vec::new();
+     let mut described: Vec<bool> = Vec::new();
+@@ -82,13 +95,13 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
+         let (src, interp) = if pi.kind == 0 && pi.name == super::lower::EMULATED_BARYCENTRICS {
+             (Src::Weights, mode.unwrap_or(pi.interp.max(2)))
+         } else if let Some((k, of)) = corner {
+-            let (id, col) = find(&of, of.col).ok_or_else(|| unsupported("barycentric corner without a vertex output"))?;
++            let (id, col) = find(&of).ok_or_else(|| unsupported("barycentric corner without a vertex output"))?;
+             let src = Src::Corner { k, id, col };
+             (src, 1)
+         } else if pi.kind == 10 {
+             (Src::Primitive, 1)
+         } else if matches!(pi.kind, 0 | 3 | 4 | 5 | 6 | 7) {
+-            let src = find(pi, pi.col).map_or(Src::Zero, |(id, col)| Src::Pass { id, col });
++            let src = find(pi).map_or(Src::Zero, |(id, col)| Src::Pass { id, col });
+             let fallback = if pi.kind == 3 { 4 } else { pi.interp };
+             (src, mode.unwrap_or(fallback))
+         } else {
+@@ -109,11 +122,39 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
+             outputs[k].0.interp = mode;
+         }
+     }
+-    if !outputs.iter().any(|(e, _)| e.kind == 3) {
+-        let row = outputs.iter().filter_map(|(e, _)| e.row).map(|r| r + 1).max().unwrap_or(0);
+-        let e = SigElement { row: Some(row), col: 0, ..inputs[position].clone() };
+-        outputs.push((e, Src::Pass { id: position, col: 0 }));
++    for (id, input) in inputs.iter().enumerate().filter(|(_, input)| matches!(input.kind, 3..=7)) {
++        let existing = outputs.iter().position(|(e, _)| e.kind == input.kind && e.index == input.index);
++        if let Some(at) = existing {
++            let (e, src) = &mut outputs[at];
++            if e.comp != input.comp || e.cols > input.cols {
++                return Err(unsupported("incompatible rasterizer output in barycentric geometry stage"));
++            }
++            if input.kind == 3 || input.cols > e.cols {
++                e.cols = input.cols;
++                if input.kind == 3 { e.col = 0; }
++                e.usage = (1 << e.cols) - 1;
++                *src = Src::Pass { id, col: 0 };
++            }
++        } else {
++            let mut occupied = [0u8; 32];
++            for (e, _) in &outputs {
++                let row = e.row.ok_or_else(|| unsupported("unpacked geometry output"))? as usize;
++                if row >= 32 || e.col >= 4 || e.cols == 0 || e.cols > 4 - e.col {
++                    return Err(unsupported("invalid packed geometry output"));
++                }
++                occupied[row] |= ((1u8 << e.cols) - 1) << e.col;
++            }
++            let row = occupied.iter().position(|&mask| mask == 0)
++                .ok_or_else(|| unsupported("no row for a rasterizer output in barycentric geometry stage"))? as u32;
++            let e = SigElement { row: Some(row), col: 0, ..input.clone() };
++            outputs.push((e, Src::Pass { id, col: 0 }));
++        }
+     }
++    if inputs[position].comp != 9 || inputs[position].cols != 4 {
++        return Err(unsupported("incomplete position in barycentric geometry stage"));
++    }
++    let output_signature: Vec<_> = outputs.iter().map(|(e, _)| e.clone()).collect();
++    validate_raster_signature(&output_signature)?;
+     let scalars: u32 = outputs.iter().map(|(e, _)| u32::from(e.cols)).sum();
+     if scalars * 3 > MAX_SCALARS {
+         return Err(unsupported("more pixel inputs than a geometry shader emits for a triangle"));
+@@ -122,7 +163,7 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
+     let mut s = Shader::new(false);
+     s.geometry = Some(Geometry { max_vertices: 3 });
+     s.inputs = inputs;
+-    s.outputs = outputs.iter().map(|(e, _)| e.clone()).collect();
++    s.outputs = output_signature;
+     let b = s.entry;
+     let primitive = outputs
+         .iter()
+@@ -158,6 +199,23 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
+     Ok(s.finish())
+ }
+ 
++pub(super) fn validate_raster_signature(elements: &[SigElement]) -> Result<(), ShaderError> {
++    let invalid = || ShaderError::Unsupported { offset: 0, what: "invalid or overlapping rasterizer output signature" };
++    let mut rows = [0u8; 32];
++    for e in elements {
++        let row = e.row.ok_or_else(invalid)? as usize;
++        if row >= rows.len() || e.col >= 4 || e.cols == 0 || e.cols > 4 - e.col {
++            return Err(invalid());
++        }
++        let mask = ((1u8 << e.cols) - 1) << e.col;
++        if rows[row] & mask != 0 {
++            return Err(invalid());
++        }
++        rows[row] |= mask;
++    }
++    Ok(())
++}
++
+ fn column(s: &mut Shader, id: usize, col: u8, vertex: u32, float: bool) -> V {
+     let e = &s.inputs[id];
+     if col >= e.cols {
+@@ -207,16 +265,21 @@ mod tests {
+     }
+ 
+     fn vertex() -> Vec<u8> {
+-        let mut s = Shader::new(false);
+-        s.outputs = vec![
++        vertex_outputs(vec![
+             element("SV_Position", 3, 4, 0, 4),
+             element("TEXCOORD", 0, 2, 1, 4),
+-        ];
++        ])
++    }
++
++    fn vertex_outputs(outputs: Vec<SigElement>) -> Vec<u8> {
++        let mut s = Shader::new(false);
++        let widths: Vec<_> = outputs.iter().map(|e| e.cols).collect();
++        s.outputs = outputs;
+         let b = s.entry;
+-        for out in 0..2u32 {
+-            for c in 0..4u8 {
++        for (out, width) in widths.into_iter().enumerate() {
++            for c in 0..width {
+                 let args = [
+-                    s.m.i32(out),
++                    s.m.i32(out as u32),
+                     s.m.i32(0),
+                     s.m.i8(c),
+                     s.m.f32(0.5f32.to_bits()),
+@@ -290,6 +353,17 @@ mod tests {
+         super::super::signature(c.part(part).expect("signature part").data).expect("signature")
+     }
+ 
++    #[cfg(windows)]
++    fn validate_generated(bytes: &[u8]) {
++        use super::super::validator::Validator;
++        let path = Validator::default_path();
++        match Validator::load(path.as_deref()) {
++            Ok(mut validator) => validator.validate(&mut bytes.to_vec()).expect("generated shader DXIL validation"),
++            Err(e) if std::env::var_os("LARP_DXIL").is_some() => panic!("{e}"),
++            Err(e) => eprintln!("DXIL validation unavailable: {e}"),
++        }
++    }
++
+     #[test]
+     fn a_pixel_shader_reading_emulated_barycentrics_is_recognised() {
+         assert!(reads_emulated_barycentrics(&pixel(emulated_inputs())));
+@@ -304,11 +378,55 @@ mod tests {
+     fn all_corner_semantics_are_written() {
+         let ps = pixel(emulated_inputs());
+         let gs = barycentric_gs(&vertex(), &ps).unwrap();
++        #[cfg(windows)]
++        validate_generated(&gs);
+         let outputs = signature(&gs, FourCC::OSG1);
+         for wanted in signature(&ps, FourCC::ISG1) {
+             assert!(outputs.iter().any(|e| e.name == wanted.name && e.index == wanted.index && e.cols == wanted.cols));
+         }
+     }
++    #[test]
++    fn packed_pixel_corner_links_by_semantic_not_physical_column() {
++        let vs = vertex_outputs(vec![
++            element("SV_Position", 3, 4, 0, 4),
++            element("TEXCOORD", 0, 2, 1, 2),
++        ]);
++        let ps = pixel(vec![
++            element("SV_Position", 3, 4, 0, 4),
++            SigElement { col: 2, ..element("TEXCOORD", 0, 1, 1, 2) },
++            SigElement { col: 2, ..element("LARPV1_TEXCOORD", 0, 1, 2, 2) },
++        ]);
++        let gs = barycentric_gs(&vs, &ps).unwrap();
++        assert!(signature(&gs, FourCC::OSG1).iter().any(|e| e.name == "LARPV1_TEXCOORD" && e.col == 2 && e.cols == 2));
++    }
++
++    #[test]
++    fn geometry_preserves_full_position_and_unread_clip_distance() {
++        let vs = vertex_outputs(vec![
++            element("SV_Position", 3, 4, 0, 4),
++            element("TEXCOORD", 0, 2, 1, 4),
++            element("SV_ClipDistance", 6, 2, 2, 2),
++        ]);
++        let ps = pixel(vec![
++            element("SV_Position", 3, 4, 0, 2),
++            element("LARPV1_TEXCOORD", 0, 1, 1, 4),
++        ]);
++        let gs = barycentric_gs(&vs, &ps).unwrap();
++        let out = signature(&gs, FourCC::OSG1);
++        assert!(out.iter().any(|e| e.kind == 3 && e.cols == 4));
++        assert!(out.iter().any(|e| e.kind == 6 && e.cols == 2));
++    }
++
++    #[test]
++    fn invalid_raster_signatures_are_rejected() {
++        let a = element("A", 0, 1, 31, 2);
++        let b = SigElement { col: 2, ..element("B", 0, 1, 31, 2) };
++        assert!(super::validate_raster_signature(&[a.clone(), b.clone()]).is_ok());
++        assert!(super::validate_raster_signature(&[a.clone(), SigElement { col: 1, ..b.clone() }]).is_err());
++        assert!(super::validate_raster_signature(&[SigElement { row: Some(32), ..a.clone() }]).is_err());
++        assert!(super::validate_raster_signature(&[SigElement { cols: 0, ..a }]).is_err());
++    }
++
+     #[test]
+     fn mesh_unpack_produces_synthetic_inputs() {
+         use super::super::mesh_emu::{MeshEmu, MeshOutput, unpack_vertex_shader};
+@@ -323,6 +441,8 @@ mod tests {
+         };
+         let ps = pixel(emulated_inputs());
+         let vs = unpack_vertex_shader(&emu, Some(&ps)).unwrap();
++        #[cfg(windows)]
++        validate_generated(&vs);
+         let outputs = signature(&vs, FourCC::OSG1);
+         for wanted in signature(&ps, FourCC::ISG1) {
+             assert!(outputs.iter().any(|e| e.name == wanted.name && e.index == wanted.index && e.cols == wanted.cols));
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 4fd8366..5e2a325 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -2773,6 +2773,32 @@ pub fn barycentrics_emulated() -> bool {
+ pub const EMULATED_BARYCENTRICS: &str = "LARPBARY";
+ pub const EMULATED_CORNER: &str = "LARPV";
+ 
++fn emulated_input_row(inputs: &[SigElement]) -> Option<u32> {
++    let free = inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
++    (free < 32).then_some(free)
++}
++
++fn emulated_corner_input(inputs: &mut Vec<SigElement>, id: usize, k: u8) -> Result<usize, Why> {
++    let e = inputs.get(id).ok_or("missing emulated vertex attribute")?;
++    if e.kind != 0 || e.interp != 1 || k > 2 {
++        return Err("emulated corner requires a constant vertex attribute");
++    }
++    if k == 0 {
++        return Ok(id);
++    }
++    let name = format!("{EMULATED_CORNER}{k}_{}", e.name);
++    let same = |o: &SigElement| {
++        o.kind == 0 && o.name == name && o.index == e.index
++            && o.comp == e.comp && o.cols == e.cols && o.col == e.col && o.half == e.half
++    };
++    if let Some(at) = inputs.iter().position(same) {
++        return Ok(at);
++    }
++    let row = emulated_input_row(inputs).ok_or("no input row left for an emulated corner")?;
++    inputs.push(SigElement { name, interp: 1, row: Some(row), usage: 0, ..e.clone() });
++    Ok(inputs.len() - 1)
++}
++
+ fn approximate_barycentrics() -> bool {
+     super::no_barycentrics() && !barycentrics_emulated()
+ }
+@@ -4764,8 +4790,7 @@ impl<'a> Lower<'a> {
+     }
+ 
+     fn emulated_row(&self) -> Option<u32> {
+-        let free = self.s.inputs.iter().filter_map(|e| e.row).map(|r| r + 1).max().unwrap_or(0);
+-        (free < 32).then_some(free)
++        emulated_input_row(&self.s.inputs)
+     }
+ 
+     fn i32_of(&mut self, v: Value) -> Result<V, Why> {
+@@ -13933,30 +13958,7 @@ impl<'a> Lower<'a> {
+     /// of a constant input element's channel, as a float.
+     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+         if barycentrics_emulated() {
+-            let e = &self.s.inputs[id];
+-            if e.kind != 0 {
+-                return Err("emulated corner of a system value");
+-            }
+-            let name = format!("{EMULATED_CORNER}{k}_{}", e.name);
+-            let index = e.index;
+-            let same = |o: &SigElement| o.kind == 0 && o.name == name && o.index == index;
+-            let at = match self.s.inputs.iter().position(same) {
+-                Some(at) => at,
+-                None => {
+-                    let row = self
+-                        .emulated_row()
+-                        .ok_or("no input row left for an emulated corner")?;
+-                    let copy = SigElement {
+-                        name,
+-                        interp: 1,
+-                        row: Some(row),
+-                        usage: 0,
+-                        ..self.s.inputs[id].clone()
+-                    };
+-                    self.s.inputs.push(copy);
+-                    self.s.inputs.len() - 1
+-                }
+-            };
++            let at = emulated_corner_input(&mut self.s.inputs, id, k)?;
+             return match self.load_any_input(at, col) {
+                 Val::I32(x) => Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, x, self.s.t.f32)),
+                 Val::Bit(x) => {
+@@ -17812,3 +17814,36 @@ fn ps_color_scale_requires_exact_hash_and_finite_value() {
+     assert_eq!(parse_ps_color_scale("1234567890abcde:3", hash), None);
+     assert_eq!(parse_ps_color_scale("ffffffffffffffff:3", hash), None);
+ }
++
++
++#[cfg(test)]
++mod emulated_corner_tests {
++    use super::*;
++
++    fn attribute(row: u32) -> SigElement {
++        SigElement {
++            name: format!("TEXCOORD{row}"), index: 0, kind: 0, comp: 9, interp: 1,
++            row: Some(row), col: 0, cols: 4, usage: 0, half: false,
++        }
++    }
++
++    #[test]
++    fn first_corner_does_not_consume_an_extra_interpolator() {
++        let mut inputs: Vec<_> = (0..32).map(attribute).collect();
++        assert_eq!(emulated_corner_input(&mut inputs, 0, 0), Ok(0));
++        assert_eq!(inputs.len(), 32);
++        assert!(emulated_corner_input(&mut inputs, 0, 1).is_err());
++    }
++
++    #[test]
++    fn two_extra_corners_are_reused_and_bounded() {
++        let mut inputs: Vec<_> = (0..30).map(attribute).collect();
++        assert_eq!(emulated_corner_input(&mut inputs, 0, 1), Ok(30));
++        assert_eq!(emulated_corner_input(&mut inputs, 0, 2), Ok(31));
++        assert_eq!(emulated_corner_input(&mut inputs, 0, 1), Ok(30));
++        assert_eq!(inputs.len(), 32);
++        assert!(emulated_corner_input(&mut inputs, 1, 1).is_err());
++        inputs[0].interp = 2;
++        assert!(emulated_corner_input(&mut inputs, 0, 0).is_err());
++    }
++}
+diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
+index 8069cb3..44a1929 100644
+--- a/crates/larp-shader/src/emit/mesh_emu.rs
++++ b/crates/larp-shader/src/emit/mesh_emu.rs
+@@ -142,6 +142,10 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
+         half: false,
+     }];
+     s.outputs = plan.iter().map(|o| o.sig.clone()).collect();
++    if plan.iter().any(|o| o.sig.kind == 0 && (o.sig.name == super::lower::EMULATED_BARYCENTRICS
++        || o.sig.name.starts_with(super::lower::EMULATED_CORNER))) {
++        super::bary_gs::validate_raster_signature(&s.outputs)?;
++    }
+ 
+     let buf = s.emu_srv_handle();
+     let e = s.entry;
+@@ -603,7 +607,8 @@ fn build_output_plan(
+             let mask = ((1u8 << o.cols.min(4)) - 1) << o.col.min(3);
+             let (row, col) = match o.row {
+                 Some(r) if (occupied.get(&r).copied().unwrap_or(0) & mask) == 0 => (r, o.col),
+-                _ => (next_row, 0),
++                _ if next_row < 32 => (next_row, 0),
++                _ => ((0..32).find(|r| occupied.get(r).copied().unwrap_or(0) == 0).unwrap_or(next_row), 0),
+             };
+             occupy(&mut occupied, &mut next_row, row, col, o.cols);
+             let interp = match o.kind {

@@ -285,6 +285,29 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn in_place_write_preserves_bytes_between_runs() {
+    let source = [1u8; 16];
+    let mut dest = [9u8; 16];
+    assert!(write_known(source.as_ptr(), dest.as_mut_ptr(), 3));
+    assert!(write_known(source.as_ptr(), dest[8..].as_mut_ptr(), 5));
+    assert_eq!(dest, [1, 1, 1, 9, 9, 9, 9, 9, 1, 1, 1, 1, 1, 9, 9, 9]);
+}
+
+pub(crate) fn write_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        install();
+        unsafe { larp_read_in_place(dst, src, len) == 0 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, dst, len);
+        false
+    }
+}
+
 /// Copies `len` bytes of title memory at `src` to `dst` in place; false if
 /// it did not (the source is not known readable, the runtime is changing
 /// the range's mapping, or reads in place are off): the caller then reads

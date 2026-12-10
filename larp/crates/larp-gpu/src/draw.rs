@@ -5768,7 +5768,17 @@ impl State {
         if cap == 0 {
             return false;
         }
-        let can_batch = crate::mesh_emu::batch_enabled()
+        if let Some(fast) = emu.fast.as_ref()
+            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+            && p.stages.iter().all(Self::mesh_emu_batch_safe)
+        {
+            let fast_cap = crate::mesh_emu::fast_index_capacity(bufs.compact_bytes, emu.info.max_primitives, cap);
+            if fast_cap != 0 {
+                return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
+            }
+        }
+        let batching = crate::mesh_emu::batch_enabled();
+        let can_batch = crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
             && Self::mesh_emu_batch_safe(&emu.cs_stage)
             && p.stages.iter().all(Self::mesh_emu_batch_safe);
 
@@ -5848,7 +5858,11 @@ impl State {
                     base += count;
                 }
             }
-            crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+            if batching {
+                crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+            } else {
+                crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+            }
             crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
             crate::mesh_emu::STAT_DIRECT_VERTS
                 .fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
@@ -5931,6 +5945,186 @@ impl State {
         true
     }
 
+    fn dispatch_mesh_fast(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &crate::pipeline::host::EmulatedMeshPipeline,
+        fast: &crate::pipeline::host::FastMeshPipeline,
+        bufs: &crate::mesh_emu::Buffers,
+        total: u32,
+        cap: u32,
+    ) -> bool {
+        list.flush_mesh_emu();
+        self.sync_mesh_emu_flush(list);
+        let l = &list.list;
+        let mut base = 0;
+        while base < total {
+            let count = (total - base).min(cap);
+            let slot = bufs.next_slot();
+            if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
+                return false;
+            }
+            let out_before = list.mesh_emu_take_output(slot.index);
+            let ib_before = list.mesh_emu_take_compact(slot.index);
+            crate::mesh_emu::transition(l, &slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            crate::mesh_emu::transition(l, &slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            unsafe {
+                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+                if let Some(param) = emu.cs_base_param {
+                    l.SetComputeRoot32BitConstant(param, base, 0);
+                }
+                if let Some(param) = emu.cs_map_param {
+                    l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
+                }
+                l.Dispatch(count, 1, 1);
+            }
+            crate::mesh_emu::transition(l, &slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            crate::mesh_emu::transition(l, &slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE);
+            if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
+                return false;
+            }
+            self.targets_used(list);
+            let vertices = count * emu.info.max_primitives * 3;
+            unsafe {
+                self.sent.set(list, false, fast.gfx_srv_param, Arg::Srv, slot.output_va);
+                l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, base, 0);
+                l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
+                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                if !crate::mesh_emu::skip_draw() {
+                    if fast.indexed {
+                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: slot.compact_va,
+                            SizeInBytes: vertices * 4,
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                        }));
+                        self.input_index = None;
+                        l.DrawIndexedInstanced(vertices, 1, 0, 0, 0);
+                    } else {
+                        l.DrawInstanced(vertices, 1, 0, 0);
+                    }
+                }
+            }
+            base += count;
+        }
+        if self.topology_set && self.topology != 4 {
+            let t = self.topology;
+            self.topology_set = false;
+            self.set_topology(list, t);
+        }
+        crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+        crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
+        crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
+        crate::mesh_emu::STAT_DIRECT_VERTS.fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+        if !fast.used.swap(true, Ordering::Relaxed) {
+            tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast direct executed");
+        }
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn execute_indirect_mesh_fast(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &crate::pipeline::host::EmulatedMeshPipeline,
+        fast: &crate::pipeline::host::FastMeshPipeline,
+        bufs: &crate::mesh_emu::Buffers,
+        args_base: u64,
+        args_off: u32,
+        cap: u32,
+    ) -> bool {
+        list.flush_mesh_emu();
+        self.sync_mesh_emu_flush(list);
+        let slot = bufs.next_slot();
+        let l = &list.list;
+        crate::mesh_emu::uav_barrier_all(l);
+        let ind_before = list.mesh_emu_take_indirect(slot.index);
+        let out_before = list.mesh_emu_take_output(slot.index);
+        let ib_before = list.mesh_emu_take_compact(slot.index);
+        crate::mesh_emu::transitions(l, &[
+            (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        let prep = [cap, emu.info.max_primitives, args_off, 0];
+        unsafe {
+            l.SetComputeRootSignature(&bufs.prep_fast_root);
+            l.SetPipelineState(&bufs.prep_fast_pso);
+            l.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
+            l.SetComputeRootShaderResourceView(1, args_base);
+            l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect prep slot={} {}", slot.index, p.name));
+            crate::cardzones::own(list, "mesh fast indirect prepare");
+            l.Dispatch(1, 1, 1);
+        }
+        self.host_roots[1] = 0;
+        self.host_pipeline = 0;
+        crate::mesh_emu::transition(l, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
+            crate::mesh_emu::transitions(l, &[
+                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+            ]);
+            return false;
+        }
+        unsafe {
+            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+            l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+            if let Some(param) = emu.cs_base_param {
+                l.SetComputeRoot32BitConstant(param, 0, 0);
+            }
+            if let Some(param) = emu.cs_map_param {
+                l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
+            }
+            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect compute slot={} {}", slot.index, p.name));
+            crate::cardzones::own(list, "mesh fast indirect compute");
+            l.ExecuteIndirect(&bufs.dispatch_sig, 1, &slot.indirect, 0, None, 0);
+        }
+        crate::mesh_emu::transitions(l, &[
+            (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+        ]);
+        if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
+            return false;
+        }
+        self.targets_used(list);
+        unsafe {
+            self.sent.set(list, false, fast.gfx_srv_param, Arg::Srv, slot.output_va);
+            l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, 0, 0);
+            l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            if !crate::mesh_emu::skip_draw() {
+                crate::mesh_emu::note_dred(list, || format!("mesh fast indirect raster slot={} {}", slot.index, p.name));
+                crate::cardzones::own(list, "mesh fast indirect raster");
+                if fast.indexed {
+                    l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: slot.compact_va,
+                        SizeInBytes: cap * emu.info.max_primitives * 12,
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                    }));
+                    self.input_index = None;
+                    l.ExecuteIndirect(&bufs.draw_indexed_sig, 1, &slot.indirect, crate::mesh_emu::INDIRECT_DRAW_OFFSET, None, 0);
+                } else {
+                    l.ExecuteIndirect(&bufs.draw_sig, 1, &slot.indirect, crate::mesh_emu::INDIRECT_DRAW_OFFSET, None, 0);
+                }
+            }
+        }
+        if self.topology_set && self.topology != 4 {
+            let t = self.topology;
+            self.topology_set = false;
+            self.set_topology(list, t);
+        }
+        crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+        crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
+        if !fast.used.swap(true, Ordering::Relaxed) {
+            tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast indirect executed");
+        }
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// Runs an indirect `DispatchMesh` through `PREP_FAST`/`PREP` CS ->
     /// indirect compute dispatch -> indirect `DrawInstanced`, using 3-phase
     /// 32-draw batching for `single_fast` read-only draws.
@@ -5979,8 +6173,17 @@ impl State {
         list.keep(&args.buffer);
 
         let single_fast = safe_max == 1 && counter.is_none();
+        if single_fast
+            && let Some(fast) = emu.fast.as_ref()
+            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+            && p.stages.iter().all(Self::mesh_emu_batch_safe)
+            && crate::mesh_emu::fast_index_capacity(bufs.compact_bytes, emu.info.max_primitives, cap) == cap
+        {
+            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, cap);
+        }
+        let batching = crate::mesh_emu::batch_enabled();
         let can_batch = single_fast
-            && crate::mesh_emu::batch_enabled()
+            && crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
             && Self::mesh_emu_batch_safe(&emu.cs_stage)
             && p.stages.iter().all(Self::mesh_emu_batch_safe);
 
@@ -6029,7 +6232,11 @@ impl State {
                 pre_om: Vec::new(),
                 dred_label: crate::host::dred_on().then(|| p.name.clone()),
             });
-            crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+            if batching {
+                crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+            } else {
+                crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -8113,7 +8320,7 @@ impl State {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("indirect"));
+        list.note_program(|| self.program_text(&format!("indirect kind {kind} max {max} stride {stride}")));
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,
@@ -8142,6 +8349,7 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                    crate::mesh_emu::note_dred(list, || format!("indirect kind {kind} part {part} {}", p.name));
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);

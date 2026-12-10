@@ -94,7 +94,7 @@ impl MeshEmu {
 }
 
 #[derive(Clone, Copy)]
-enum OutputSource {
+pub(super) enum OutputSource {
     Vertex { dword_offset: u32, avail_cols: u8 },
     Prim { dword_offset: u32, avail_cols: u8 },
     Zero,
@@ -102,9 +102,9 @@ enum OutputSource {
     Corner { k: u32, dword_offset: u32, avail_cols: u8 },
 }
 
-struct UnpackOutput {
-    sig: SigElement,
-    src: OutputSource,
+pub(super) struct UnpackOutput {
+    pub(super) sig: SigElement,
+    pub(super) src: OutputSource,
 }
 
 /// Generates a `vs_6_6` DXIL container that unpacks `emu`'s raw buffer (`t0,
@@ -142,6 +142,10 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         half: false,
     }];
     s.outputs = plan.iter().map(|o| o.sig.clone()).collect();
+    if plan.iter().any(|o| o.sig.kind == 0 && (o.sig.name == super::lower::EMULATED_BARYCENTRICS
+        || o.sig.name.starts_with(super::lower::EMULATED_CORNER))) {
+        super::bary_gs::validate_raster_signature(&s.outputs)?;
+    }
 
     let buf = s.emu_srv_handle();
     let e = s.entry;
@@ -419,6 +423,14 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
     Ok(s.finish())
 }
 
+pub(super) fn vertex_plan(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<UnpackOutput>, ShaderError> {
+    let plan = build_output_plan(emu, ps_dxil)?;
+    if plan.iter().any(|o| matches!(o.src, OutputSource::Corner { .. })) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode: another corner's attribute" });
+    }
+    Ok(plan)
+}
+
 fn build_output_plan(
     emu: &MeshEmu,
     ps_dxil: Option<&[u8]>,
@@ -595,7 +607,8 @@ fn build_output_plan(
             let mask = ((1u8 << o.cols.min(4)) - 1) << o.col.min(3);
             let (row, col) = match o.row {
                 Some(r) if (occupied.get(&r).copied().unwrap_or(0) & mask) == 0 => (r, o.col),
-                _ => (next_row, 0),
+                _ if next_row < 32 => (next_row, 0),
+                _ => ((0..32).find(|r| occupied.get(r).copied().unwrap_or(0) == 0).unwrap_or(next_row), 0),
             };
             occupy(&mut occupied, &mut next_row, row, col, o.cols);
             let interp = match o.kind {
@@ -736,6 +749,67 @@ mod tests {
             }],
             prim_outputs: Vec::new(),
         }
+    }
+
+    fn fixture_fast_mesh<F>(lds_bytes: u32, body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
+    where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
+        use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
+        let mut words = Vec::new();
+        for (reg, value) in [0u32, 0, 0, 1.0f32.to_bits(), 0x0020_0400].into_iter().enumerate() {
+            words.extend([0x7e00_02ff | (reg as u32) << 17, value]);
+        }
+        words.extend_from_slice(body);
+        words.extend([0xf800_00cf, 0x0302_0100, 0xf800_0941, 4, 0xbf81_0000]);
+        let native = NativeProgram {
+            stage: HwStage::Ms, wave64: false, vgprs: 8, layout: Vec::new(), used: Vec::new(),
+            io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads: 32, max_vertices: 3, max_primitives: 1, topology: 2, lds_bytes }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let sig = super::super::container::signature(&[SigElement {
+            name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4,
+            row: Some(0), col: 0, cols: 4, usage: 15, half: false,
+        }], false);
+        let c = crate::dxbc::Container { digest: [0;16], version: (0,0), size: 0, parts: vec![crate::dxbc::Part { fourcc: FourCC::OSG1, offset: 0, data: &sig }], raw: &[] };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, &native).expect("io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+        f(&c, &native, &p, &st, &io, &res)
+    }
+
+    #[test]
+    fn fast_mesh_fixture_emits_index_and_vertex_shaders() {
+        use super::super::{emit, lower};
+        let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).expect("index compute");
+        let emu = cs.mesh_emu.as_ref().expect("mesh layout");
+        assert_eq!((emu.max_vertices, emu.max_primitives), (3,1));
+        for indexed in [false, true] {
+            let plan = vertex_plan(emu, None).expect("plan");
+            let vs = lower::with_mesh_vertex(plan, || {
+                if indexed { lower::with_mesh_vertex_indexed(|| fixture_fast_mesh(0, &[], emit)) }
+                else { fixture_fast_mesh(0, &[], emit) }
+            }).expect("vertex");
+            let c = Container::parse(&vs.dxil).expect("DXIL");
+            let ins = super::super::signature(c.part(FourCC::ISG1).unwrap().data).unwrap();
+            assert_eq!(ins[0].name, "SV_VertexID");
+            let out = super::super::signature(c.part(FourCC::OSG1).unwrap().data).unwrap();
+            assert!(out.iter().any(|s| s.kind == 3 && s.cols == 4));
+            assert_eq!(vs.mesh_emu.as_ref().unwrap().group_bytes(), emu.group_bytes());
+        }
+        assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
+    fn fast_mesh_refuses_shared_memory_and_restores_translation_scope() {
+        use super::super::{emit, lower};
+        let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).unwrap();
+        let plan = vertex_plan(cs.mesh_emu.as_ref().unwrap(), None).unwrap();
+        let rejected = lower::with_mesh_vertex(plan, || fixture_fast_mesh(256, &[], emit));
+        assert!(rejected.is_err());
+        assert!(!lower::mesh_fast_translation());
+        let unwound = std::panic::catch_unwind(|| lower::with_mesh_index_only(|| panic!("scope test")));
+        assert!(unwound.is_err());
+        assert!(!lower::mesh_fast_translation());
     }
 
     #[test]

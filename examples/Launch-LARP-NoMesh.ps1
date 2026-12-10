@@ -20,9 +20,9 @@ param(
     [string]$Adapter = '',
     [ValidateSet('series-s', 'series-x')]
     [string]$Console = 'series-s',
-    [ValidateSet('0', 'far', 'keep=1', '1')]
+    [ValidatePattern('^(0|far|1|keep=[0-9]+)$')]
     [string]$ShadowMode = '',
-    [ValidateSet('auto', 'xbox', 'ps', 'keys')]
+    [ValidateSet('auto', 'xbox', 'ps', 'playstation', 'keys')]
     [string]$Prompts = '',
     [string]$Resolution = '',
     [ValidateSet('windowed', 'borderless')]
@@ -33,6 +33,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+
+if (-not $ShadowMode -and $env:LARP_SKIP_SHADOW_MESH) { $ShadowMode = $env:LARP_SKIP_SHADOW_MESH }
+if (-not $Prompts -and $env:LARP_PROMPTS) { $Prompts = $env:LARP_PROMPTS }
+if (-not $Resolution -and $env:LARP_RESOLUTION) { $Resolution = $env:LARP_RESOLUTION }
+if (-not $DisplayMode -and $env:LARP_DISPLAY_MODE) { $DisplayMode = $env:LARP_DISPLAY_MODE }
 
 if (-not (Test-Path $LarpExe)) {
     Write-Host "[ERROR] larp.exe not found at: $LarpExe" -ForegroundColor Red
@@ -99,7 +104,7 @@ if (-not $resolvedGame) {
         }
     }
 
-    if (-not $ShadowMode) {
+    if ($Reconfigure -and -not $ShadowMode) {
         Write-Host ""
         Write-Host "Shadow quality preset:" -ForegroundColor Yellow
         Write-Host "  [1] 0    (Full shadows, recommended for correct lighting)"
@@ -113,7 +118,7 @@ if (-not $resolvedGame) {
         }
     }
 
-    if ($StreamBudget -le 0) {
+    if ($Reconfigure -and $StreamBudget -le 0) {
         Write-Host ""
         Write-Host "Optional VRAM streaming budget (MB) — prevents infinite loading on 6 GB cards:" -ForegroundColor Yellow
         Write-Host "  Enter 3000 for 6 GB GPUs (RX 5600 XT / GTX 1060 6 GB), or any custom MB (e.g. 4500), or press Enter for auto."
@@ -125,6 +130,7 @@ if (-not $resolvedGame) {
         }
     }
 
+    if (-not $ShadowMode) { $ShadowMode = '0' }
     if (-not $Prompts) { $Prompts = 'auto' }
 
     $cfgObj = [ordered]@{
@@ -164,33 +170,22 @@ $env:LARP_GAME_DIR = $gameDir
 
 # Auto-wire bundled runtime folders if present beside larp.exe
 $shaderReplace = Join-Path $larpDir 'shader-replace'
-if (Test-Path $shaderReplace) { $env:LARP_SHADER_REPLACE = $shaderReplace }
+if ((Test-Path $shaderReplace) -and -not (Test-Path Env:LARP_SHADER_REPLACE)) { $env:LARP_SHADER_REPLACE = $shaderReplace }
 
 $fsrDir = Join-Path $larpDir 'fidelityfx'
-if (Test-Path $fsrDir) { $env:LARP_FSR_PATH = $fsrDir }
+if ((Test-Path $fsrDir) -and -not (Test-Path Env:LARP_FSR_PATH)) { $env:LARP_FSR_PATH = $fsrDir }
 
 if ($Adapter) { $env:LARP_ADAPTER = $Adapter }
 if ($Resolution) { $env:LARP_RESOLUTION = $Resolution }
 if ($DisplayMode) { $env:LARP_DISPLAY_MODE = $DisplayMode }
-$env:LARP_MESH_EMULATION = '1'
-$env:LARP_NO_BARYCENTRICS = '1'
-$env:LARP_ALLOW_NO_RT = '1'
+if (-not (Test-Path Env:LARP_ALLOW_NO_RT)) { $env:LARP_ALLOW_NO_RT = '1' }
 $env:LARP_SKIP_SHADOW_MESH = $ShadowMode
 $env:LARP_PROMPTS = $Prompts
-$env:LARP_DSP_REVERB = '0'
-
-# Safety: avoid accidental global LARP_MESH_EMU_MB=128 (128 MiB x 64 slots = 8,192 MiB OOM on 6-8 GB GPUs)
-if ($env:LARP_MESH_EMU_MB -eq '128') {
-    Remove-Item Env:LARP_MESH_EMU_MB -ErrorAction SilentlyContinue
-}
+if (-not (Test-Path Env:LARP_DSP_REVERB)) { $env:LARP_DSP_REVERB = '0' }
 
 if ($DebugDred) {
     $env:LARP_D3D12_DRED = '1'
     $env:LARP_D3D12_DEBUG = '1'
-} else {
-    Remove-Item Env:LARP_D3D12_DEBUG -ErrorAction SilentlyContinue
-    Remove-Item Env:LARP_D3D12_DRED -ErrorAction SilentlyContinue
-    Remove-Item Env:LARP_D3D12_GBV -ErrorAction SilentlyContinue
 }
 
 $argList = @('run', '--execute', '--console', $Console)

@@ -14,7 +14,7 @@ This repository (`cgz12345/larp-nomesh-patch`) is **100% AI-built** and designed
 | File (inside upstream LARP) | Role |
 | :--- | :--- |
 | `crates/larp-shader/src/emit/mesh_emu.rs` | Translates console `HwStage::Ms` to `cs_6_6` (explicit DXIL `WaveSize`, finite off-screen culling `(-2,-2,-2,1)`) + synthesized `unpack_vertex_shader` (`vs_6_6`). |
-| `crates/larp-gpu/src/mesh_emu.rs` | 64-slot HBM2/VRAM ring buffer, 3-phase batched compute dispatch, `PREP_FAST` UAV barrier, DRED command markers, `v100_mesh_emu_full_e2e_test`. |
+| `crates/larp-gpu/src/mesh_emu.rs` | 32–64-slot HBM2/VRAM ring buffer, 3-phase batched compute dispatch, `PREP_FAST` UAV barrier, DRED command markers, `v100_mesh_emu_full_e2e_test`. |
 | `crates/larp-gpu/src/draw.rs` | Emulated mesh dispatch, `LARP_SKIP_SHADOW_MESH=far\|keep=N\|1` cascade filtering, `LARP_SKIP_PIPELINES`. |
 | `crates/larp-gpu/src/ambient.rs` | Non-RT diffuse GI uses 80x45 probes plus depth-validated reprojected screen rays; legacy fallback and 160x90 reflection misses remain. Adaptive floor max 0.15, min 0.01; off on RT GPUs. |
 | `crates/larp-gpu/src/host.rs` & `sparse.rs` | Cross-queue `UpdateTileMappings` sync (D3D12 error `1047`), Windows AMD detection (`set_host_amd`). |
@@ -24,7 +24,7 @@ This repository (`cgz12345/larp-nomesh-patch`) is **100% AI-built** and designed
 ## 3. Critical Rules & Common Pitfalls
 
 1. **NEVER set `LARP_MESH_EMU_MB=128` on 6–8 GB GPUs**:
-   - `LARP_MESH_EMU_MB` is **per ring slot** (`RING = 64`). Unset = `8 MiB × 64 = 512 MiB` total. Setting `128` allocates `8,192 MiB` and causes immediate OOM!
+   - `LARP_MESH_EMU_MB` is **per ring slot** (32 on small budgets, up to 64). Unset = 256 or 512 MiB output. Runtime bounds the scratch pool against a quarter of the memory budget; use the default on 6–8 GB cards.
 2. **6 GB VRAM GPUs (RX 5600 XT, GTX 1060 6 GB)**:
    - Always pass `--stream-budget 3000` (e.g. via `Play-LARP-NoMesh.cmd` setup wizard or `-StreamBudget 3000`) to avoid infinite loading screens.
 3. **Never share game binaries or compiled pipeline caches**:

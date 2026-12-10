@@ -51,7 +51,7 @@ jobs:
           Copy-Item larp/target/release/larp.exe $stage
           Copy-Item larp/target/shader-replace $stage -Recurse
           Copy-Item previous/unpacked/D3D12, previous/unpacked/fidelityfx $stage -Recurse
-          Copy-Item examples/Play-LARP-NoMesh.cmd, examples/Launch-LARP-NoMesh.ps1, README.md, apply.ps1, larp/LICENSE, patches/larp-nomesh-compat.patch, patches/larp-nomesh-barycentrics-experimental.patch $stage
+          Copy-Item examples/Play-LARP-NoMesh.cmd, examples/Launch-LARP-NoMesh.ps1, README.md, apply.ps1, larp/LICENSE, patches/larp-nomesh-compat.patch, patches/larp-nomesh-barycentrics-experimental.patch, patches/larp-nomesh-fast-performance-experimental.patch, patches/larp-nomesh-barycentrics-stability-experimental.patch $stage
           Copy-Item docs $stage -Recurse
           $required = @('larp.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','D3D12/d3d12SDKLayers.dll','fidelityfx/amd_fidelityfx_loader_dx12.dll','fidelityfx/amd_fidelityfx_upscaler_dx12.dll','fidelityfx/amd_fidelityfx_framegeneration_dx12.dll','fidelityfx/amd-fidelityfx-license.md','shader-replace/no-ray','shader-replace/heap-2097152')
           foreach ($path in $required) {
