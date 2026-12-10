@@ -175,7 +175,6 @@ if ($DisplayMode) { $env:LARP_DISPLAY_MODE = $DisplayMode }
 $env:LARP_MESH_EMULATION = '1'
 $env:LARP_NO_BARYCENTRICS = '1'
 $env:LARP_ALLOW_NO_RT = '1'
-$env:LARP_MESH_EMU_BATCH = '1'
 $env:LARP_SKIP_SHADOW_MESH = $ShadowMode
 $env:LARP_PROMPTS = $Prompts
 $env:LARP_DSP_REVERB = '0'

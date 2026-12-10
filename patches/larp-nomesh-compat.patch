@@ -5895,10 +5895,10 @@ index 6c04ecd..4da3d90 100644
      /// named: its pages stay as shaders reach them.
 diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
 new file mode 100644
-index 0000000..5734078
+index 0000000..1aea69f
 --- /dev/null
 +++ b/crates/larp-gpu/src/mesh_emu.rs
-@@ -0,0 +1,2161 @@
+@@ -0,0 +1,2163 @@
 +﻿//! Runtime buffers and indirect-dispatch preparation for compute-emulated mesh
 +//! shaders (`larp_shader::emit::MeshEmu`).
 +//!
@@ -7167,6 +7167,8 @@ index 0000000..5734078
 +        compact_kb = compact_size >> 10,
 +        ring = RING,
 +        max_group_cap = MAX_GROUP_CAP,
++        batch = batch_enabled(),
++        batch_limit = batch_limit(),
 +        compact = compact_enabled(),
 +        out_va_range = format_args!("{out_va_min:#x}..{out_va_max:#x}"),
 +        "mesh emulation runtime buffers ready"

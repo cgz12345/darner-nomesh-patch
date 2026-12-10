@@ -2,14 +2,14 @@
 
 Baseline: v0.5.1. This is an experimental build, not a stable release or a confirmed GPU-hang fix.
 
-The game runtime now accepts an explicit LARP_HOST_MAX_WAVE override when the selected D3D12 adapter reports support for the requested wave size. It selects the translator's host-wave policy; shaders that require wider logical waves may still need emulation or their own declared wave size. It does not globally force the driver's physical wave size. The startup log reports the adapter minimum, maximum, effective translator policy and requested value. The shader cache and pipeline manifest already fingerprint the effective Wave32 policy.
+The game runtime now accepts an explicit LARP_HOST_MAX_WAVE override when the selected D3D12 adapter reports support for the requested wave size. It selects the translator's host-wave policy; shaders that require wider logical waves may still need emulation or their own declared wave size. It does not globally force the driver's physical wave size. The startup log reports the adapter minimum, maximum, effective translator policy and requested value. The shader cache and pipeline manifest already fingerprint the effective Wave32 policy. The launcher now preserves LARP_MESH_EMU_BATCH, and the mesh runtime initialization log reports the effective batch flag and limit.
 
 For RX 5700 XT reports #13, #19 and #21, use a clean copy of the test build and keep all settings unchanged between trials. Install Windows Graphics Tools if available. Keep frame generation off initially and do not change TDR settings.
 
 Run these commands separately in PowerShell, starting with default settings:
 
 ```powershell
-Remove-Item Env:LARP_HOST_MAX_WAVE,Env:LARP_MESH_EMU_BATCH,Env:LARP_MESH_EMU_BATCH_LIMIT -ErrorAction SilentlyContinue
+Remove-Item Env:LARP_HOST_MAX_WAVE,Env:LARP_MESH_EMU_BATCH,Env:LARP_MESH_EMU_BATCH_LIMIT,Env:LARP_ONE_QUEUE -ErrorAction SilentlyContinue
 .\Launch-LARP-NoMesh.ps1 -DebugDred
 ```
 
@@ -37,4 +37,12 @@ $env:LARP_MESH_EMU_BATCH_LIMIT = '8'
 Remove-Item Env:LARP_MESH_EMU_BATCH_LIMIT
 ```
 
-Report the effective wave line, first-scene survival time, latest DRED breadcrumbs and debug-layer errors, frame rate and whether ownership warnings remain. Keep these switches diagnostic only until A/B results support a narrowly scoped default fix. Do not mix binaries or shader replacements from different builds.
+If still hanging, test the existing single-queue path alone:
+
+```powershell
+$env:LARP_ONE_QUEUE = '1'
+.\Launch-LARP-NoMesh.ps1 -DebugDred
+Remove-Item Env:LARP_ONE_QUEUE
+```
+
+Report the effective wave and batch lines, first-scene survival time, latest DRED breadcrumbs and debug-layer errors, frame rate and whether ownership warnings remain. Keep these switches diagnostic only until A/B results support a narrowly scoped default fix. Do not mix binaries or shader replacements from different builds.

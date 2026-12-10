@@ -1266,6 +1266,8 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         compact_kb = compact_size >> 10,
         ring = RING,
         max_group_cap = MAX_GROUP_CAP,
+        batch = batch_enabled(),
+        batch_limit = batch_limit(),
         compact = compact_enabled(),
         out_va_range = format_args!("{out_va_min:#x}..{out_va_max:#x}"),
         "mesh emulation runtime buffers ready"
