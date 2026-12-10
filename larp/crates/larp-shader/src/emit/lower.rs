@@ -2429,6 +2429,38 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static PS_KEEP_WATERFALL_DEFAULT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_PS_KEEP_WATERFALL: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub fn set_ps_keep_waterfall_default(on: bool) {
+    PS_KEEP_WATERFALL_DEFAULT.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn ps_keep_waterfall_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_PS_KEEP_WATERFALL.get() {
+        return v;
+    }
+    ps_keep_waterfall_for(
+        PS_KEEP_WATERFALL_DEFAULT.load(std::sync::atomic::Ordering::Relaxed),
+        std::env::var("LARP_PS_KEEP_WATERFALL").ok().as_deref(),
+    )
+}
+
+pub(super) fn ps_keep_waterfall_for(default: bool, override_val: Option<&str>) -> bool {
+    match override_val.map(str::trim) {
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true") => true,
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false") => false,
+        _ => default,
+    }
+}
+
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
 /// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
 /// GPUs read their rows as before.

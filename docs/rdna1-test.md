@@ -2,6 +2,8 @@
 
 Baseline: v0.5.1. This is an experimental build, not a stable release or a confirmed GPU-hang fix.
 
+The test build incorporates the Windows RDNA1 pixel-shader waterfall workaround from [upstream PR #5437](https://github.com/larpcity/larp/pull/5437), authored by Imontlaji. The upstream [DRED report](https://github.com/larpcity/larp/issues/417#issuecomment-7564033267) includes exactly the mesh/pixel pair `0a2ea81ca59d6510` / `19acd330dacc8f32` seen in our #23. Two upstream RX 5700 XT Windows systems reported 36 and 80 minutes without a hang with the workaround and their other patches. This build ports the core translator changes, not the other fork's renderer. It enables `LARP_PS_KEEP_WATERFALL` by default only for native Windows AMD adapters without hardware barycentrics. The startup log reports the default and effective policy. The shader and pipeline keys fingerprint it; allow the cache to rebuild. Residual non-uniform texture/sampler handles are scalarized as a safety net (raw buffers are unaffected); visual validation at material boundaries remains necessary.
+
 The game runtime now accepts an explicit LARP_HOST_MAX_WAVE override when the selected D3D12 adapter reports support for the requested wave size. It selects the translator's host-wave policy; shaders that require wider logical waves may still need emulation or their own declared wave size. It does not globally force the driver's physical wave size. The startup log reports the adapter minimum, maximum, effective translator policy and requested value. The shader cache and pipeline manifest already fingerprint the effective Wave32 policy. The launcher now preserves LARP_MESH_EMU_BATCH, and the mesh runtime initialization log reports the effective batch flag and limit.
 
 For RX 5700 XT reports #13, #19 and #21, use a clean copy of the test build and keep all settings unchanged between trials. Install Windows Graphics Tools if available. Keep frame generation off initially and do not change TDR settings.
@@ -9,9 +11,19 @@ For RX 5700 XT reports #13, #19 and #21, use a clean copy of the test build and 
 Run these commands separately in PowerShell, starting with default settings:
 
 ```powershell
-Remove-Item Env:LARP_HOST_MAX_WAVE,Env:LARP_MESH_EMU_BATCH,Env:LARP_MESH_EMU_BATCH_LIMIT,Env:LARP_ONE_QUEUE,Env:LARP_MAX_INFLIGHT_LISTS -ErrorAction SilentlyContinue
+Remove-Item Env:LARP_HOST_MAX_WAVE,Env:LARP_MESH_EMU_BATCH,Env:LARP_MESH_EMU_BATCH_LIMIT,Env:LARP_ONE_QUEUE,Env:LARP_MAX_INFLIGHT_LISTS,Env:LARP_PS_KEEP_WATERFALL -ErrorAction SilentlyContinue
 .\Launch-LARP-NoMesh.ps1 -DebugDred
 ```
+
+The first test should use the new default waterfall policy. If it survives the previously failing scene for several minutes, repeat under the same conditions with the old policy for comparison:
+
+```powershell
+$env:LARP_PS_KEEP_WATERFALL = '0'
+.\Launch-LARP-NoMesh.ps1 -DebugDred
+Remove-Item Env:LARP_PS_KEEP_WATERFALL
+```
+
+If the default still hangs, continue the following independent tests with the default waterfall policy.
 
 Then Wave32 translation only:
 

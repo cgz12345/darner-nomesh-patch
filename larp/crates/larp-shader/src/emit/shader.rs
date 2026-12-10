@@ -837,7 +837,13 @@ impl Shader {
         // handle load scalar and prevents out-of-bounds view-heap page faults.
         // Limited to pixel shaders so compute shaders keep per-lane values intact
         // (iceboerg00/larp-amd `5d7f95f`).
-        let index = if first_lane
+        let is_raw_buffer = !sampler && (props.0 & 0xFF) == 11;
+        let forced_uniform = super::lower::ps_keep_waterfall_enabled()
+            && self.pixel
+            && nonuniform
+            && !is_raw_buffer;
+        let nonuniform = nonuniform && !forced_uniform;
+        let index = if (first_lane || forced_uniform)
             && (self.pixel || self.emu_uav.is_some())
             && !nonuniform
             && !matches!(index, V::Const(_))
@@ -1555,6 +1561,69 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn ps_keep_waterfall_override_table() {
+        use super::super::lower::ps_keep_waterfall_for;
+        assert!(!ps_keep_waterfall_for(false, None));
+        assert!(ps_keep_waterfall_for(true, None));
+        assert!(ps_keep_waterfall_for(false, Some("1")));
+        assert!(ps_keep_waterfall_for(false, Some(" on ")));
+        assert!(ps_keep_waterfall_for(false, Some("TRUE")));
+        assert!(!ps_keep_waterfall_for(true, Some("0")));
+        assert!(!ps_keep_waterfall_for(true, Some("off")));
+        assert!(!ps_keep_waterfall_for(true, Some("false")));
+        assert!(ps_keep_waterfall_for(true, Some("invalid")));
+    }
+
+    #[test]
+    fn ps_keep_waterfall_safety_net_targets_pixel_non_raw_handles_only() {
+        use super::super::lower::TEST_PS_KEEP_WATERFALL;
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_PS_KEEP_WATERFALL.set(None);
+            }
+        }
+        let _reset = Reset;
+
+        let run_case = |enabled: bool, pixel: bool, sampler: bool, props: (u32, u32)| {
+            TEST_PS_KEEP_WATERFALL.set(Some(enabled));
+            HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+            let mut s = Shader::new(pixel);
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let i32t = s.t.i32;
+            let dyn_idx = s.op(b, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+            let (_, ops) = recording(|| {
+                s.heap_handle(b, dyn_idx, sampler, true, props);
+            });
+            let handles = HEAP_HANDLES.with(|h| h.take());
+            (handles, ops, s.flags)
+        };
+
+        let (handles, ops, flags) = run_case(true, true, false, (2, 0));
+        assert_eq!(handles, vec![(false, false)]);
+        assert!(ops.iter().any(|op| op == "waveReadLaneFirst.i32"), "{ops:?}");
+        assert_ne!(flags & flags::WAVE_OPS, 0);
+
+        let (handles, ops, _) = run_case(true, true, true, (14, 0));
+        assert_eq!(handles, vec![(true, false)]);
+        assert!(ops.iter().any(|op| op == "waveReadLaneFirst.i32"), "{ops:?}");
+
+        let (handles, ops, flags) = run_case(true, true, false, (11, 0));
+        assert_eq!(handles, vec![(false, true)]);
+        assert!(!ops.iter().any(|op| op == "waveReadLaneFirst.i32"), "{ops:?}");
+        assert_eq!(flags & flags::WAVE_OPS, 0);
+
+        let (handles, ops, _) = run_case(true, false, false, (2, 0));
+        assert_eq!(handles, vec![(false, true)]);
+        assert!(!ops.iter().any(|op| op == "waveReadLaneFirst.i32"), "{ops:?}");
+
+        let (handles, ops, _) = run_case(false, true, false, (2, 0));
+        assert_eq!(handles, vec![(false, true)]);
+        assert!(!ops.iter().any(|op| op == "waveReadLaneFirst.i32"), "{ops:?}");
     }
 
     /// Pure decision table for `LARP_HEAP_FIRST_LANE`: on by default on Windows

@@ -3310,6 +3310,14 @@ fn create() -> windows::core::Result<Host> {
         }
         let is_amd = vendor_id == Some(0x1002);
         larp_shader::emit::set_host_amd(is_amd);
+        let ps_keep_waterfall_default =
+            is_amd && !on_wine() && barycentrics_supported(&device) == Some(false);
+        larp_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);
+        tracing::info!(
+            default = ps_keep_waterfall_default,
+            effective = larp_shader::emit::ps_keep_waterfall_enabled(),
+            "shader translation: pixel waterfall policy (LARP_PS_KEEP_WATERFALL)"
+        );
         if is_amd {
             tracing::info!(
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
