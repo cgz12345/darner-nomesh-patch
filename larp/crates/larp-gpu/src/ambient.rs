@@ -475,6 +475,10 @@ float3 seen(int2 p, float2 size) {
 }
 
 
+bool finite1(float v) { return (asuint(v) & 0x7f800000u) != 0x7f800000u; }
+bool finite3(float3 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
+bool finite4(float4 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
+
 float camera_z(float d, float n, float f) {
     return min(n * f / max(n + saturate(d) * (f - n), 1e-6), 1000.0);
 }
@@ -483,7 +487,7 @@ float3 camera_seen(int2 p) {
     float2 size = float2(width, height);
     p = clamp(p, int2(0, 0), int2(size) - 1);
     float d = depth.Load(int3(p, 0));
-    if (isnan(d) || isinf(d) || d < 0.0 || d > 1.0) return float3(0.0, 0.0, 1000.0);
+    if (!finite1(d) || d < 0.0 || d > 1.0) return float3(0.0, 0.0, 1000.0);
     float z = camera_z(d, camera_near, camera_far);
     float2 uv = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(uv.x * camera_tan * camera_aspect * z, -uv.y * camera_tan * z, z);
@@ -578,17 +582,17 @@ float4 trace_hit(float3 origin, float3 ray, float first,
             float3 world = camera_at.xyz + surface.x * camera_right.xyz +
                            surface.y * camera_up.xyz + surface.z * camera_forward.xyz - old_at;
             float3 old = float3(dot(world, old_right), dot(world, old_up), dot(world, old_forward));
-            if (old.z <= 0.01 || any(isnan(old)) || any(isinf(old))) return 0;
+            if (old.z <= 0.01 || !finite3(old)) return 0;
             float2 old_uv = float2(old.x / (old.z * old_projection.x * old_projection.y),
                                   -old.y / (old.z * old_projection.x)) * 0.5 + 0.5;
             if (any(old_uv < 0.0) || any(old_uv >= 1.0)) return 0;
             uint2 old_texel = min(uint2(old_uv * float2(HX, HY)), uint2(HX-1, HY-1));
             float old_z = cells[HIST_DEPTH + old_texel.y * HX + old_texel.x].x;
-            if (isnan(old_z) || isinf(old_z) || old_z <= 0 || old_z >= 1000 ||
+            if (!finite1(old_z) || old_z <= 0 || old_z >= 1000 ||
                 abs(old_z - old.z) >= 0.05 + 0.035 * old.z) return 0;
             uint2 cell = min(uint2(old_uv * float2(CX, CY)), uint2(CX-1, CY-1));
             float3 rgb = cells[cell.y * CX + cell.x].rgb;
-            if (any(isnan(rgb)) || any(isinf(rgb))) return 0;
+            if (!finite3(rgb)) return 0;
             return float4(max(rgb, 0.0), 1.0);
         }
         if (gap > thickness) break;
@@ -609,12 +613,12 @@ void trace_diffuse(uint3 id : SV_DispatchThreadID) {
     }
     int2 p = int2((float2(id.xy) + 0.5) / float2(TX, TY) * float2(width, height));
     float3 c = camera_seen(p);
-    if (c.z >= 400.0 || any(isnan(c)) || any(isinf(c))) {
+    if (c.z >= 400.0 || !finite3(c)) {
         cells[at] = 0;
         return;
     }
     float3 n = camera_normal(p, c);
-    if (any(isnan(n)) || any(isinf(n))) {
+    if (!finite3(n)) {
         cells[at] = 0;
         return;
     }
@@ -950,15 +954,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
         if (hybrid != 0 && all(grid == uint2(TX, TY))) traced += w * cells[TRACE + q.y * TX + q.x];
         sum += w;
     }
-    float3 all = float3(sr.w, sg.w, sb.w) / sum;
-    found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
-    found = clamp(found, 0.2 * all, 2.5 * all);
+    float3 total_light = float3(sr.w, sg.w, sb.w) / sum;
+    found = total_light + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    found = clamp(found, 0.2 * total_light, 2.5 * total_light);
     float3 room = cells[CELLS].rgb;
     room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
     found = lerp(found, room, MEAN_SHARE) * level * open;
     if (hybrid != 0 && all(grid == uint2(TX, TY))) {
         traced /= max(sum, 1e-6);
-        if (!any(isnan(traced)) && !any(isinf(traced))) {
+        if (finite4(traced)) {
             float confidence = saturate(traced.w);
             found = found * (1.0 - 0.5 * confidence) + 0.5 * max(traced.rgb, 0.0);
         }
