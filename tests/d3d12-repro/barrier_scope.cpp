@@ -22,7 +22,7 @@ static void check(HRESULT hr, const char* operation) {
     }
 }
 
-static bool run(const char* name, bool separate, bool fixed) {
+static bool run(const char* name, bool separate, bool fixed, bool widen_only = false, bool before = false, bool common = false, bool same_list = false) {
     ComPtr<IDXGIFactory4> factory;
     check(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2");
     ComPtr<IDXGIAdapter> warp;
@@ -117,14 +117,26 @@ static bool run(const char* name, bool separate, bool fixed) {
     barrier.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
     barrier.AccessAfter = fixed ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_NO_ACCESS;
     barrier.LayoutBefore = barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_DEST;
+    if (widen_only || common) {
+        barrier.SyncAfter = D3D12_BARRIER_SYNC_ALL;
+        barrier.AccessAfter = common ? D3D12_BARRIER_ACCESS_COMMON : D3D12_BARRIER_ACCESS_NO_ACCESS;
+    }
+    if (before) {
+        barrier.SyncBefore = (widen_only || common) ? D3D12_BARRIER_SYNC_ALL : D3D12_BARRIER_SYNC_NONE;
+        barrier.AccessBefore = common ? D3D12_BARRIER_ACCESS_COMMON : D3D12_BARRIER_ACCESS_NO_ACCESS;
+        barrier.SyncAfter = D3D12_BARRIER_SYNC_COPY;
+        barrier.AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST;
+    }
     barrier.pResource = texture.Get();
     barrier.Subresources.IndexOrFirstMipLevel = 0xffffffffu;
     D3D12_BARRIER_GROUP group{};
     group.Type = D3D12_BARRIER_TYPE_TEXTURE;
     group.NumBarriers = 1;
     group.pTextureBarriers = &barrier;
-    lists[0]->Barrier(1, &group);
-    lists[1]->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    auto* barrier_list = before && !same_list ? lists[1].Get() : lists[0].Get();
+    barrier_list->Barrier(1, &group);
+    auto* copy_list = same_list ? lists[0].Get() : lists[1].Get();
+    copy_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
     for (auto& list : lists) check(list->Close(), "Close command list");
 
     ID3D12CommandList* submit[] = {lists[0].Get(), lists[1].Get()};
@@ -144,8 +156,8 @@ static bool run(const char* name, bool separate, bool fixed) {
         HRESULT result = fence->SetEventOnCompletion(1, event);
         DWORD wait = SUCCEEDED(result) ? WaitForSingleObject(event, 10000) : WAIT_FAILED;
         CloseHandle(event);
-        if (wait != WAIT_OBJECT_0 && (separate || fixed)) throw std::runtime_error("GPU fence timeout");
-    } else if (separate || fixed) {
+        if (wait != WAIT_OBJECT_0 && (separate || fixed || widen_only || common)) throw std::runtime_error("GPU fence timeout");
+    } else if (separate || fixed || widen_only || common) {
         check(signal, "Signal");
     }
 
@@ -162,10 +174,10 @@ static bool run(const char* name, bool separate, bool fixed) {
             ++errors;
             std::string description(message->pDescription);
             if (description.find("SYNC_NONE") != std::string::npos &&
-                description.find("SyncAfter") != std::string::npos) matching = true;
+                description.find(before ? "SyncBefore" : "SyncAfter") != std::string::npos) matching = true;
         }
     }
-    bool expected = separate || fixed ? errors == 0 : matching && errors == 1;
+    bool expected = separate || fixed || widen_only || common ? errors == 0 : matching && errors == 1;
     std::printf("[%s] errors=%u matching=%d result=%s\n", name, errors, matching, expected ? "PASS" : "FAIL");
     return expected;
 }
@@ -180,6 +192,12 @@ int main(int argc, char** argv) {
         if (mode == "grouped") return run("grouped-invalid", false, false) ? 0 : 1;
         if (mode == "separate") return run("separate-valid", true, false) ? 0 : 1;
         if (mode == "fixed") return run("grouped-fixed", false, true) ? 0 : 1;
+        if (mode == "widen-only") return run("widen-only", false, false, true) ? 0 : 1;
+        if (mode == "common") return run("common", false, false, false, false, true) ? 0 : 1;
+        if (mode == "before") return run("before-invalid", false, false, false, true) ? 0 : 1;
+        if (mode == "before-widen") return run("before-widen", false, false, true, true) ? 0 : 1;
+        if (mode == "before-common") return run("before-common", false, false, false, true, true) ? 0 : 1;
+        if (mode == "same-list-common") return run("same-list-common", false, false, false, false, true, true) ? 0 : 1;
         throw std::runtime_error("invalid mode");
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "%s\n", ex.what());
