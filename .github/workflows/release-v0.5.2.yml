@@ -1,0 +1,77 @@
+name: Publish v0.5.2 prerelease
+on:
+  push:
+    branches: [test]
+    paths:
+      - '.github/workflows/release-v0.5.2.yml'
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: release-v0.5.2
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: v0.5.2
+      BUILD_SHA: 92b1053a522129132934a6c330c94358a4228f0f
+      BUILD_RUN: '48507323417'
+      REGRESSION_RUN: '48507323399'
+    steps:
+      - name: Wait for the exact test commit and verify successful checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          for run in "$REGRESSION_RUN" "$BUILD_RUN"; do
+            for attempt in $(seq 1 450); do
+              read -r sha status conclusion < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.head_sha,.status,(.conclusion // "pending")] | @tsv')
+              test "$sha" = "$BUILD_SHA"
+              if test "$status" = completed; then
+                test "$conclusion" = success
+                break
+              fi
+              if test "$attempt" = 450; then exit 1; fi
+              sleep 5
+            done
+          done
+      - name: Download and verify Windows package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p incoming dist
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name larp-nomesh-test-win64 --dir incoming
+          (cd incoming && sha256sum -c SHA256SUMS.txt)
+          unzip -t incoming/larp-nomesh-test-win64.zip
+          cp incoming/larp-nomesh-test-win64.zip "dist/larp-nomesh-$RELEASE_TAG-win64.zip"
+          (cd dist && sha256sum "larp-nomesh-$RELEASE_TAG-win64.zip" > SHA256SUMS.txt)
+      - name: Create prerelease with checked assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'EOF'
+          ## Experimental RDNA1 stability build — v0.5.2
+
+          This prerelease is built from the test branch at commit `92b1053`. v0.5.1 remains the stable release.
+
+          - Ports the Windows AMD RDNA1 pixel-shader waterfall workaround from [upstream PR #5437](https://github.com/larpcity/larp/pull/5437) by Imontlaji. The [upstream DRED investigation](https://github.com/larpcity/larp/issues/417#issuecomment-7564033267) identified the exact mesh/pixel shader pair observed in our #23.
+          - Enables the workaround by default only on native Windows AMD adapters without native barycentrics. Shader and pipeline caches distinguish the effective policy.
+          - Keeps independent Wave32, mesh batching, and in-flight command-list experiments for diagnosis.
+          - Includes the previous v0.5.1 diagnostics and compatibility fixes.
+
+          The upstream workaround was reported to survive 36 and 80 minutes on two RX 5700 XT systems in another experimental build. Our port still needs physical RDNA1 validation; this is not a confirmed fix. Automated D3D12 regression checks and Windows packaging completed successfully.
+
+          ### Testing
+
+          Extract the matching ZIP into a clean directory, allow shader caches to rebuild, and begin with default settings and frame generation off. Use `Launch-LARP-NoMesh.ps1 -DebugDred` and report the exact scene, survival time, driver version, logs, and any new rendering artifacts. See `docs/rdna1-test.md` for controlled A/B instructions. Do not mix binaries or replacement shaders from previous releases.
+          EOF
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to overwrite."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$BUILD_SHA" --title "v0.5.2 — RDNA1 experimental prerelease" --notes-file release-notes.md --prerelease --latest=false "dist/larp-nomesh-$RELEASE_TAG-win64.zip" dist/SHA256SUMS.txt
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease,isDraft,tagName,assets,url
