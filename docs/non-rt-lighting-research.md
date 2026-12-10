@@ -75,3 +75,21 @@ The updated CPU fixture uses the same dithered, depth-aware four-probe sampling 
 The motion error improves 2.60% on average; one alley case remains about 1.19% worse, so this is not a universal physical correction. Transforming all of the fallback gather's source positions into the current camera was tested separately and rejected for production because it regressed the narrow-alley case by about 6.6% despite better mean error. The fallback can therefore still exhibit some screen-space leakage. Dynamic-object reprojection is limited to depth validation, not a full motion-vector field.
 
 The production Windows tests now include the history camera validation, compilation of all actual ambient shaders, and a WARP test that extracts and dispatches the actual snapshot/link/gather/trace/raise source with a stepped depth image. The WARP test checks linked depth, probe-grid readiness, nonzero valid traced hits, radiance/confidence bounds, a nonblack diffuse output, stale-frame invalidation and debug-layer errors. These new GPU tests are wired into CI but have not been executed on this Linux research machine. The CPU unit tests, synthetic cases and clean upstream patch application were executed locally. The exact game-side shader ordering, camera record availability, actual GPU performance, and handset daylight behavior remain to be verified on Windows hardware.
+
+### Independent reflection-miss audit
+
+Run `python tools/lighting-reflection-fixture.py` to compare the production-style directional moment estimate (160x90 probing, default 0.75 strength and 0.45 mean hold) against exact mirror-ray intersections of independent synthetic geometry. Only ideal screen-space misses are evaluated: hits outside the camera, occluded by its depth buffer, or on the sky. The model reconstructs normals from depth; it does not simulate the title's actual reflection ray masks, roughness, exposure or HDR output. The uniform comparator uses 0.75 times the scene mean, while the zero comparator provides no added radiance.
+
+| Scene | Screen-visible fraction | Directional RMSE | Uniform RMSE | Zero RMSE |
+| --- | ---: | ---: | ---: | ---: |
+| Warm room | 71.8% | 0.41384 | 0.43649 | 0.45610 |
+| Occluded lamp | 67.7% | 0.10400 | 0.10609 | 0.10731 |
+| Dark room | 71.8% | 0.00018 | 0.00019 | 0.00020 |
+| Day outdoors | 25.8% | 0.33282 | 0.31266 | 0.46487 |
+| Cool room | 71.8% | 0.85109 | 0.89583 | 0.92456 |
+| Night outdoors | 25.9% | 0.00515 | 0.00457 | 0.00778 |
+| Alley | 57.9% | 0.49470 | 0.48723 | 0.56172 |
+| Violet partitioned room | 77.0% | 0.07046 | 0.05740 | 0.04332 |
+| Black room | 71.8% | 0 | 0 | 0 |
+
+The direction estimate helps several rooms, but neither it nor the uniform estimate is consistently better than zero in the partitioned holdout. The reflection fallback therefore remains unchanged. Missing off-screen content cannot in general be restored by a screen-space algorithm; world-space geometry and material data would be needed for a reliable approximation.
