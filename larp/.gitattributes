@@ -2,3 +2,5 @@
 # Keep cache keys stable across Git checkout settings.
 crates/larp-shader/src/**/*.rs text eol=lf
 crates/larp-gpu/src/shader_cache.rs text eol=lf
+# FidelityFX sources are patched as CRLF (crates/larp-gpu/build.rs): byte for byte.
+patches/*.patch -text

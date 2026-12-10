@@ -463,6 +463,9 @@ impl HostHeap {
             let end = title_end(size);
             if count > end {
                 tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
+                tracing::warn!(count, end, missing = count - end, host_slots = size,
+                    "descriptor capacity is insufficient: title textures (including UI) may read null; this is separate from shader heap memory");
+
             }
             let fitted = count.min(end);
             match make(size) {

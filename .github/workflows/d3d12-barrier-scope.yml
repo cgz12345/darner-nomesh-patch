@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - test
+      - fsr-fg-fixes
     paths:
       - tests/d3d12-repro/**
       - tests/nomesh-switch-matrix.ps1
@@ -18,6 +19,7 @@ on:
       - patches/larp-nomesh-barycentrics-experimental.patch
       - patches/larp-nomesh-fast-performance-experimental.patch
       - patches/larp-nomesh-barycentrics-stability-experimental.patch
+      - patches/larp-nomesh-fsr-fg-experimental.patch
   workflow_dispatch:
 permissions:
   contents: read
@@ -175,11 +177,19 @@ jobs:
       - name: Launcher defaults and explicit switch regression
         shell: pwsh
         run: .\tests\nomesh-switch-matrix.ps1
+      - name: Fetch pinned FidelityFX shader sources
+        working-directory: larp
+        shell: pwsh
+        run: .\tools\fetch-ffx.ps1
       - name: Production barrier unit tests
         working-directory: larp
         shell: pwsh
         run: |
           cargo test --locked -p larp-gpu --lib 'barriers::'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --test build_patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'fgcar::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'fsr::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -232,7 +242,8 @@ jobs:
           $patches = @(
             'patches/larp-nomesh-barycentrics-experimental.patch',
             'patches/larp-nomesh-fast-performance-experimental.patch',
-            'patches/larp-nomesh-barycentrics-stability-experimental.patch'
+            'patches/larp-nomesh-barycentrics-stability-experimental.patch',
+            'patches/larp-nomesh-fsr-fg-experimental.patch'
           )
           foreach ($patch in $patches) {
             git -C upstream apply --check "../$patch"
