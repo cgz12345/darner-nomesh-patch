@@ -206,23 +206,32 @@ enum Left {
 #[cfg(feature = "diagnostics")]
 const LEFTS: usize = 3;
 
-fn mirror_mode_for(value: Option<&str>) -> u8 {
+static HOST_MIRROR_DEFAULT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn set_host_mirror_default(enabled: bool) {
+    HOST_MIRROR_DEFAULT.store(enabled, std::sync::atomic::Ordering::Release);
+}
+
+fn mirror_mode_for(value: Option<&str>, host_default: bool) -> u8 {
     match value.map(str::trim) {
+        Some("0") => 0,
         Some("1") => 1,
         Some("all") => 2,
-        _ => 0,
+        _ => u8::from(host_default),
     }
 }
 
 fn mirror_mode() -> u8 {
-    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = mirror_mode_for(std::env::var("LARP_WCHEAP_MIRROR").ok().as_deref());
-        if mode != 0 {
-            tracing::warn!(mode, "write-combined heap: experimental mirrored-buffer fallback active");
-        }
-        mode
-    })
+    static MODE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let mode = mirror_mode_for(
+        MODE.get_or_init(|| std::env::var("LARP_WCHEAP_MIRROR").ok()).as_deref(),
+        HOST_MIRROR_DEFAULT.load(std::sync::atomic::Ordering::Acquire),
+    );
+    if mode != 0 && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(mode, "write-combined heap: mirrored-buffer fallback active (readback buffers preserved in mode 1)");
+    }
+    mode
 }
 
 /// The layer registers a buffer resource over `[start, start + len)`
@@ -1592,10 +1601,11 @@ mod mirror_mode_tests {
 
     #[test]
     fn write_combined_heap_mirror_modes_are_explicit() {
-        assert_eq!(mirror_mode_for(None), 0);
-        assert_eq!(mirror_mode_for(Some("0")), 0);
-        assert_eq!(mirror_mode_for(Some("1")), 1);
-        assert_eq!(mirror_mode_for(Some(" all ")), 2);
-        assert_eq!(mirror_mode_for(Some("invalid")), 0);
+        assert_eq!(mirror_mode_for(None, false), 0);
+        assert_eq!(mirror_mode_for(None, true), 1);
+        assert_eq!(mirror_mode_for(Some("0"), true), 0);
+        assert_eq!(mirror_mode_for(Some("1"), false), 1);
+        assert_eq!(mirror_mode_for(Some(" all "), false), 2);
+        assert_eq!(mirror_mode_for(Some("invalid"), false), 0);
     }
 }

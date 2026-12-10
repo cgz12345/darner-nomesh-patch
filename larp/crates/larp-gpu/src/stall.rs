@@ -280,6 +280,8 @@ pub(crate) fn start() {
             // Said at the time, and once more at three times it (what
             // moved between the two tells a slow wait from a stuck one).
             let mut said = 0;
+            let mut removed_reported = false;
+            let mut last_device_poll = 0;
             loop {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 COARSE.store(now_ms(), Relaxed);
@@ -287,13 +289,21 @@ pub(crate) fn start() {
                 let now = crate::frame::current();
                 if now != frame {
                     (frame, since, said) = (now, std::time::Instant::now(), 0);
+                    removed_reported = false;
+                    last_device_poll = 0;
                     continue;
                 }
                 let s = since.elapsed().as_secs();
+                if crate::host::dred_on() && !removed_reported && s >= 5 && s > last_device_poll {
+                    last_device_poll = s;
+                    removed_reported = crate::host::poll_stalled_device_removal();
+                }
                 if (said == 0 && s >= after_s()) || (said == 1 && s >= 3 * after_s()) {
                     said += 1;
                     say(&format!("no frame begun for {s} s (frame {frame})"));
-                    if said == 2 {
+                    if said == 1 && crate::host::dred_on() {
+                        stacks("DRED enabled: capture before title watchdog");
+                    } else if said == 2 {
                         stacks("still no frame");
                     }
                 }
