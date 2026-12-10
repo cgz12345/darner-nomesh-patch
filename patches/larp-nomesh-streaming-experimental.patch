@@ -1,5 +1,5 @@
 diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
-index 00b94b0..de26078 100644
+index 00b94b0..d5af316 100644
 --- a/apps/larp/src/hooks.rs
 +++ b/apps/larp/src/hooks.rs
 @@ -1152,6 +1152,7 @@ pub fn stream_pager(blake3_hex: &str, base: usize, budget: Option<u64>) -> Resul
@@ -10,6 +10,15 @@ index 00b94b0..de26078 100644
          },
          larp_hle::modules::dstorage::destination_in_flight,
          budget,
+@@ -2207,7 +2208,7 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
+         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+     };
+     let band = 3u32.saturating_sub(i as u32);
+-    band.saturating_sub(larp_hle::cardmem::texture_drop())
++    band.saturating_sub(larp_hle::cardmem::band_drop(band))
+ }
+ 
+ /// Replaces the title's band choice of streamed textures in the image at
 diff --git a/crates/larp-game/src/hooks.rs b/crates/larp-game/src/hooks.rs
 index 2a706e9..557e46d 100644
 --- a/crates/larp-game/src/hooks.rs
@@ -40,7 +49,7 @@ index 2a706e9..557e46d 100644
          prereserved_size: 0x71B_F980,
          window_a: 0x9E1_DAC0,
 diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
-index 2b8db2c..cc30ef4 100644
+index 2b8db2c..8e6afb6 100644
 --- a/crates/larp-gpu/src/cardmem.rs
 +++ b/crates/larp-gpu/src/cardmem.rs
 @@ -149,6 +149,53 @@ struct Look {
@@ -105,7 +114,161 @@ index 2b8db2c..cc30ef4 100644
      PLACED_SINCE.store(0, Relaxed);
      (l.frame, l.at) = (frame, Some(Instant::now()));
      add(LOOKS, 1);
-@@ -367,7 +415,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+@@ -216,6 +264,153 @@ pub fn texture_drop() -> u32 {
+     TEXTURE_DROP.load(Relaxed) as u32
+ }
+ 
++fn small_streaming_card(physical: u64) -> bool {
++    physical > 0 && physical < (10 << 30)
++}
++
++pub(crate) fn pressure_enabled() -> bool {
++    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    let Some(host) = crate::host::host_if_initialized() else { return false };
++    *SMALL.get_or_init(|| small_streaming_card(host.adapter_memory()))
++        && crate::perf_flags::env_bool(&ON, "LARP_STREAM_PRESSURE", "adaptive streaming pressure")
++}
++
++#[cfg(test)]
++#[test]
++fn pressure_only_default_on_for_known_small_cards() {
++    for gib in [4, 6, 8] {
++        assert!(small_streaming_card(gib << 30));
++    }
++    for gib in [0, 10, 12, 16, 24] {
++        assert!(!small_streaming_card(gib << 30));
++    }
++}
++
++pub fn band_drop(band: u32) -> u32 {
++    texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
++}
++
++pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
++    let far = band <= 1;
++    match level {
++        0 => 0,
++        1 => u32::from(far),
++        2 => u32::from(band <= 2),
++        3 => 1 + u32::from(far),
++        _ => MOST_TEXTURE_DROP,
++    }
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub(crate) struct Pressure {
++    pub(crate) level: u32,
++    hot: u32,
++    calm: u32,
++    bounces: u32,
++    since_lower: u32,
++}
++
++#[derive(Debug, Clone, Copy)]
++pub(crate) struct Sample {
++    pub(crate) refused: u64,
++    pub(crate) pool_milli: u64,
++    pub(crate) card_over: bool,
++}
++
++pub(crate) const MOST_PRESSURE: u32 = 4;
++const CARD_OVER_MOST: u32 = 2;
++const RAISE_FRAMES: u32 = 8;
++const LOWER_FRAMES: u32 = 450;
++const BOUNCE_FRAMES: u32 = 300;
++const MOST_BOUNCES: u32 = 3;
++
++impl Default for Pressure {
++    fn default() -> Self {
++        Self::NEW
++    }
++}
++
++impl Pressure {
++    const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
++    pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
++        self.since_lower = self.since_lower.saturating_add(1);
++        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
++        let pressed = s.refused > 0 || card_pressed;
++        if pressed {
++            self.calm = 0;
++            self.hot = self.hot.saturating_add(1);
++            if self.hot >= RAISE_FRAMES && self.level < MOST_PRESSURE {
++                self.hot = 0;
++                if self.since_lower <= BOUNCE_FRAMES {
++                    self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
++                }
++                self.level += 1;
++                return Some(self.level);
++            }
++            return None;
++        }
++        self.hot = 0;
++        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
++            self.calm = 0;
++            return None;
++        }
++        self.calm = self.calm.saturating_add(1);
++        if self.level > 0 && self.calm >= LOWER_FRAMES << self.bounces {
++            self.calm = 0;
++            self.level -= 1;
++            self.since_lower = 0;
++            if self.level == 0 {
++                self.bounces = self.bounces.saturating_sub(1);
++            }
++            return Some(self.level);
++        }
++        None
++    }
++}
++
++static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
++static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
++static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
++pub(crate) fn pressure_tick(frame: u64) {
++    if !pressure_enabled() || !TEXTURE_DROP_PLACED.load(Relaxed) {
++        return;
++    }
++    let last = PRESSURE_FRAME.load(Relaxed);
++    if (last != u64::MAX && last >= frame) || PRESSURE_FRAME.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
++    let card_over = figures().is_some_and(|f| f.used > f.target());
++    let Ok(mut g) = PRESSURE.try_lock() else { return };
++    let (p, seen) = &mut *g;
++    let refused = refused_total.saturating_sub(*seen);
++    *seen = refused_total;
++    let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
++    if frame % 600 == 0 {
++        tracing::debug!(
++            level = p.level,
++            pool_mb = used >> 20,
++            budget_mb = budget >> 20,
++            refused,
++            card_over,
++            "streaming pressure"
++        );
++    }
++    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
++        PRESSURE_LEVEL.store(u64::from(level), Relaxed);
++        tracing::info!(
++            level,
++            pool_mb = used >> 20,
++            budget_mb = budget >> 20,
++            refused,
++            card_over,
++            "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
++             chooses); the nearest keep their detail longest"
++        );
++    }
++}
++
+ /// The title's band choice is the layer's: [`ask_texture_drop`] reaches it.
+ pub fn texture_drop_placed() {
+     TEXTURE_DROP_PLACED.store(true, Relaxed);
+@@ -367,7 +562,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
      let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
          format!(
              "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
@@ -114,7 +277,7 @@ index 2b8db2c..cc30ef4 100644
              mb(all.saturating_sub(pooled))
          )
      });
-@@ -395,7 +443,72 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
+@@ -395,7 +590,72 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
  
  #[cfg(test)]
  mod tests {
@@ -188,6 +351,100 @@ index 2b8db2c..cc30ef4 100644
  
      #[test]
      fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
+@@ -420,3 +680,81 @@ mod tests {
+         assert!(!packs_on(false, true, gb(6)));
+     }
+ }
++
++#[cfg(test)]
++mod pressure_tests {
++    use super::*;
++
++    const PRESSED: Sample = Sample { refused: 1000, pool_milli: 1000, card_over: false };
++    const CALM: Sample = Sample { refused: 0, pool_milli: 700, card_over: false };
++
++    fn run(p: &mut Pressure, s: Sample, frames: u32) -> Vec<u32> {
++        (0..frames).filter_map(|_| p.step(s)).collect()
++    }
++
++    #[test]
++    fn far_bands_are_thinned_first_and_the_nearest_last() {
++        for level in 0..=MOST_PRESSURE {
++            for band in 0..3 {
++                assert!(adaptive_drop(level, band) >= adaptive_drop(level, band + 1), "level {level} band {band}");
++            }
++            if level < MOST_PRESSURE {
++                for band in 0..=3 {
++                    assert!(adaptive_drop(level, band) <= adaptive_drop(level + 1, band));
++                }
++            }
++        }
++        assert_eq!((0..=3).map(|b| adaptive_drop(0, b)).collect::<Vec<_>>(), [0, 0, 0, 0]);
++        assert_eq!((0..=3).map(|b| adaptive_drop(1, b)).collect::<Vec<_>>(), [1, 1, 0, 0]);
++        assert_eq!((0..=3).map(|b| adaptive_drop(MOST_PRESSURE, b)).collect::<Vec<_>>(), [2, 2, 2, 2]);
++    }
++
++    #[test]
++    fn a_card_with_room_is_never_thinned() {
++        let mut p = Pressure::default();
++        assert!(run(&mut p, CALM, 10_000).is_empty());
++        assert!(run(&mut p, Sample { refused: 0, pool_milli: 950, card_over: false }, 10_000).is_empty());
++        assert_eq!(p.level, 0);
++    }
++
++    #[test]
++    fn refusals_raise_fast_and_calm_lowers_slowly() {
++        let mut p = Pressure::default();
++        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
++        assert!(run(&mut p, PRESSED, 1000).is_empty());
++        assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
++        assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
++        assert_eq!(run(&mut p, CALM, 1), [3]);
++        let mut q = Pressure::default();
++        assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
++    }
++
++    #[test]
++    fn the_card_past_its_target_thins_far_bands_only_and_holds() {
++        const OVER: Sample = Sample { refused: 0, pool_milli: 500, card_over: true };
++        let mut p = Pressure::default();
++        assert_eq!(run(&mut p, OVER, 100_000), (1..=CARD_OVER_MOST).collect::<Vec<_>>());
++        let hot = Sample { refused: 5, pool_milli: 1000, card_over: true };
++        assert_eq!(run(&mut p, hot, RAISE_FRAMES * 2), [3, 4]);
++        let levels = run(&mut p, OVER, 1_000_000);
++        assert_eq!(levels.last(), Some(&CARD_OVER_MOST));
++        assert!(levels.iter().all(|&l| l >= CARD_OVER_MOST));
++    }
++
++    #[test]
++    fn a_lowering_undone_soon_after_asks_for_a_longer_calm() {
++        let mut p = Pressure::default();
++        run(&mut p, PRESSED, RAISE_FRAMES * 2);
++        assert_eq!(p.level, 2);
++        assert_eq!(run(&mut p, CALM, LOWER_FRAMES), [1]);
++        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES), [2]);
++        assert_eq!(p.bounces, 1);
++        assert!(run(&mut p, CALM, LOWER_FRAMES * 2 - 1).is_empty());
++        assert_eq!(run(&mut p, CALM, 1), [1]);
++        for _ in 0..10 {
++            run(&mut p, PRESSED, RAISE_FRAMES);
++            run(&mut p, CALM, LOWER_FRAMES << MOST_BOUNCES);
++        }
++        assert!(p.bounces <= MOST_BOUNCES);
++    }
++}
+diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
+index d65b5f7..de3001e 100644
+--- a/crates/larp-gpu/src/frame.rs
++++ b/crates/larp-gpu/src/frame.rs
+@@ -168,6 +168,7 @@ pub(crate) extern "system" fn wait(
+         // The title's frame as it begins one: the origin event's new token.
+         larp_tracy::frame_mark_named!("title frame (origin event)");
+         crate::host::tick();
++        crate::cardmem::pressure_tick(frame);
+         crate::stall::start();
+         crate::reflex::submit_begin();
+         if !token.is_null() {
 diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
 index a5a1444..4a86fc3 100644
 --- a/crates/larp-gpu/src/heaps.rs
@@ -284,8 +541,68 @@ index a5a1444..4a86fc3 100644
 +        assert_eq!(heap_size_for(Kind::Card, gib << 30), HEAP);
 +    }
 +}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 49d32db..6dba6d4 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -9026,14 +9026,17 @@ impl Host {
+             state: D3D12_RESOURCE_STATES,
+         }
+         // (A texture the host had no memory for has no copy and no state.)
+-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
++        fn find(seen: &mut Vec<Seen>, indices: &mut FastMap<usize, usize>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
++            let key = std::sync::Arc::as_ptr(hosted) as usize;
++            if let Some(&i) = indices.get(&key) {
+                 return Some(i);
+             }
+             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
+             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
++            let i = seen.len();
+             seen.push(Seen { hosted: hosted.clone(), texture, state });
+-            Some(seen.len() - 1)
++            indices.insert(key, i);
++            Some(i)
+         }
+         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+             if seen[i].state != state {
+@@ -9047,6 +9050,7 @@ impl Host {
+         };
+         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
+         let mut seen: Vec<Seen> = Vec::new();
++        let mut indices = FastMap::default();
+         let mut shows = Vec::new();
+         let mut buffers = Vec::new();
+         // SAFETY: the list's last submission finished; live textures and
+@@ -9059,7 +9063,7 @@ impl Host {
+                     match op {
+                         Op::Upload { into, buffer, copies } => {
+                             buffers.push(buffer.clone());
+-                            let Some(i) = find(&mut seen, into) else { continue };
++                            let Some(i) = find(&mut seen, &mut indices, into) else { continue };
+                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
+                             if !barriers.is_empty() {
+                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
+@@ -9079,7 +9083,7 @@ impl Host {
+                             }
+                         }
+                         Op::Copy { from, into, subresources } => {
+-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
++                            let (Some(f), Some(i)) = (find(&mut seen, &mut indices, from), find(&mut seen, &mut indices, into)) else {
+                                 continue;
+                             };
+                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
+@@ -9102,7 +9106,7 @@ impl Host {
+                             }
+                         }
+                         Op::Shows { handle, hosted } => {
+-                            let _ = find(&mut seen, hosted);
++                            let _ = find(&mut seen, &mut indices, hosted);
+                             shows.push((*handle, hosted.clone()));
+                         }
+                     }
 diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
-index 21afacc..5fb6324 100644
+index 21afacc..020e4ca 100644
 --- a/crates/larp-gpu/src/pager.rs
 +++ b/crates/larp-gpu/src/pager.rs
 @@ -61,6 +61,47 @@
@@ -795,7 +1112,34 @@ index 21afacc..5fb6324 100644
  }
  
  /// The trim of the chunk at `at`, `size` bytes, to its first `kept` slots
-@@ -1286,6 +1655,18 @@ mod tests {
+@@ -1060,6 +1429,9 @@ fn add(i: usize, n: u64) {
+ /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
+ /// [`REFUSED_ROOM`]): counted, and its bytes summed.
+ fn refuse(i: usize, bytes: u64) {
++    if i == REFUSED_BUDGET {
++        PRESSURE_REFUSED.fetch_add(1, Relaxed);
++    }
+     add(i, 1);
+     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
+ }
+@@ -1184,6 +1556,16 @@ fn title_use() -> (u64, u64) {
+     }
+ }
+ 
++static PRESSURE_REFUSED: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
++    if ARENA[1].load(Relaxed) == 0 {
++        return None;
++    }
++    let (used, budget) = title_use();
++    (budget != 0).then(|| (PRESSURE_REFUSED.load(Relaxed), used, budget))
++}
++
+ /// The allocator's frame line, in every build, beside the line of changes
+ /// of title memory's mapping (`crate::host`).
+ pub(crate) fn line(frames: f64) {
+@@ -1286,6 +1668,18 @@ mod tests {
          assert!(stream_budget_starved(refused(85_935_404, 0, 0, 0), period));
      }
  
@@ -814,7 +1158,7 @@ index 21afacc..5fb6324 100644
      #[test]
      fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
          const MIB: u64 = 1 << 20;
-@@ -1446,4 +1827,860 @@ mod tests {
+@@ -1446,4 +1840,860 @@ mod tests {
              Some((refused(1, u64::MAX, 0, 0), Some(REFUSALS_EVERY)))
          );
      }
@@ -1675,6 +2019,153 @@ index 21afacc..5fb6324 100644
 +        unarm_lend()
 +    }
  }
+diff --git a/crates/larp-gpu/src/sparse.rs b/crates/larp-gpu/src/sparse.rs
+index 7b811bc..9dab97e 100644
+--- a/crates/larp-gpu/src/sparse.rs
++++ b/crates/larp-gpu/src/sparse.rs
+@@ -79,6 +79,20 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
+ /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
+ const IDLE_US: u64 = 2_000_000;
+ 
++fn idle_us(pressure_enabled: bool, room: Option<u64>) -> u64 {
++    if pressure_enabled && room == Some(0) { 250_000 } else { IDLE_US }
++}
++
++#[cfg(test)]
++#[test]
++fn sparse_idle_reclaim_shortens_only_under_known_pressure() {
++    assert_eq!(idle_us(true, Some(0)), 250_000);
++    assert_eq!(idle_us(true, None), IDLE_US);
++    assert_eq!(idle_us(true, Some(1 << 20)), IDLE_US);
++    assert_eq!(idle_us(false, Some(0)), IDLE_US);
++}
++
++
+ /// What a buffer is for, for the counts.
+ #[derive(Clone, Copy, PartialEq, Eq)]
+ #[repr(usize)]
+@@ -478,6 +492,7 @@ pub(crate) fn send(host: &crate::host::Host) {
+         return;
+     }
+     let now = crate::host::now_us();
++    let idle_us = idle_us(crate::cardmem::pressure_enabled(), crate::cardmem::room().1);
+     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
+     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
+     let mut geometry = false;
+@@ -505,7 +520,7 @@ pub(crate) fn send(host: &crate::host::Host) {
+             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
+         }
+         while let Some(&(at, id, c)) = idle.front() {
+-            if at + IDLE_US > now {
++            if now.saturating_sub(at) < idle_us {
+                 break;
+             }
+             idle.pop_front();
+diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
+index 8118552..3ad943f 100644
+--- a/crates/larp-gpu/src/texevents.rs
++++ b/crates/larp-gpu/src/texevents.rs
+@@ -705,24 +705,51 @@ struct Entry {
+     chain: [u64; crate::writers::DEPTH],
+ }
+ 
++/// The texture the slot at `handle` shows among `slots` (an address's) is
++/// `hosted` from here on; false if the slot is not among them.
++fn reshow<T: Clone>(slots: &mut [(u64, T)], handle: u64, hosted: &T) -> bool {
++    match slots.iter_mut().find(|(h, _)| *h == handle) {
++        Some(slot) => {
++            slot.1 = hosted.clone();
++            true
++        }
++        None => false,
++    }
++}
++
++#[cfg(test)]
++#[test]
++fn a_slot_made_again_at_its_address_changes_only_its_own_note() {
++    let mut slots = vec![(1u64, 'a'), (2, 'b'), (3, 'c')];
++    assert!(reshow(&mut slots, 2, &'x'));
++    assert_eq!(slots, [(1, 'a'), (2, 'x'), (3, 'c')]);
++    assert!(!reshow(&mut slots, 4, &'y'));
++    assert_eq!(slots, [(1, 'a'), (2, 'x'), (3, 'c')]);
++}
++
++/// A map by title slot, read in no order: each making of a slot asks it a
++/// few times under the registry's lock, which a tree of the slots shown made
++/// ~3 us of a drain's ~6 us making.
++type Slots<T> = std::collections::HashMap<u64, T, crate::host::FastHash>;
++
+ #[derive(Default)]
+ struct Registry {
+     entries: BTreeMap<u64, Entry>,
+     /// Title slots whose host slot shows a texture of the registry: by
+     /// handle the view it was made from, and by address the handles and
+     /// textures.
+-    by_handle: BTreeMap<u64, Shown>,
++    by_handle: Slots<Shown>,
+     /// Title slots whose record a texture event wrote (device 0x230 through
+     /// [`placed`]: the title's own view slot of the texture), with that
+     /// record's key (`descriptor::record_key`). A record copied into a slot
+     /// is not the slot's own ([`hold`]).
+-    written: BTreeMap<u64, u64>,
++    written: Slots<u64>,
+     by_address: BTreeMap<u64, Vec<(u64, Arc<Hosted>)>>,
+     /// Title slots whose host slot still shows a texture whose memory the
+     /// title released ([`release`]): the view it was made from and the
+     /// texture, until the slot is made again or made null ([`linger`]). The
+     /// console's slot names the released memory until the title writes it.
+-    lingering: BTreeMap<u64, (Shown, Arc<Hosted>)>,
++    lingering: Slots<(Shown, Arc<Hosted>)>,
+     /// By mip handle, in the order exchanged: the entries that wait behind
+     /// the handle's entry until a drain has sent their texture's copies
+     /// ([`handle_shows`], [`handle_sent`]).
+@@ -736,12 +763,27 @@ impl Registry {
+     /// The title slot at `handle` is made from `view` of the texture
+     /// `found` has, or (none) shows no texture of the registry.
+     fn show(&mut self, handle: u64, view: &View, found: &Found) {
+-        self.forget_slot(handle);
+-        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
++        let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else {
++            self.forget_slot(handle);
++            return;
++        };
+         let at = address(desc);
+         let mut words = [0; 10];
+         words.copy_from_slice(&desc[..10]);
+-        self.by_handle.insert(handle, Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words });
++        let shown = Shown { address: at, key: crate::resource::placed_desc_key(resource), view: words };
++        // Made again at the address it showed (most makings): its notes are
++        // changed where they are, with no tree's node taken out and put back.
++        if let Some(old) = self.by_handle.get_mut(&handle)
++            && old.address == at
++            && let Some(slots) = self.by_address.get_mut(&at)
++            && reshow(slots, handle, hosted)
++        {
++            *old = shown;
++            self.lingering.remove(&handle);
++            return;
++        }
++        self.forget_slot(handle);
++        self.by_handle.insert(handle, shown);
+         self.by_address.entry(at).or_default().push((handle, hosted.clone()));
+     }
+ 
+@@ -1979,7 +2021,13 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
+             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
+             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
+         };
+-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
++        // (`find` found the entry's texture when it has one of this view's
++        // description: the trees are not walked twice for it.)
++        let new = match &texture.texture {
++            Ok((hosted, _)) => Some(hosted.clone()),
++            Err(_) => r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()),
++        };
++        let Some(new) = new else {
+             let released = released && showing.is_some();
+             // (Kept on the released texture; else made null.)
+             if !released {
 diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
 index 28da719..84448f7 100644
 --- a/crates/larp-gpu/src/texheap.rs

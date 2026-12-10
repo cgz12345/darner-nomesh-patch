@@ -91,7 +91,14 @@ This is an experimental development build, not a stable release.
 - [Upstream #2203](https://github.com/larpcity/larp/pull/2203): while the title waits for regional streaming, loan budget only up to known available GPU memory and the original title limit; restore the reduced budget as the usage falls. No loan with unknown or zero headroom.
 - [Upstream #4495](https://github.com/larpcity/larp/pull/4495) and [#2346](https://github.com/larpcity/larp/pull/2346): use 32 MiB streamed texture blocks and 64 MiB card-local placed-buffer heaps on adapters below 10 GiB. Other adapters and system memory pools are unchanged.
 
-All four changes avoid shader cache key changes. The existing NoMesh and FSR toggles are retained.
+The next development iteration also adapts three changes from upstream #4495:
+- Adaptive streaming pressure (17b287e): on known adapters below 10 GiB, sustained title-budget refusals can lower streamed mip detail, far bands first; card pressure alone never reduces the nearest band. Detail recovers slowly when there is headroom; explicit texture detail remains the minimum requested drop.
+- Descriptor registry (8e8af78): unordered slot maps and in-place same-address updates remove redundant registry work; mip upload state lookups also use a per-submission index, preserving the original queue and transition order.
+- Idle sparse reclaim (e685140): reclaim unused mapped chunks after 250 ms instead of 2 s while small-card headroom is exhausted, retaining the original mapping fence and retirement rules.
+
+Set `LARP_STREAM_PRESSURE=0` to disable adaptive detail and accelerated idle reclamation together. No change on unknown or >=10 GiB adapters. Geometry relocation, cross-queue early copies and parallel command-list recording are deliberately not enabled until their synchronization and resource lifetime can be validated on NoMesh hardware.
+
+All these changes avoid shader cache key changes. The existing NoMesh and FSR toggles are retained.
 Do not assume that the menu, phone, autosave popup, or FPS improves until a same-save hardware test confirms it.
 Compare the default configuration with the previous version on 6/8 GiB AMD and NVIDIA adapters;
 check ESC, map, phone, region transitions, autosave/manual save and reload; collect the complete log

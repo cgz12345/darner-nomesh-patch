@@ -79,6 +79,20 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
+fn idle_us(pressure_enabled: bool, room: Option<u64>) -> u64 {
+    if pressure_enabled && room == Some(0) { 250_000 } else { IDLE_US }
+}
+
+#[cfg(test)]
+#[test]
+fn sparse_idle_reclaim_shortens_only_under_known_pressure() {
+    assert_eq!(idle_us(true, Some(0)), 250_000);
+    assert_eq!(idle_us(true, None), IDLE_US);
+    assert_eq!(idle_us(true, Some(1 << 20)), IDLE_US);
+    assert_eq!(idle_us(false, Some(0)), IDLE_US);
+}
+
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -478,6 +492,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         return;
     }
     let now = crate::host::now_us();
+    let idle_us = idle_us(crate::cardmem::pressure_enabled(), crate::cardmem::room().1);
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -505,7 +520,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if now.saturating_sub(at) < idle_us {
                 break;
             }
             idle.pop_front();

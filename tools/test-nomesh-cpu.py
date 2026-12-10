@@ -65,6 +65,22 @@ files = {
     "perf_flags.rs": ["flag_on", "unset_or_other_values_leave_the_optimization_on",
                        "zero_or_off_turn_it_off_even_with_spaces"],
 }
+for name in ["MOST_TEXTURE_DROP", "MOST_PRESSURE", "CARD_OVER_MOST", "RAISE_FRAMES", "LOWER_FRAMES", "BOUNCE_FRAMES", "MOST_BOUNCES", "PRESSED", "CALM"]:
+    parts.append(extract("cardmem.rs", name, "const"))
+for name in ["Pressure", "Sample"]:
+    parts.append(extract("cardmem.rs", name, "struct"))
+for name in ["Default", "Pressure"]:
+    parts.append(extract("cardmem.rs", name, "impl"))
+parts.extend(extract("cardmem.rs", name) for name in [
+    "small_streaming_card", "pressure_only_default_on_for_known_small_cards",
+    "adaptive_drop", "run", "far_bands_are_thinned_first_and_the_nearest_last",
+    "a_card_with_room_is_never_thinned", "refusals_raise_fast_and_calm_lowers_slowly",
+    "the_card_past_its_target_thins_far_bands_only_and_holds",
+    "a_lowering_undone_soon_after_asks_for_a_longer_calm",
+])
+parts.append(extract("sparse.rs", "IDLE_US", "const"))
+parts.extend(extract("sparse.rs", name) for name in ["idle_us", "sparse_idle_reclaim_shortens_only_under_known_pressure"])
+parts.extend(extract("texevents.rs", name) for name in ["reshow", "a_slot_made_again_at_its_address_changes_only_its_own_note"])
 parts.append("use std::ffi::OsStr;")
 parts.append("""#[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

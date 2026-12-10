@@ -1429,6 +1429,9 @@ fn add(i: usize, n: u64) {
 /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
+    if i == REFUSED_BUDGET {
+        PRESSURE_REFUSED.fetch_add(1, Relaxed);
+    }
     add(i, 1);
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
 }
@@ -1551,6 +1554,16 @@ fn title_use() -> (u64, u64) {
             (t.budget as *const u64).read_volatile(),
         )
     }
+}
+
+static PRESSURE_REFUSED: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pressure_sample() -> Option<(u64, u64, u64)> {
+    if ARENA[1].load(Relaxed) == 0 {
+        return None;
+    }
+    let (used, budget) = title_use();
+    (budget != 0).then(|| (PRESSURE_REFUSED.load(Relaxed), used, budget))
 }
 
 /// The allocator's frame line, in every build, beside the line of changes
