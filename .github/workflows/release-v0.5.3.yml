@@ -1,0 +1,84 @@
+name: Publish v0.5.3 prerelease
+on:
+  push:
+    branches: [test]
+    paths:
+      - '.github/workflows/release-v0.5.3.yml'
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: release-v0.5.3
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: v0.5.3
+      BUILD_SHA: 27cac1ab466d035de4b90c6b874f8aae20f2e428
+      BUILD_RUN: '48511438499'
+      REGRESSION_RUN: '48511438550'
+    steps:
+      - name: Wait for the exact test commit and verify successful checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          for run in "$REGRESSION_RUN" "$BUILD_RUN"; do
+            for attempt in $(seq 1 450); do
+              read -r sha status conclusion < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.head_sha,.status,(.conclusion // "pending")] | @tsv')
+              test "$sha" = "$BUILD_SHA"
+              if test "$status" = completed; then
+                test "$conclusion" = success
+                break
+              fi
+              if test "$attempt" = 450; then exit 1; fi
+              sleep 5
+            done
+          done
+      - name: Download and verify Windows package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p incoming dist
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name larp-nomesh-test-win64 --dir incoming
+          (cd incoming && sha256sum -c SHA256SUMS.txt)
+          unzip -t incoming/larp-nomesh-test-win64.zip
+          cp incoming/larp-nomesh-test-win64.zip "dist/larp-nomesh-$RELEASE_TAG-win64.zip"
+          (cd dist && sha256sum "larp-nomesh-$RELEASE_TAG-win64.zip" > SHA256SUMS.txt)
+      - name: Create prerelease with checked assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'EOF'
+          ## Experimental RDNA1 and exact barycentrics build — v0.5.3
+
+          This prerelease is built from test branch commit `27cac1a`. v0.5.1 remains stable and v0.5.2 is retained for comparison.
+
+          - Includes the v0.5.2 Windows AMD RDNA1 pixel-shader waterfall workaround from upstream [PR #5437](https://github.com/larpcity/larp/pull/5437).
+          - Adds experimental exact triangle barycentrics and per-corner vertex attributes using the Carl-Llewellyn/Imontlaji approach ([upstream PR #4740](https://github.com/larpcity/larp/pull/4740)). Both ordinary triangle and emulated mesh paths are covered; non-triangle draws requiring these special inputs are not supported by the exact path.
+          - Existing mesh index/position guards are retained. The default remains the prior approximation; the exact path is opt-in on GPUs reporting neither native mesh shaders nor barycentrics. Cache keys separate the modes.
+          - The new change is an independent source overlay; the existing compatibility patch remains unchanged.
+
+          Automated regression passed: 110 shader unit tests (4 ignored), including all three new barycentric tests; D3D12 WARP regression and source patch consistency passed. Windows x64 packaging verified 259 shader and sidecar files. These checks do not establish physical AMD stability or actual game rendering quality.
+
+          ### Controlled A/B test
+
+          Extract the full matching ZIP into a separate clean folder. Keep driver, save, resolution and game settings constant; frame generation off. Start with no experimental overrides, and collect a DRED log. Then, from the same PowerShell session used to launch:
+
+          ```powershell
+          $env:LARP_EMULATE_BARYCENTRICS = '1'
+          .\Launch-LARP-NoMesh.ps1 -DebugDred
+          ```
+
+          Preserve any other required launcher arguments. After that run, remove the variable with `Remove-Item Env:LARP_EMULATE_BARYCENTRICS -ErrorAction SilentlyContinue`. Allow the caches to rebuild for each mode; compare survival time, first failing scene, DRED breadcrumb, frame rate and face/hair/material artifacts. Report the startup `host device: barycentrics emulation` line. See [test instructions](https://github.com/cgz12345/larp-nomesh-patch/blob/27cac1ab466d035de4b90c6b874f8aae20f2e428/docs/rdna1-test.md). Do not mix files from older releases.
+          EOF
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists; refusing to overwrite."
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$BUILD_SHA" --title "v0.5.3 — RDNA1 and exact barycentrics experimental prerelease" --notes-file release-notes.md --prerelease --latest=false "dist/larp-nomesh-$RELEASE_TAG-win64.zip" dist/SHA256SUMS.txt
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease,isDraft,tagName,assets,url
