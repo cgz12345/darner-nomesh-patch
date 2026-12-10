@@ -26,6 +26,7 @@ jobs:
         run: |
           gh release view v0.5.0 --repo $env:GITHUB_REPOSITORY 2>$null
           if ($LASTEXITCODE -eq 0) { throw 'v0.5.0 already exists; refusing to overwrite it' }
+          exit 0
       - name: Build Windows x64 executable and replacement shaders
         working-directory: larp
         shell: pwsh
