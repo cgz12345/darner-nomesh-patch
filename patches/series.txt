@@ -13,3 +13,4 @@ larp-nomesh-focus-mvfg-performance-experimental.patch
 larp-nomesh-cpu-root-delta-experimental.patch
 larp-nomesh-release-0.6.1-guards.patch
 larp-nomesh-dittosr-runtime.patch
+larp-nomesh-preview-regression.patch

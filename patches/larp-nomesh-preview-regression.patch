@@ -1,0 +1,12 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 9a08d1f..4e25f70 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -2757,6 +2757,7 @@ mod tests {
+             stage,
+             hash: name.to_owned(),
+             container: Default::default(),
++            ambient: None,
+             translated: OnceLock::new(),
+             quad: OnceLock::new(),
+         })
