@@ -59,8 +59,10 @@ jobs:
       - name: Production barrier unit tests
         working-directory: larp
         shell: pwsh
-        run: cargo test --locked -p larp-gpu --lib barriers::
+        run: |
+          cargo test --locked -p larp-gpu --lib 'barriers::'
       - name: Check unified patch against pinned upstream
+        if: always()
         shell: pwsh
         run: |
           git init upstream
