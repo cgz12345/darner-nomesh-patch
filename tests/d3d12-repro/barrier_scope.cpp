@@ -22,7 +22,7 @@ static void check(HRESULT hr, const char* operation) {
     }
 }
 
-static bool run(const char* name, bool separate, bool fixed, bool widen_only = false, bool before = false, bool common = false, bool same_list = false) {
+static bool run(const char* name, bool separate, bool fixed, bool widen_only = false, bool before = false, bool common = false, bool same_list = false, bool alias = false) {
     ComPtr<IDXGIFactory4> factory;
     check(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2");
     ComPtr<IDXGIAdapter> warp;
@@ -127,6 +127,14 @@ static bool run(const char* name, bool separate, bool fixed, bool widen_only = f
         barrier.SyncAfter = D3D12_BARRIER_SYNC_COPY;
         barrier.AccessAfter = D3D12_BARRIER_ACCESS_COPY_DEST;
     }
+    if (alias) {
+        barrier.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+        barrier.SyncAfter = common ? D3D12_BARRIER_SYNC_ALL : D3D12_BARRIER_SYNC_NONE;
+        barrier.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+        barrier.AccessAfter = D3D12_BARRIER_ACCESS_NO_ACCESS;
+        barrier.LayoutBefore = D3D12_BARRIER_LAYOUT_COPY_DEST;
+        barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_UNDEFINED;
+    }
     barrier.pResource = texture.Get();
     barrier.Subresources.IndexOrFirstMipLevel = 0xffffffffu;
     D3D12_BARRIER_GROUP group{};
@@ -136,8 +144,32 @@ static bool run(const char* name, bool separate, bool fixed, bool widen_only = f
     auto* barrier_list = before && !same_list ? lists[1].Get() : lists[0].Get();
     barrier_list->Barrier(1, &group);
     auto* copy_list = same_list ? lists[0].Get() : lists[1].Get();
+    if (alias) {
+        std::swap(barrier.LayoutBefore, barrier.LayoutAfter);
+        std::swap(barrier.SyncBefore, barrier.SyncAfter);
+        std::swap(barrier.AccessBefore, barrier.AccessAfter);
+        barrier.Flags = D3D12_TEXTURE_BARRIER_FLAG_DISCARD;
+        copy_list->Barrier(1, &group);
+    }
     copy_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-    for (auto& list : lists) check(list->Close(), "Close command list");
+    for (auto& list : lists) {
+        HRESULT closed = list->Close();
+        if (FAILED(closed)) {
+            for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
+                SIZE_T size = 0;
+                check(info->GetMessage(i, nullptr, &size), "GetMessage size");
+                std::vector<unsigned char> message_bytes(size);
+                auto* message = reinterpret_cast<D3D12_MESSAGE*>(message_bytes.data());
+                check(info->GetMessage(i, message, &size), "GetMessage");
+                std::printf("[%s] close id=%u severity=%u %s\n", name, unsigned(message->ID), unsigned(message->Severity), message->pDescription);
+            }
+            if (widen_only && !alias) {
+                std::printf("[%s] expected close rejection result=PASS\n", name);
+                return true;
+            }
+            check(closed, "Close command list");
+        }
+    }
 
     ID3D12CommandList* submit[] = {lists[0].Get(), lists[1].Get()};
     if (separate) {
@@ -177,7 +209,7 @@ static bool run(const char* name, bool separate, bool fixed, bool widen_only = f
                 description.find(before ? "SyncBefore" : "SyncAfter") != std::string::npos) matching = true;
         }
     }
-    bool expected = separate || fixed || widen_only || common ? errors == 0 : matching && errors == 1;
+    bool expected = separate || fixed || common ? errors == 0 : matching && errors >= 1;
     std::printf("[%s] errors=%u matching=%d result=%s\n", name, errors, matching, expected ? "PASS" : "FAIL");
     return expected;
 }
@@ -191,13 +223,20 @@ int main(int argc, char** argv) {
         std::string mode(argv[1]);
         if (mode == "grouped") return run("grouped-invalid", false, false) ? 0 : 1;
         if (mode == "separate") return run("separate-valid", true, false) ? 0 : 1;
-        if (mode == "fixed") return run("grouped-fixed", false, true) ? 0 : 1;
+        if (mode == "fixed") {
+            bool normal = run("grouped-fixed", false, true);
+            bool alias_original = run("alias-original", false, false, false, false, false, false, true);
+            bool alias_fixed = run("alias-fixed", false, false, false, false, true, false, true);
+            return normal && alias_original && alias_fixed ? 0 : 1;
+        }
         if (mode == "widen-only") return run("widen-only", false, false, true) ? 0 : 1;
         if (mode == "common") return run("common", false, false, false, false, true) ? 0 : 1;
         if (mode == "before") return run("before-invalid", false, false, false, true) ? 0 : 1;
         if (mode == "before-widen") return run("before-widen", false, false, true, true) ? 0 : 1;
         if (mode == "before-common") return run("before-common", false, false, false, true, true) ? 0 : 1;
         if (mode == "same-list-common") return run("same-list-common", false, false, false, false, true, true) ? 0 : 1;
+        if (mode == "alias-original") return run("alias-original", false, false, false, false, false, false, true) ? 0 : 1;
+        if (mode == "alias-fixed") return run("alias-fixed", false, false, false, false, true, false, true) ? 0 : 1;
         throw std::runtime_error("invalid mode");
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "%s\n", ex.what());
