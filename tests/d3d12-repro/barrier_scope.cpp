@@ -1,0 +1,177 @@
+#include <windows.h>
+#include <d3d12.h>
+#include <d3d12sdklayers.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+using Microsoft::WRL::ComPtr;
+extern "C" {
+__declspec(dllexport) extern const UINT D3D12SDKVersion = 620;
+__declspec(dllexport) const char* D3D12SDKPath = ".\\D3D12\\";
+}
+
+static void check(HRESULT hr, const char* operation) {
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "%s failed: 0x%08lx\n", operation, static_cast<unsigned long>(hr));
+        throw std::runtime_error(operation);
+    }
+}
+
+static bool run(const char* name, bool separate, bool fixed) {
+    ComPtr<IDXGIFactory4> factory;
+    check(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "CreateDXGIFactory2");
+    ComPtr<IDXGIAdapter> warp;
+    check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "EnumWarpAdapter");
+    ComPtr<ID3D12Device> device;
+    check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)), "D3D12CreateDevice WARP");
+    D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
+    check(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, &options, sizeof(options)), "CheckFeatureSupport OPTIONS12");
+    if (!options.EnhancedBarriersSupported) throw std::runtime_error("WARP lacks EnhancedBarriersSupported");
+    ComPtr<ID3D12InfoQueue> info;
+    check(device.As(&info), "ID3D12InfoQueue");
+    info->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_ERROR, FALSE);
+    info->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_CORRUPTION, FALSE);
+
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    check(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)), "CreateCommandQueue");
+
+    D3D12_HEAP_PROPERTIES gpu{};
+    gpu.Type = D3D12_HEAP_TYPE_DEFAULT;
+    gpu.CreationNodeMask = gpu.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC td{};
+    td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    td.Width = 8;
+    td.Height = 5;
+    td.DepthOrArraySize = 1;
+    td.MipLevels = 1;
+    td.Format = DXGI_FORMAT_R8_UINT;
+    td.SampleDesc.Count = 1;
+    td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    ComPtr<ID3D12Resource> texture;
+    check(device->CreateCommittedResource(&gpu, D3D12_HEAP_FLAG_NONE, &td,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)), "Create texture");
+    texture->SetName(L"synthetic title texture 8x5 f62");
+
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 bytes = 0;
+    device->GetCopyableFootprints(&td, 0, 1, 0, &footprint, nullptr, nullptr, &bytes);
+    D3D12_HEAP_PROPERTIES upload = gpu;
+    upload.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC bd{};
+    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bd.Width = bytes;
+    bd.Height = 1;
+    bd.DepthOrArraySize = bd.MipLevels = 1;
+    bd.SampleDesc.Count = 1;
+    bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> source;
+    check(device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &bd,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&source)), "Create upload");
+    void* data = nullptr;
+    D3D12_RANGE read{0, 0};
+    check(source->Map(0, &read, &data), "Map upload");
+    std::memset(data, 0x42, static_cast<size_t>(bytes));
+    source->Unmap(0, nullptr);
+
+    D3D12_TEXTURE_COPY_LOCATION src{};
+    src.pResource = source.Get();
+    src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    src.PlacedFootprint = footprint;
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = texture.Get();
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    dst.SubresourceIndex = 0;
+
+    ComPtr<ID3D12CommandAllocator> alloc[2];
+    ComPtr<ID3D12GraphicsCommandList7> lists[2];
+    for (unsigned i = 0; i < 2; ++i) {
+        check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc[i])), "CreateCommandAllocator");
+        ComPtr<ID3D12GraphicsCommandList> base;
+        check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[i].Get(), nullptr, IID_PPV_ARGS(&base)), "CreateCommandList");
+        check(base.As(&lists[i]), "ID3D12GraphicsCommandList7");
+    }
+
+    info->ClearStoredMessages();
+    lists[0]->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    D3D12_TEXTURE_BARRIER barrier{};
+    barrier.SyncBefore = D3D12_BARRIER_SYNC_COPY;
+    barrier.SyncAfter = fixed ? D3D12_BARRIER_SYNC_COPY : D3D12_BARRIER_SYNC_NONE;
+    barrier.AccessBefore = D3D12_BARRIER_ACCESS_COPY_DEST;
+    barrier.AccessAfter = fixed ? D3D12_BARRIER_ACCESS_COPY_DEST : D3D12_BARRIER_ACCESS_NO_ACCESS;
+    barrier.LayoutBefore = barrier.LayoutAfter = D3D12_BARRIER_LAYOUT_COPY_DEST;
+    barrier.pResource = texture.Get();
+    barrier.Subresources.IndexOrFirstMipLevel = D3D12_BARRIER_ALL_SUBRESOURCES;
+    D3D12_BARRIER_GROUP group{};
+    group.Type = D3D12_BARRIER_TYPE_TEXTURE;
+    group.NumBarriers = 1;
+    group.pTextureBarriers = &barrier;
+    lists[0]->Barrier(1, &group);
+    lists[1]->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    for (auto& list : lists) check(list->Close(), "Close command list");
+
+    ID3D12CommandList* submit[] = {lists[0].Get(), lists[1].Get()};
+    if (separate) {
+        queue->ExecuteCommandLists(1, submit);
+        queue->ExecuteCommandLists(1, submit + 1);
+    } else {
+        queue->ExecuteCommandLists(2, submit);
+    }
+
+    ComPtr<ID3D12Fence> fence;
+    check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "CreateFence");
+    HRESULT signal = queue->Signal(fence.Get(), 1);
+    if (SUCCEEDED(signal)) {
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!event) throw std::runtime_error("CreateEventW");
+        HRESULT result = fence->SetEventOnCompletion(1, event);
+        DWORD wait = SUCCEEDED(result) ? WaitForSingleObject(event, 10000) : WAIT_FAILED;
+        CloseHandle(event);
+        if (wait != WAIT_OBJECT_0 && (separate || fixed)) throw std::runtime_error("GPU fence timeout");
+    } else if (separate || fixed) {
+        check(signal, "Signal");
+    }
+
+    bool matching = false;
+    unsigned errors = 0;
+    for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
+        SIZE_T size = 0;
+        check(info->GetMessage(i, nullptr, &size), "GetMessage size");
+        std::vector<unsigned char> bytes(size);
+        auto* message = reinterpret_cast<D3D12_MESSAGE*>(bytes.data());
+        check(info->GetMessage(i, message, &size), "GetMessage");
+        std::printf("[%s] id=%u severity=%u %s\n", name, unsigned(message->ID), unsigned(message->Severity), message->pDescription);
+        if (message->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) {
+            ++errors;
+            std::string description(message->pDescription);
+            if (description.find("SYNC_NONE") != std::string::npos &&
+                description.find("SyncAfter") != std::string::npos) matching = true;
+        }
+    }
+    bool expected = separate || fixed ? errors == 0 : matching;
+    std::printf("[%s] errors=%u matching=%d result=%s\n", name, errors, matching, expected ? "PASS" : "FAIL");
+    return expected;
+}
+
+int main(int argc, char** argv) {
+    try {
+        ComPtr<ID3D12Debug> debug;
+        check(D3D12GetDebugInterface(IID_PPV_ARGS(&debug)), "D3D12GetDebugInterface");
+        debug->EnableDebugLayer();
+        if (argc != 2) throw std::runtime_error("usage: barrier_scope grouped|separate|fixed");
+        std::string mode(argv[1]);
+        if (mode == "grouped") return run("grouped-invalid", false, false) ? 0 : 1;
+        if (mode == "separate") return run("separate-valid", true, false) ? 0 : 1;
+        if (mode == "fixed") return run("grouped-fixed", false, true) ? 0 : 1;
+        throw std::runtime_error("invalid mode");
+    } catch (const std::exception& ex) {
+        std::fprintf(stderr, "%s\n", ex.what());
+        return 2;
+    }
+}

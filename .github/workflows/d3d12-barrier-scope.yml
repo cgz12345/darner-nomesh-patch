@@ -1,0 +1,40 @@
+name: D3D12 barrier scope reproduction
+on:
+  push:
+    branches:
+      - fix/rdna1-barriers-rendering
+    paths:
+      - tests/d3d12-repro/**
+      - .github/workflows/d3d12-barrier-scope.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  warp:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install matching DirectX Agility SDK
+        shell: pwsh
+        run: nuget install Microsoft.Direct3D.D3D12 -Version 1.620.2 -OutputDirectory packages -NonInteractive
+      - name: Compile synthetic test
+        shell: pwsh
+        run: |
+          $sdk = Resolve-Path packages/Microsoft.Direct3D.D3D12.1.620.2/build/native
+          New-Item -ItemType Directory -Force D3D12 | Out-Null
+          Copy-Item "$sdk/bin/x64/D3D12Core.dll", "$sdk/bin/x64/d3d12SDKLayers.dll" D3D12/
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC unavailable' }
+          $command = 'call "{0}\Common7\Tools\VsDevCmd.bat" -arch=x64 && cl /nologo /std:c++17 /EHsc /W4 /I"{1}\include" tests\d3d12-repro\barrier_scope.cpp /Fe:barrier_scope.exe /link d3d12.lib dxgi.lib' -f $vs,$sdk
+          cmd /d /c $command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Reproduce and compare
+        shell: pwsh
+        run: |
+          $failed = $false
+          foreach ($mode in @('grouped','separate','fixed')) {
+            & .\barrier_scope.exe $mode
+            if ($LASTEXITCODE -ne 0) { $failed = $true }
+          }
+          if ($failed) { exit 1 }
