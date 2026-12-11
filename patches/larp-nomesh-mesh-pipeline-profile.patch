@@ -1,0 +1,73 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index fc4241d..8240274 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -6088,6 +6088,7 @@ impl State {
+                     gfx_bindings,
+                     pre_om: Vec::new(),
+                     dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
++                    profile_label: crate::mesh_emu::pipeline_profile_enabled().then(|| p.name.clone()),
+                 });
+             } else {
+                 let mut base = 0u32;
+@@ -6120,6 +6121,7 @@ impl State {
+                         gfx_bindings: gfx_bindings.clone(),
+                         pre_om: Vec::new(),
+                         dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
++                        profile_label: crate::mesh_emu::pipeline_profile_enabled().then(|| p.name.clone()),
+                     });
+                     base += count;
+                 }
+@@ -6548,6 +6550,7 @@ impl State {
+                 gfx_bindings,
+                 pre_om: Vec::new(),
+                 dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
++                profile_label: crate::mesh_emu::pipeline_profile_enabled().then(|| p.name.clone()),
+             });
+             if batching {
+                 crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index 0e60a57..cad0217 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -376,6 +376,7 @@ pub(crate) struct PendingMeshDraw {
+     pub(crate) pre_om: Vec<OmChange>,
+     /// Pipeline name recorded only when `LARP_D3D12_DRED=1` (`None` during normal play).
+     pub(crate) dred_label: Option<String>,
++    pub(crate) profile_label: Option<String>,
+ }
+ 
+ #[inline]
+@@ -414,6 +415,12 @@ pub(crate) fn indexed_unpack_enabled() -> bool {
+         batch_enabled(), compact_enabled(), crate::host::on_wine()))
+ }
+ 
++pub(crate) fn pipeline_profile_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| crate::cardzones::times()
++        && std::env::var_os("LARP_CARD_MESH_PIPELINES").is_some_and(|v| v == "1"))
++}
++
+ pub(crate) fn scoped_barriers_enabled() -> bool {
+     static ENABLED: OnceLock<bool> = OnceLock::new();
+     *ENABLED.get_or_init(|| std::env::var_os("LARP_MESH_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
+@@ -772,6 +779,9 @@ pub(crate) fn flush_batch(
+             let slot = bufs.slot(item.slot_index);
+             let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
+             let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
++            if let Some(label) = item.profile_label.as_ref() {
++                crate::cardzones::mark(list, (pso_raw as u64) ^ 0x4db92d8c6400a200, || std::borrow::Cow::Owned(format!("mesh compute: {label}")));
++            }
+             let same_pipeline = cur_cs_root == root_raw && cur_cs_pso == pso_raw;
+             if cur_cs_root != root_raw {
+                 l.SetComputeRootSignature(&item.cs_root);
+@@ -957,6 +967,9 @@ pub(crate) fn flush_batch(
+             let root_raw = windows::core::Interface::as_raw(&item.gfx_root) as usize;
+             let gfx_pso = if ordered(item) { item.indexed_pso.as_ref().unwrap() } else { &item.gfx_pso };
+             let pso_raw = windows::core::Interface::as_raw(gfx_pso) as usize;
++            if let Some(label) = item.profile_label.as_ref() {
++                crate::cardzones::mark(list, (pso_raw as u64) ^ 0xc2389c65d8a8d800, || std::borrow::Cow::Owned(format!("mesh raster: {label}")));
++            }
+             let same_pipeline = cur_gfx_root == root_raw && cur_gfx_pso == pso_raw;
+             if cur_gfx_root != root_raw {
+                 l.SetGraphicsRootSignature(&item.gfx_root);

@@ -376,6 +376,7 @@ pub(crate) struct PendingMeshDraw {
     pub(crate) pre_om: Vec<OmChange>,
     /// Pipeline name recorded only when `LARP_D3D12_DRED=1` (`None` during normal play).
     pub(crate) dred_label: Option<String>,
+    pub(crate) profile_label: Option<String>,
 }
 
 #[inline]
@@ -412,6 +413,12 @@ pub(crate) fn indexed_unpack_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| indexed_unpack_enabled_for(std::env::var("LARP_MESH_EMU_INDEXED").ok().as_deref(),
         batch_enabled(), compact_enabled(), crate::host::on_wine()))
+}
+
+pub(crate) fn pipeline_profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| crate::cardzones::times()
+        && std::env::var_os("LARP_CARD_MESH_PIPELINES").is_some_and(|v| v == "1"))
 }
 
 pub(crate) fn scoped_barriers_enabled() -> bool {
@@ -772,6 +779,9 @@ pub(crate) fn flush_batch(
             let slot = bufs.slot(item.slot_index);
             let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
             let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
+            if let Some(label) = item.profile_label.as_ref() {
+                crate::cardzones::mark(list, (pso_raw as u64) ^ 0x4db92d8c6400a200, || std::borrow::Cow::Owned(format!("mesh compute: {label}")));
+            }
             let same_pipeline = cur_cs_root == root_raw && cur_cs_pso == pso_raw;
             if cur_cs_root != root_raw {
                 l.SetComputeRootSignature(&item.cs_root);
@@ -957,6 +967,9 @@ pub(crate) fn flush_batch(
             let root_raw = windows::core::Interface::as_raw(&item.gfx_root) as usize;
             let gfx_pso = if ordered(item) { item.indexed_pso.as_ref().unwrap() } else { &item.gfx_pso };
             let pso_raw = windows::core::Interface::as_raw(gfx_pso) as usize;
+            if let Some(label) = item.profile_label.as_ref() {
+                crate::cardzones::mark(list, (pso_raw as u64) ^ 0xc2389c65d8a8d800, || std::borrow::Cow::Owned(format!("mesh raster: {label}")));
+            }
             let same_pipeline = cur_gfx_root == root_raw && cur_gfx_pso == pso_raw;
             if cur_gfx_root != root_raw {
                 l.SetGraphicsRootSignature(&item.gfx_root);

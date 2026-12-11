@@ -6088,6 +6088,7 @@ impl State {
                     gfx_bindings,
                     pre_om: Vec::new(),
                     dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
+                    profile_label: crate::mesh_emu::pipeline_profile_enabled().then(|| p.name.clone()),
                 });
             } else {
                 let mut base = 0u32;
@@ -6120,6 +6121,7 @@ impl State {
                         gfx_bindings: gfx_bindings.clone(),
                         pre_om: Vec::new(),
                         dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
+                        profile_label: crate::mesh_emu::pipeline_profile_enabled().then(|| p.name.clone()),
                     });
                     base += count;
                 }
@@ -6548,6 +6550,7 @@ impl State {
                 gfx_bindings,
                 pre_om: Vec::new(),
                 dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
+                profile_label: crate::mesh_emu::pipeline_profile_enabled().then(|| p.name.clone()),
             });
             if batching {
                 crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);

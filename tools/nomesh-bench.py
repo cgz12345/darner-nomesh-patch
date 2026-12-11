@@ -212,6 +212,8 @@ def record(args):
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if args.duration < 10:
         raise ValueError("measurement must last at least 10 seconds")
+    if args.profile_mesh_pipelines and not args.profile:
+        raise ValueError("mesh pipeline profiling requires --profile")
     if not command:
         raise ValueError("missing launch command after --")
     directory = Path(args.run).resolve()
@@ -225,10 +227,10 @@ def record(args):
                 raise ValueError(f"{name}: golden image hash mismatch")
             golden_folder.mkdir(exist_ok=True)
             shutil.copyfile(golden, golden_folder / (name + ".png"))
-    manifest = {"scenario": scenario, "build": args.build, "mode": args.mode, "fast": args.fast, "mesh_scoped": args.mesh_scoped, "mesh_prune": args.mesh_prune, "mesh_indexed": args.mesh_indexed, "shader_opt": args.shader_opt, "host_float": args.host_float, "profile": args.profile, "duration_s": args.duration, "command": command}
+    manifest = {"scenario": scenario, "build": args.build, "mode": args.mode, "fast": args.fast, "mesh_scoped": args.mesh_scoped, "mesh_prune": args.mesh_prune, "mesh_indexed": args.mesh_indexed, "shader_opt": args.shader_opt, "host_float": args.host_float, "profile": args.profile, "profile_mesh_pipelines": args.profile_mesh_pipelines, "duration_s": args.duration, "command": command}
     write_json(directory / "manifest.json", manifest)
     env = os.environ.copy()
-    env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_MESH_SCOPED_BARRIERS": str(args.mesh_scoped), "LARP_MESH_PRUNE_OUTPUTS": str(args.mesh_prune), "LARP_MESH_EMU_INDEXED": str(args.mesh_indexed), "LARP_SHADER_OPT": str(args.shader_opt), "LARP_HOST_FLOAT": str(args.host_float), "LARP_SKIP_SHADOW_MESH": "0", "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0", "LARP_BENCH_CPU": "1" if args.profile else "0"})
+    env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_MESH_SCOPED_BARRIERS": str(args.mesh_scoped), "LARP_MESH_PRUNE_OUTPUTS": str(args.mesh_prune), "LARP_MESH_EMU_INDEXED": str(args.mesh_indexed), "LARP_SHADER_OPT": str(args.shader_opt), "LARP_HOST_FLOAT": str(args.host_float), "LARP_SKIP_SHADOW_MESH": "0", "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0", "LARP_CARD_MESH_PIPELINES": "1" if args.profile_mesh_pipelines else "0", "LARP_BENCH_CPU": "1" if args.profile else "0"})
     for key in ("LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD", "LARP_DUMP_TARGETS"):
         env.pop(key, None)
     print(f"Recording {directory}. When in the warmed-up scene, run mark from another terminal. Exit the game normally after the measurement.", flush=True)
@@ -443,6 +445,7 @@ def main():
     r.add_argument("--host-float", type=int, choices=range(8), default=0)
     r.add_argument("--duration", type=int, default=60)
     r.add_argument("--profile", action="store_true")
+    r.add_argument("--profile-mesh-pipelines", action="store_true")
     r.add_argument("command", nargs=argparse.REMAINDER)
     m = commands.add_parser("mark")
     m.add_argument("--run", required=True)

@@ -139,3 +139,5 @@ Keep the same save, camera, resolution, upscaler and warmed shader cache; turn F
 | Host float lowering | `--host-float 1` | Translated shader instruction count | Fixed settings and image comparisons |
 
 Use separate `--profile` runs to rank GPU phases, not for headline FPS. The profile reports inclusive CPU phases and GPU time ranked by measured cost. Require two paired windows with at least 3% repeatable native FPS improvement, no dropped-draw regression, no greater than 3% 1% low regression, and the predeclared screenshot criteria. No candidate is enabled by default until measured on real hardware. Register allocation and wave occupancy must still be inspected with vendor counters on the actual GPU, rather than inferred from DXIL size.
+
+For a separate expensive attribution run, add `--profile --profile-mesh-pipelines`. Batched mesh compute and unpack/raster marks then identify the exact pipeline shader names instead of aggregating every mesh draw into two coarse phases. Use the ranked GPU profile to pick the hottest programs for hardware shader analysis. Never use this mode for headline FPS comparisons.

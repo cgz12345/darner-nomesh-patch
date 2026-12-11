@@ -56,3 +56,4 @@ larp-nomesh-mesh-scoped-prep.patch
 larp-nomesh-scoped-benchmark-capture.patch
 larp-nomesh-mesh-prune-fused-index.patch
 larp-nomesh-local-reuse-experiment.patch
+larp-nomesh-mesh-pipeline-profile.patch
