@@ -1,0 +1,92 @@
+diff --git a/crates/larp-hle/src/modules/dsp.rs b/crates/larp-hle/src/modules/dsp.rs
+index b3791c2..d99db61 100644
+--- a/crates/larp-hle/src/modules/dsp.rs
++++ b/crates/larp-hle/src/modules/dsp.rs
+@@ -560,8 +560,7 @@ pub extern "system" fn XDspActivate(
+         }
+         *active += 1;
+     }
+-    let reverb = !std::env::var("LARP_DSP_REVERB").is_ok_and(|v| v.trim() == "0");
+-    let dry = kind == CONVOLUTION && channels == 1 && (!reverb || frames != conv::BLOCK as u32);
++    let reverb = !std::env::var("LARP_DSP_REVERB").is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"));
+     let conv = if kind == CONVOLUTION && channels == 1 && frames == conv::BLOCK as u32 && reverb {
+         let (ir, ir_floats) = (desc.ir, desc.ir_floats);
+         // SAFETY: the title's impulse response, `ir_floats` floats, read
+@@ -572,6 +571,10 @@ pub extern "system" fn XDspActivate(
+     } else {
+         None
+     };
++    let dry = kind == CONVOLUTION && channels == 1 && conv.is_none();
++    if dry && reverb {
++        tracing::debug!(frames, channels, "audio DSP: using dry fallback for unsupported mono convolution block or missing IR");
++    }
+     static IDS: AtomicU32 = AtomicU32::new(0);
+     let async_mode = conv.is_some() && asynchronous();
+     let new = Box::new(Stream {
+@@ -695,11 +698,18 @@ fn run(job: Job) {
+         }
+     } else if !output.is_null() {
+         let mut conv = s.conv.lock().unwrap_or_else(|e| e.into_inner());
++        let mut saved = [0.0; conv::BLOCK];
+         let given = match input.as_deref() {
+             Some(copied) => Some(copied),
+             // SAFETY: synchronous path on title's thread; input block is live.
+             None if !title_input.is_null() && conv.is_some() => {
+-                Some(unsafe { std::slice::from_raw_parts(title_input, conv::BLOCK) })
++                let bytes = conv::BLOCK * std::mem::size_of::<f32>();
++                if (title_input as usize).abs_diff(output as usize) < bytes {
++                    unsafe { std::ptr::copy_nonoverlapping(title_input, saved.as_mut_ptr(), conv::BLOCK) };
++                    Some(saved.as_slice())
++                } else {
++                    Some(unsafe { std::slice::from_raw_parts(title_input, conv::BLOCK) })
++                }
+             }
+             None => None,
+         };
+@@ -760,3 +770,46 @@ pub(crate) fn module() -> HleModule {
+         ],
+     }
+ }
++
++#[cfg(test)]
++mod regression {
++    use super::*;
++
++    #[test]
++    fn missing_mono_ir_passes_dry_samples() {
++        let mut dsp = Dsp { max_streams: 1, active: Mutex::new(0) };
++        let desc = StreamDesc { kind: CONVOLUTION, options: 0, frames: 1024, channels: 1, ir_floats: 0, ir: std::ptr::null() };
++        let mut status = std::ptr::null();
++        let mut stream = std::ptr::null_mut();
++        assert_eq!(XDspActivate(&mut dsp, &desc, &mut status, &mut stream), S_OK);
++        let input = [0.75; conv::BLOCK];
++        let mut output = [0.0; conv::BLOCK];
++        let cmd = Command { gains: [0.5, 0.5], input: input.as_ptr(), output: output.as_mut_ptr(), reserved: 0 };
++        assert_eq!(XDspSubmitCommand(stream, &cmd, std::ptr::null_mut()), S_OK);
++        assert_eq!(output, [0.375; conv::BLOCK]);
++        assert_eq!(unsafe { (*status).completed }, 1);
++        assert_eq!(XDspDeactivate(stream), S_OK);
++    }
++
++    #[test]
++    fn synchronous_convolution_handles_overlap() {
++        let mut ir = vec![0.0; 2 * conv::BLOCK];
++        ir[0] = 0.5;
++        let mut reference = conv::Convolver::new(&ir).unwrap();
++        let input = [0.75; conv::BLOCK];
++        let mut output = [0.0; conv::BLOCK];
++        reference.process(&input, [1.0, 1.0], &mut output);
++        let mut stream = Stream {
++            dsp: std::ptr::null_mut(), frames: conv::BLOCK as u32, channels: 1,
++            status: Box::new(UnsafeCell::new(Status { submitted: 0, completed: 0, reserved: 0, result: S_OK })),
++            id: 0, asynchronous: false, in_flight: AtomicU32::new(0),
++            conv: Mutex::new(conv::Convolver::new(&ir)), dry: false, spare: Mutex::new(Vec::new()),
++        };
++        let mut overlapped = [0.75; conv::BLOCK + 1];
++        let ptr = overlapped.as_mut_ptr();
++        let cmd = Command { gains: [1.0, 1.0], input: ptr, output: unsafe { ptr.add(1) }, reserved: 0 };
++        assert_eq!(XDspSubmitCommand(&mut stream, &cmd, std::ptr::null_mut()), S_OK);
++        assert_eq!(&overlapped[1..], &output);
++        assert_eq!(overlapped[0], 0.75);
++    }
++}

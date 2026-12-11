@@ -6,6 +6,7 @@ on:
       - 'vodka-port/**'
       - 'tools/prepare-vodka-port.py'
       - 'tools/test-vodka-crash.py'
+      - 'tools/test-dsp-portable.py'
       - 'larp/**'
       - 'patches/**'
       - '.github/workflows/vodka-port-integration.yml'
@@ -34,6 +35,8 @@ jobs:
         run: python tools/prepare-vodka-port.py --vodka vodka-base --out vodka-integration --ledger migration.json
       - name: Run portable crash regression tests
         run: python tools/test-vodka-crash.py vodka-integration
+      - name: Run portable DSP regression tests
+        run: python tools/test-dsp-portable.py vodka-integration
       - uses: actions/upload-artifact@v4
         with:
           name: migration-ledger
