@@ -57,14 +57,21 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
+const PHONE_LUX_FNV: u64 = 0x9d88_3fda_e7bb_eed0;
 
 /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
 /// order: a program may have several, each a stretch of its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     let (len, fnv) = (code.len(), code_key(code));
+    let clean_miss = fnv == PHONE_LUX_FNV && super::sites::missed();
+    code_rules_for_key(len, fnv, super::host_uses_wave32(), clean_miss)
+}
+
+fn code_rules_for_key(len: usize, fnv: u64, wave32: bool, clean_miss: bool) -> impl Iterator<Item = &'static Code> {
     CODE.iter()
-        .filter(|r| r.every_host || super::host_uses_wave32())
         .filter(move |r| r.len == len && r.fnv == fnv)
+        .filter(move |r| r.every_host || wave32)
+        .filter(move |r| r.fnv != PHONE_LUX_FNV || clean_miss)
 }
 
 /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
@@ -488,12 +495,13 @@ fn scoped_counted_digest() -> &'static [u8; 32] {
 }
 
 pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bool) -> bool {
-    host_wave32
-        && program.wave64
-        && matches!(
-            program.io,
-            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32
-        )
+    program.stage == crate::native::HwStage::Ms
+        || (host_wave32
+            && program.wave64
+            && matches!(
+                program.io,
+                crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32
+            ))
 }
 
 /// The rules by hash and optional subsystem sources that apply to `container`,
@@ -780,6 +788,48 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn phone_lux_only_on_clean_miss_path() {
+        for host in [false, true] {
+            assert_eq!(code_rules_for_key(7040, PHONE_LUX_FNV, host, false).count(), 0);
+            assert_eq!(code_rules_for_key(7040, PHONE_LUX_FNV, host, true).count(), 3);
+            assert_eq!(code_rules_for_key(7036, PHONE_LUX_FNV, host, true).count(), 0);
+        }
+        let rules: Vec<_> = code_rules_for_key(7040, PHONE_LUX_FNV, true, true).collect();
+        assert_eq!(rules.iter().map(|r| (r.from, r.to)).collect::<Vec<_>>(),
+                   [(0x1638, 0x166c), (0x172c, 0x1734), (0x176c, 0x1798)]);
+        for r in &rules {
+            assert_eq!((r.to - r.from) / 4, r.words.len());
+            let bytes: Vec<_> = r.words.iter().copied().chain([0xbf81_0000]).flat_map(u32::to_le_bytes).collect();
+            let decoded = crate::gfx10::decode(&bytes).unwrap();
+            assert_eq!(decoded.last().unwrap().offset, r.to - r.from);
+        }
+        let constant = rules[0].words[7];
+        assert_eq!(constant, rules[2].words[4]);
+        let factor = |l: f32| {
+            let b = l.to_bits();
+            f32::from_bits((b + (b >> 1)).saturating_sub(constant).max(l.recip().to_bits()))
+        };
+        for l in [1.0_f32, 2.0, 4.0, 8.0, 10.7, 12.0] {
+            assert_eq!(factor(l), l.recip());
+        }
+        assert_eq!(factor(256.0), 8.0);
+        for i in 13..=256 {
+            let l = i as f32;
+            let expected = l.recip().max(l.powf(1.5) / 512.0);
+            assert!((factor(l) / expected - 1.0).abs() < 0.082);
+        }
+    }
+
+    #[test]
+    fn tag13_includes_mesh_vertex_lowering() {
+        let mut p = cs_program(false, [32, 1, 1]);
+        p.stage = crate::native::HwStage::Ms;
+        p.io = crate::native::StageIo::None;
+        assert!(tag13_gate(&p, false));
+        assert!(tag13_gate(&p, true));
+    }
 
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy

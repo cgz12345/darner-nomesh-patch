@@ -64,3 +64,4 @@ larp-nomesh-raw-load-test-fix.patch
 larp-nomesh-fg-backpressure.patch
 larp-nomesh-v071-crash-fixes.patch
 larp-nomesh-v071-xess.patch
+larp-nomesh-v071-upstream-visual.patch
