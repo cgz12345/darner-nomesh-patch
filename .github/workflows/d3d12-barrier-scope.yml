@@ -118,7 +118,11 @@ jobs:
         run: |
           $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter dxc.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
           if (-not $dxc) { throw 'Windows SDK DXC unavailable' }
+          python tests/d3d12-repro/irradiance_miss_test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/d3d12-repro/shadow_no_ray.py $dxc.FullName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc.FullName -T cs_6_6 -E main -HV 2021 -O3 -D LARP_NO_RAY_TRACING=1 -Fo irradiance_shadow_no_ray.dxil larp/shaders/replace/f607780aa8e502d0.compute.hlsl
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify compact prefix ranks
         shell: pwsh
@@ -137,6 +141,8 @@ jobs:
           python tests/d3d12-repro/ambient_source.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\render_compare.exe --ambient
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\render_compare.exe --irradiance
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\render_compare.exe --compact
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

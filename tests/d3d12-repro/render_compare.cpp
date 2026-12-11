@@ -437,6 +437,133 @@ void trace_blend_test() {
     std::puts("WARP ambient: linked camera history, half-grid gather and bounded reprojected trace");
     return 0;
 }
+static int irradiance_miss_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
+    auto code=read("irradiance_shadow_no_ray.dxil");
+    D3D12_ROOT_PARAMETER1 params[3]{};
+    params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[0].Constants={0,0,20};
+    for (UINT i=1;i<3;++i) {
+        params[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[i].Descriptor={251+i,1,D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE};
+    }
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rs{};
+    rs.Version=D3D_ROOT_SIGNATURE_VERSION_1_1;
+    rs.Desc_1_1={3,params,0,nullptr,D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED};
+    ComPtr<ID3DBlob> sig,err;
+    check(D3D12SerializeVersionedRootSignature(&rs,&sig,&err),"irradiance root");
+    ComPtr<ID3D12RootSignature> root;
+    check(dev->CreateRootSignature(0,sig->GetBufferPointer(),sig->GetBufferSize(),IID_PPV_ARGS(&root)),"irradiance signature");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature=root.Get(); desc.CS={code.data(),code.size()};
+    ComPtr<ID3D12PipelineState> pso;
+    check(dev->CreateComputePipelineState(&desc,IID_PPV_ARGS(&pso)),"irradiance no-ray PSO");
+    auto upload=[&](const void* data,UINT64 bytes) {
+        auto r=make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(bytes),D3D12_RESOURCE_STATE_GENERIC_READ);
+        void* mapped=nullptr;
+        check(r->Map(0,nullptr,&mapped),"irradiance upload");
+        std::memcpy(mapped,data,size_t(bytes)); r->Unmap(0,nullptr);
+        return r;
+    };
+    std::array<UINT,64> tables{}, shifts{}, regular{}, alternate{}, counts{};
+    tables[20]=0; tables[32]=1; tables[33]=2; tables[34]=3;
+    tables[37]=4; tables[38]=5; tables[39]=6;
+    for (UINT i=0;i<35;++i) regular[i]=i;
+    alternate[0]=0; alternate[1]=17; alternate[2]=34;
+    counts[0]=35; counts[16]=3;
+    std::array<UINT,512> volume{};
+    volume[1420/4]=8; volume[1424/4]=8;
+    auto bits=[](float x) { UINT u; std::memcpy(&u,&x,4); return u; };
+    for (UINT k=0;k<3;++k) {
+        for (UINT c=0;c<4;++c) volume[(1428+k*16)/4+c]=bits(c==3?1.f:2.f+float(k));
+        volume[(1520+k*16)/4]=bits(1.f);
+    }
+    std::array<UINT,128> sun{};
+    sun[272/4]=bits(0.f); sun[276/4]=bits(0.f); sun[280/4]=bits(-1.f);
+    std::array<UINT,32> config{};
+    config[20/4]=16; config[68/4]=bits(10.f);
+    auto table=upload(tables.data(),sizeof(tables)), shift=upload(shifts.data(),sizeof(shifts));
+    auto vol=upload(volume.data(),sizeof(volume)), list0=upload(regular.data(),sizeof(regular));
+    auto light=upload(sun.data(),sizeof(sun)), count=upload(counts.data(),sizeof(counts));
+    auto list1=upload(alternate.data(),sizeof(alternate)), cfg=upload(config.data(),sizeof(config));
+    std::array<float,64> sentinel{}; sentinel.fill(-7.f);
+    auto initial=upload(sentinel.data(),sizeof(sentinel));
+    auto outdesc=buffer(sizeof(sentinel)); outdesc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    auto out=make(dev,D3D12_HEAP_TYPE_DEFAULT,outdesc,D3D12_RESOURCE_STATE_COPY_DEST);
+    auto result=make(dev,D3D12_HEAP_TYPE_READBACK,buffer(2*sizeof(sentinel)),D3D12_RESOURCE_STATE_COPY_DEST);
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,7,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+    ComPtr<ID3D12DescriptorHeap> heap;
+    check(dev->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&heap)),"irradiance heap");
+    const auto step=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto handle=[&](UINT i) { auto h=heap->GetCPUDescriptorHandleForHeapStart(); h.ptr+=SIZE_T(i)*step; return h; };
+    auto srv=[&](UINT i,ID3D12Resource* r,bool raw) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+        d.Format=raw?DXGI_FORMAT_R32_TYPELESS:DXGI_FORMAT_R32_FLOAT;
+        d.ViewDimension=D3D12_SRV_DIMENSION_BUFFER; d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        d.Buffer.NumElements=UINT(r->GetDesc().Width/4);
+        d.Buffer.Flags=raw?D3D12_BUFFER_SRV_FLAG_RAW:D3D12_BUFFER_SRV_FLAG_NONE;
+        dev->CreateShaderResourceView(r,&d,handle(i));
+    };
+    srv(0,vol.Get(),true); srv(1,list0.Get(),false); srv(2,light.Get(),true);
+    srv(3,count.Get(),false); srv(4,list1.Get(),false); srv(6,cfg.Get(),true);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+    u.Format=DXGI_FORMAT_R32_FLOAT; u.ViewDimension=D3D12_UAV_DIMENSION_BUFFER; u.Buffer.NumElements=64;
+    dev->CreateUnorderedAccessView(out.Get(),nullptr,&u,handle(5));
+    D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    check(dev->CreateCommandQueue(&qd,IID_PPV_ARGS(&queue)),"irradiance queue");
+    ComPtr<ID3D12CommandAllocator> alloc;
+    check(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&alloc)),"irradiance alloc");
+    ComPtr<ID3D12GraphicsCommandList> cmd;
+    check(dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,alloc.Get(),pso.Get(),IID_PPV_ARGS(&cmd)),"irradiance list");
+    auto transition=[&](D3D12_RESOURCE_STATES a,D3D12_RESOURCE_STATES b) {
+        D3D12_RESOURCE_BARRIER barrier{}; barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition={out.Get(),D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,a,b}; cmd->ResourceBarrier(1,&barrier);
+    };
+    ID3D12DescriptorHeap* heaps[]={heap.Get()}; cmd->SetDescriptorHeaps(1,heaps);
+    cmd->SetComputeRootSignature(root.Get());
+    cmd->SetComputeRootShaderResourceView(1,table->GetGPUVirtualAddress());
+    cmd->SetComputeRootShaderResourceView(2,shift->GetGPUVirtualAddress());
+    UINT words[20]{}; words[5]=1024;
+    for (UINT mode=0;mode<2;++mode) {
+        if (mode!=0) transition(D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+        cmd->CopyBufferRegion(out.Get(),0,initial.Get(),0,sizeof(sentinel));
+        transition(D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        words[6]=mode==0?0:16;
+        cmd->SetComputeRoot32BitConstants(0,20,words,0);
+        cmd->Dispatch(2,1,1);
+        transition(D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        cmd->CopyBufferRegion(result.Get(),mode*sizeof(sentinel),out.Get(),0,sizeof(sentinel));
+    }
+    check(cmd->Close(),"irradiance close");
+    ID3D12CommandList* lists[]={cmd.Get()}; queue->ExecuteCommandLists(1,lists);
+    ComPtr<ID3D12Fence> fence;
+    check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"irradiance fence");
+    HANDLE event=CreateEvent(nullptr,FALSE,FALSE,nullptr);
+    check(queue->Signal(fence.Get(),1),"irradiance signal");
+    check(fence->SetEventOnCompletion(1,event),"irradiance event");
+    const DWORD waited=WaitForSingleObject(event,60000); CloseHandle(event);
+    if (waited!=WAIT_OBJECT_0) throw std::runtime_error("irradiance timeout");
+    void* mapped=nullptr; check(result->Map(0,nullptr,&mapped),"irradiance readback");
+    const auto* data=static_cast<const float*>(mapped);
+    for (UINT mode=0;mode<2;++mode) for (UINT i=0;i<64;++i) {
+        const bool active=mode==0?i<35:(i==0||i==17||i==34);
+        if (data[mode*64+i]!=(active?.5f:-7.f)) {
+            std::fprintf(stderr,"irradiance mode=%u probe=%u value=%g\n",mode,i,double(data[mode*64+i]));
+            throw std::runtime_error("irradiance miss or inactive probe output");
+        }
+    }
+    result->Unmap(0,nullptr);
+    for (UINT64 i=0;i<info->GetNumStoredMessages();++i) {
+        SIZE_T n=0; info->GetMessage(i,nullptr,&n);
+        std::vector<char> raw(n); auto* msg=reinterpret_cast<D3D12_MESSAGE*>(raw.data());
+        check(info->GetMessage(i,msg,&n),"irradiance message");
+        if (msg->Severity==D3D12_MESSAGE_SEVERITY_ERROR || msg->Severity==D3D12_MESSAGE_SEVERITY_CORRUPTION) {
+            std::fprintf(stderr,"%s\n",msg->pDescription); return 1;
+        }
+    }
+    std::puts("WARP irradiance: both probe encodings write an unoccluded 0.5; inactive entries unchanged");
+    return 0;
+}
 int main(int argc, char** argv) {
     try {
         ComPtr<ID3D12Debug> debug;
@@ -452,6 +579,7 @@ int main(int argc, char** argv) {
         check(dev.As(&info), "info queue");
         if (argc == 2 && std::strcmp(argv[1], "--compact") == 0) return compact_test(dev.Get(), info.Get());
         if (argc == 2 && std::strcmp(argv[1], "--ambient") == 0) return ambient_history_test(dev.Get(), info.Get());
+        if (argc == 2 && std::strcmp(argv[1], "--irradiance") == 0) return irradiance_miss_test(dev.Get(), info.Get());
         const bool scene = argc == 2 && (std::strcmp(argv[1], "--scene") == 0 || std::strcmp(argv[1], "--scene-amd") == 0);
         const bool guard_gs = argc == 2 && std::strcmp(argv[1], "--guard-gs") == 0;
         const bool guarded = guard_gs || (argc == 2 && (std::strcmp(argv[1], "--amd") == 0 || std::strcmp(argv[1], "--scene-amd") == 0));
