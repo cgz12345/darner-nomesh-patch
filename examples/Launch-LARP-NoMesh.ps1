@@ -125,12 +125,12 @@ if (-not $resolvedGame) {
     if ($Reconfigure -and $StreamBudget -le 0) {
         Write-Host ""
         Write-Host "Optional VRAM streaming budget (MB) — prevents infinite loading on 6 GB cards:" -ForegroundColor Yellow
-        Write-Host "  Enter 3000 for 6 GB GPUs (RX 5600 XT / GTX 1060 6 GB), or any custom MB (e.g. 4500), or press Enter for auto."
+        Write-Host "  Enter 2400 for 6 GB GPUs (RX 5600 XT / GTX 1060 6 GB), or any custom MB (e.g. 4500), or press Enter for auto."
         $vChoice = (Read-Host "Stream budget MB [Enter = auto]").Trim()
         if ($vChoice -match '^\d+$' -and [int]$vChoice -gt 0) {
             $StreamBudget = [int]$vChoice
         } elseif ($vChoice -eq 'y' -or $vChoice -eq 'yes') {
-            $StreamBudget = 3000
+            $StreamBudget = 2400
         }
     }
 

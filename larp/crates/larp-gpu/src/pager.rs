@@ -293,7 +293,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 
 /// The pool budget to lower the title's to: the launch's own where it asked
 /// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
+/// budget derived from the smaller of that and the process's current card budget,
 /// else none (the title's stands). The classification is by the adapter's
 /// physical memory, not the process budget (which moves with other
 /// processes and `--card-budget`): a large card under pressure is not a
@@ -310,7 +310,14 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (if process_budget == 0 { physical } else { process_budget.min(physical) } / 3) & !0xFFFF
+    let available = if process_budget == 0 { physical } else { process_budget.min(physical) };
+    let base = available / 3;
+    let budget = if ((6 << 30)..(8 << 30)).contains(&physical) && process_budget >= (4 << 30) {
+        base.max(2400 << 20)
+    } else {
+        base
+    };
+    budget & !0xFFFF
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -331,7 +338,7 @@ fn budget_from(from: u8) -> &'static str {
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
 /// the place of the title's, retaining category budgets unless scaling is requested. Where the launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
+/// memory is under 10 GiB, a budget based on the smaller of that and the
 /// process's card budget is asked for instead ([`auto_stream_budget`]).
 ///
 /// The title's budgets are constants its graphics init sets by the console
@@ -1796,6 +1803,11 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
         assert_eq!(auto_stream_budget(0, 0, 6 << 30), 2 << 30);
+        assert_eq!(auto_stream_budget(0, 5335 * MIB, 6 << 30), 2400 * MIB);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 6 << 30), 2400 * MIB);
+        assert_eq!(auto_stream_budget(0, 3 << 30, 6 << 30), 1 << 30);
+        assert_eq!(auto_stream_budget(1778 * MIB, 5335 * MIB, 6 << 30), 1778 * MIB);
+        assert_eq!(auto_stream_budget(0, 4 << 30, 4 << 30), ((4 << 30) / 3) & !0xFFFF);
         // A larger adapter whose process budget currently sits below the
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);

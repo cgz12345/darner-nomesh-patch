@@ -319,9 +319,9 @@ fn specular() -> Option<Specular> {
         }
         if !crate::rt::on() {
             tracing::info!(
-                "ambient specular fallback: enabled automatically at 0.75,0.0 (fill=1; set LARP_AMBIENT_SPECULAR=0 to disable)"
+                "ambient specular fallback: enabled automatically at 0.75,0.12 (fill=1; set LARP_AMBIENT_SPECULAR=0 to disable)"
             );
-            return Some(Specular { share: 0.75, sky: 0.0 });
+            return Some(Specular { share: 0.75, sky: 0.12 });
         }
         None
     })
@@ -467,23 +467,27 @@ bool finite1(float v) { return (asuint(v) & 0x7f800000u) != 0x7f800000u; }
 bool finite3(float3 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
 bool finite4(float4 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
 
-float3 smooth_probe(float2 uv, float3 fallback) {
+float3 local_probe(float2 uv, float3 fallback) {
+    fallback = finite3(fallback) ? max(fallback, 0.0) : 0.0;
     if (!(points[POINTS_READY].x > 0.0)) return fallback;
     uint2 grid = ready_grid();
-    float2 p = uv * float2(grid) - 0.5;
-    int2 lo = int2(floor(p));
-    float2 f = frac(p);
-    float3 value = 0.0;
-    [unroll] for (uint k = 0; k < 4; ++k) {
-        int2 offset = int2(k & 1, k >> 1);
-        int2 q = clamp(lo + offset, int2(0, 0), int2(grid) - 1);
-        uint i = (uint(q.y) * grid.x + uint(q.x)) * 3;
-        float3 probe = float3(points[i].w, points[i + 1].w, points[i + 2].w);
-        if (!finite3(probe)) probe = fallback;
-        float weight = (offset.x != 0 ? f.x : 1.0 - f.x) * (offset.y != 0 ? f.y : 1.0 - f.y);
-        value += max(probe, 0.0) * weight;
-    }
-    return value;
+    uint2 q = min(uint2(saturate(uv) * float2(grid)), grid - 1);
+    uint i = (q.y * grid.x + q.x) * 3;
+    float3 probe = float3(points[i].w, points[i + 1].w, points[i + 2].w);
+    return finite3(probe) ? max(probe, 0.0) : fallback;
+}
+
+float3 cap_luma(float3 value, float ceiling) {
+    if (!finite3(value)) return 0.0;
+    value = max(value, 0.0);
+    float has = dot(value, LUMA);
+    return has > max(ceiling, 0.0) ? value * (max(ceiling, 0.0) / has) : value;
+}
+
+float3 mix_specular(float3 found, float3 sky, float share) {
+    found = finite3(found) ? max(found, 0.0) : 0.0;
+    sky = min(cap_luma(sky, dot(found, LUMA)), found);
+    return lerp(found, sky, saturate(share));
 }
 
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
@@ -530,7 +534,8 @@ uint2 probe_grid() {
 float3 blend_trace(float3 found, float4 traced, float scale) {
     if (!finite4(traced) || traced.w <= 0.0) return found;
     float confidence = saturate(traced.w);
-    return found * (1.0 - 0.5 * confidence) + 0.5 * max(traced.rgb, 0.0) * scale;
+    float3 contribution = min(max(traced.rgb, 0.0) * scale, max(found, 0.0) * confidence);
+    return found * (1.0 - 0.5 * confidence) + 0.5 * contribution;
 }
 
 #ifdef SNAPSHOT
@@ -807,7 +812,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h || at.z >= d) return;
     float4 room = cells[CELLS];
     if (room.a == 0.0) return;
-    float3 seen_there = smooth_probe((float2(at.xy) + 0.5) / float2(w, h), room.rgb);
+    float3 seen_there = local_probe((float2(at.xy) + 0.5) / float2(w, h), room.rgb);
     float far = float(at.z) / float(d);
 #ifdef AIR_ROOM
     float seen_luma = max(dot(seen_there, LUMA), 0.0);
@@ -844,7 +849,9 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
-    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    float3 normal = cross(dy, dx);
+    if (!finite3(normal) || dot(normal, normal) <= 1e-16) return;
+    float3 n = normalize(normal);
     if (dot(n, c) > 0.0) n = -n;
     float3 v = normalize(c);
     float3 ray = v - 2.0 * dot(v, n) * n;
@@ -872,11 +879,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.1 * all, 3.0 * all);
     found = lerp(found, cells[CELLS].rgb, MEAN_SHARE) * level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
-    float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, constant);
+    reflected[at.xy] = mix_specular(found, reflected[at.xy], constant);
 }
 #endif
 
@@ -895,14 +898,12 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     float4 room = cells[CELLS];
     if (room.a == 0.0) return;
-    float3 found = lerp(smooth_probe((float2(at.xy) + 0.5) / float2(w, h), room.rgb), room.rgb, 0.2);
+    float3 local = local_probe((float2(at.xy) + 0.5) / float2(w, h), room.rgb);
+    float3 nearby_room = min(cap_luma(room.rgb, dot(local, LUMA)), local);
+    float3 found = lerp(local, nearby_room, 0.2);
     found *= level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
-    float3 was = reflected[at.xy];
-    was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
-    float has = dot(was, LUMA);
-    was *= min(1.0, dot(found, LUMA) / max(has, 1e-6));
-    reflected[at.xy] = lerp(found, was, constant);
+    reflected[at.xy] = mix_specular(found, reflected[at.xy], constant);
 }
 #endif
 

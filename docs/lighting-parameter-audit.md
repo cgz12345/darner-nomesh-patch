@@ -9,7 +9,7 @@ The replacement GI is an estimate from visible screen radiance, not a physically
 | Diffuse floor | 0.15 cap, 0.01 minimum before AO | Heuristic black-room fallback, not guaranteed stock exposure. The luminance response is flat below 0.04, proportional from 0.04 to 0.6, and capped above 0.6. Set `LARP_AMBIENT_FLOOR=0` for a no-floor comparison. |
 | Alpha volume light | 0.5 | Empirical cap on transparent-surface light; may affect foliage and particles. |
 | Air | 1.0 | No arbitrary extra multiplier; separate near-room cap limits haze. |
-| Reflections | 0.75,0.0 | Screen-space fallback, with no additional retained sky fraction by default. The launcher previously forced 0.75,0.12 even when the user explicitly set a different value. Removed that override. |
+| Reflections | 0.75,0.12 | Retain the v0.4.0 default sky share, bounded by each local color channel; explicit user overrides still stand. This is an approximation, not geometric mirror reconstruction. |
 
 The floor's local open factor remains bounded by the AO path (0.55 to 1 in normal operation). Invalid room RGB and luminance, and invalid AO openness, are now sanitized before they participate in the diffuse estimate and floor. The zero-floor setting remains zero. Valid nonnegative inputs retain their previous behavior. Shader-specific `LARP_PS_COLOR_SCALE` is opt-in and already included in the translation cache key. It must not be enabled globally to compensate for missing GI.
 

@@ -233,6 +233,10 @@ void trace_blend_test() {
     cells[TRACE + 1] = float4(blend_trace(base, float4(10, 10, 10, 0), scale), 1);
     cells[TRACE + 2] = float4(blend_trace(0, float4(0.8, 0.4, 0.2, 1), 0), 1);
     cells[TRACE + 3] = float4(blend_trace(base, float4(asfloat(0x7fc00000u), 1, 1, 1), scale), 1);
+    cells[TRACE + 4] = float4(blend_trace(base, float4(80,40,20,1), scale), 1);
+    cells[TRACE + 5] = float4(blend_trace(base, float4(0,0,100,1), scale), 1);
+    cells[TRACE + 6] = float4(mix_specular(base, float3(0,0,100), 0.12), 1);
+    cells[TRACE + 7] = float4(mix_specular(base, base, 0.12), 1);
 }
 #endif
 )";
@@ -243,7 +247,7 @@ void trace_blend_test() {
     auto input = make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(bytes+pbytes+16),D3D12_RESOURCE_STATE_GENERIC_READ);
     auto output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(2*bytes+2*pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
     auto mean_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(4*32),D3D12_RESOURCE_STATE_COPY_DEST);
-    auto blend_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(64),D3D12_RESOURCE_STATE_COPY_DEST);
+    auto blend_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(128),D3D12_RESOURCE_STATE_COPY_DEST);
     void* mapped = nullptr;
     check(input->Map(0,nullptr,&mapped),"ambient input");
     std::memset(mapped,0,size_t(bytes+pbytes));
@@ -367,7 +371,7 @@ void trace_blend_test() {
     mean_sample(3);
     dispatch(blend.Get(),1,1);
     transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyBufferRegion(blend_output.Get(),0,cells.Get(),UINT64(traced)*16,64);
+    list->CopyBufferRegion(blend_output.Get(),0,cells.Get(),UINT64(traced)*16,128);
     check(list->Close(),"ambient close");
     ID3D12CommandList* lists[]={list.Get()}; queue->ExecuteCommandLists(1,lists);
     ComPtr<ID3D12Fence> fence; check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"ambient fence");
@@ -415,10 +419,22 @@ void trace_blend_test() {
     check(blend_output->Map(0,nullptr,&mapped),"ambient blend readback");
     const auto* mixed=static_cast<const float*>(mapped);
     const float expected[3]={.8f*.72f*.55f,.4f*.72f*.55f,.2f*.72f*.55f};
-    for (UINT i=0;i<4;++i)
+    for (UINT i=0;i<5;++i)
         for (UINT c=0;c<3;++c)
             if (!std::isfinite(mixed[i*4+c]) || std::abs(mixed[i*4+c]-(i==2?0.f:expected[c]))>1e-5f)
                 throw std::runtime_error("ambient trace scaling or invalid-confidence fallback");
+    float luma=0, base_luma=0;
+    const float weights[]={0.2126f,0.7152f,0.0722f};
+    for (UINT c=0;c<3;++c) {
+        if (!std::isfinite(mixed[20+c]) || mixed[20+c]<0) throw std::runtime_error("invalid blue trace");
+        luma+=mixed[20+c]*weights[c]; base_luma+=expected[c]*weights[c];
+    }
+    if (luma>base_luma+1e-5f) throw std::runtime_error("bright trace increased local exposure");
+    for (UINT c=0;c<3;++c) {
+        if (mixed[20+c]>expected[c]+1e-5f || !std::isfinite(mixed[24+c]) ||
+            mixed[24+c]>expected[c]+1e-5f || std::abs(mixed[28+c]-expected[c])>1e-5f)
+            throw std::runtime_error("blue trace or sky channel exceeded local energy");
+    }
     blend_output->Unmap(0,nullptr);
     check(light_readback->Map(0,nullptr,&mapped),"ambient light readback");
     for (UINT y=0;y<36;++y) for (UINT x=0;x<64;++x) {

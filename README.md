@@ -122,7 +122,7 @@ The full package contains the dedicated `dittosr/` runtime, separate from AMD's 
 
 - Extract each version into a new folder. Back up your own `data/` (including saves) and launcher configuration before migrating; never overwrite the only copy. Keep the new build's shader replacements/runtime together. A new version may need to generate its own cache; do not copy an incompatible shader/pipeline cache.
 - For an identical build moved to another drive, move the entire standalone folder, including `data/`, `cache/` and the launcher JSON; check the saved game path. The usual first-launch shader compilation is distinct from a crash.
-- Keep full shadows, automatic streaming/memory selection, approximate barycentrics, the write-combined mirror disabled, and frame generation off initially. If a 6 GB card stalls on loading, try `-StreamBudget 3000` with reduced texture detail. A streaming budget is not a total VRAM cap.
+- Keep full shadows, automatic streaming/memory selection, approximate barycentrics, the write-combined mirror disabled, and frame generation off initially. If a 6 GB card stalls on loading, try `-StreamBudget 2400` first, with reduced texture detail if needed. A streaming budget is not a total VRAM cap.
 - If repeated F10 changes cause lower FPS or higher latency, restart with the chosen settings. Test only one change per run. For a crash, attach the log from `-DebugDred`, the release version, driver, settings and exact location/action. See [Discussions](https://github.com/cgz12345/larp-nomesh-patch/discussions) and [Issues](https://github.com/cgz12345/larp-nomesh-patch/issues); there is no official chat group.
 
 **Preview-only experiments (all off by default):**
@@ -269,7 +269,7 @@ Long-session memory maintenance:
 | `LARP_LOOP_EXIT` / `LARP_JOIN_EDGES` | `1` (Windows) / `0` (Wine) | Loop exit & empty-edge merging for AMD register pressure (cuts VGPR spills from 256 → 72) |
 | `LARP_COHERENT_VIEWS` | `1` (AMD) / `0` (NVIDIA) | Globally coherent UAV handles across `s_barrier` on AMD RDNA WGP |
 | `LARP_SKIP_SHADOW_MESH` | `0` | `0`: full shadows; `far` / `keep=2`: keep near cascades 0–1, skip far 2+; `keep=1`: keep cascade 0 only; `1`: skip all square shadow mesh passes |
-| `LARP_AMBIENT_SPECULAR` | `0.75,0.0` (non-RT) / off (RT) | Screen-space reflection fallback after `CS_RayMiss`; explicit settings are respected by the launcher |
+| `LARP_AMBIENT_SPECULAR` | `0.75,0.12` (non-RT) / off (RT) | Screen-space reflection fallback after `CS_RayMiss`; explicit settings are respected by the launcher |
 | `LARP_AMBIENT_FLOOR` | `0.15` (non-RT) / `0` (RT) | Upper cap for scene-adaptive non-RT GI floor (`0` disables completely) |
 | `LARP_PROMPTS` | `auto` | Force controller/keyboard prompts (`xbox`, `ps`, `keys`, `auto`) |
 | `LARP_DSP_REVERB` | `1` | Set `0` to bypass heavy CPU audio reverb |

@@ -8,6 +8,7 @@ The candidate branch `v070-release-prep` derives from the green `vodka-perf` com
 
 - [ ] Confirm owner approval and compare native FPS, p99 frame time/1% low, visual output, load times, and extended-session stability on the exact candidate build.
 - [ ] Compare 0.6.1 and the low-FPS candidate with FG off, then each available FG backend at stable 5–15 native FPS. Check generated/presented/skipped counters, frame spacing, camera cuts, HUD, crash logs, and motion artifacts; include 500 ms and longer stalls and resolution changes. Do not infer hardware FG quality from cadence eligibility.
+- [ ] Test issue #11 on a 6 GiB adapter with automatic and explicitly requested stream budgets; verify pause menu, map, phone, mission overlays, and the first mission without allocating beyond physical capacity. Test #16/#17/#18 skin highlights, reflection noise, mirrors, window exposure with native/TAA and FG off, comparing v0.4.0, v0.6.1 and candidate.
 - [ ] Confirm no additional v0.6.3 fixes have landed since the baseline; integrate and re-run gates if needed.
 - [ ] Confirm the candidate head is unchanged, no v0.7.0 tag/release exists, and main can fast-forward without discarding concurrent changes.
 - [ ] Require successful push runs of `d3d12-barrier-scope.yml`, `nomesh-benchmark.yml` and `build-test.yml` for the exact candidate SHA.

@@ -162,7 +162,8 @@ def blend_trace(found, trace, confidence, scale, share=.5):
     valid = np.isfinite(trace).all(axis=-1) & np.isfinite(confidence) & (confidence > 0)
     c = np.where(valid, np.clip(confidence, 0, 1), 0)
     rgb = np.where(valid[...,None], np.maximum(trace, 0), 0)
-    return found*(1-share*c[...,None]) + share*rgb*np.asarray(scale)[...,None]
+    contribution = np.minimum(rgb*np.asarray(scale)[...,None], np.maximum(found,0)*c[...,None])
+    return found*(1-share*c[...,None]) + share*contribution
 
 
 def production_hybrid(local, mean, openness, sky, trace, confidence, share=.5):
