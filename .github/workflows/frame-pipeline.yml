@@ -93,3 +93,18 @@ jobs:
             combined.csv
             combined-report.json
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: whole-frame-v100-test-kit
+          path: |
+            frame_pipeline.exe
+            baseline.hlsl
+            candidate.hlsl
+            D3D12/*.dll
+            tests/d3d12-repro/frame_scene.hlsl
+            tools/frame-pipeline-report.py
+            tools/run-frame-pipeline.py
+            tools/temporal-light-report.py
+            docs/frame-pipeline-benchmark.md
+          if-no-files-found: error

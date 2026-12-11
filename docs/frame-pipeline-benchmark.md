@@ -41,3 +41,17 @@ python tools/run-frame-pipeline.py --exe frame_pipeline.exe --baseline baseline.
 The runner alternates order A/B, B/A, A/B and reports median paired total GPU time change and red retention difference. It disables raw-frame disk output while retaining GPU timing and quality metrics; run the 256x144 CI-style image-quality test separately.
 
 First experiment: the dynamic nested coherent-gather loop reduced diffuse error (p99 absolute error 0.000122) but **increased** total WARP GPU time by about 19%. It is rejected. The chromatic proxy simultaneously improved offscreen retention to 0.2962 and reduced red RMSE to 0.30758 (25.3% less), with low red spill (outside-reference p99 0.00522). The next experiment replaces the nested loop with a single 64-lane prefix compaction of coherent/incoherent cells and a contiguous gather list. The report now separates world-only and packed-gather-only configurations and records actual packed cell count.
+
+## Packed-gather result (Windows D3D12 WARP, same-run 32-frame A/B, 256x144)
+
+| Configuration | Mean GPU ms | P99 GPU ms | Median gather ms | Median sampled cells | Offscreen red retention | Offscreen red RMSE |
+|---|---:|---:|---:|---:|---:|---:|
+| Released 0.7.0 | 72.34 | 81.13 | 55.13 | 2304 | 0.000 | 0.41150 |
+| Candidate, switches off | 72.20 | 82.39 | 55.56 | 2304 | 0.000 | 0.41150 |
+| World cache only | 73.25 | 83.37 | 56.44 | 2304 | 0.296 | 0.30758 |
+| Packed gather only | 61.36 | 70.85 | 46.34 | 1735.5 | 0.000 | 0.41150 |
+| Both | 62.35 | 74.88 | 47.13 | 1735.5 | 0.296 | 0.30758 |
+
+Combined mean GPU frame time is 13.8% lower than release, and the red reflection error is 25.3% lower; visible reflection retention is 1.0 for every configuration. The p99 diffuse absolute error versus the released shaders is 0.000122 in linear RGB; outside-reference red p99 rises from 0.00443 to 0.00522. The frame-discontinuity test clears cached reflection immediately. Source: [workflow 48815257388](https://github.com/cgz12345/larp-nomesh-patch/actions/runs/48815257388). These values are synthetic WARP measurements. No V100 FPS gain or real-game fix is claimed.
+
+The development package's experimental profile can be started with `Play-LARP-NoMesh.cmd -ViewLightTest`. It enables both tested algorithms and disables built-in frame generation. Ordinary launch retains the existing defaults. At the same save and settings, compare a normal launch with the test profile (and separately with FG off for the baseline); check the log for `world lighting cache: validated opaque depth and camera`. If this message never appears, the actual game's depth/camera binding was not confirmed and the safe neutral fallback remains. Use the native real-game benchmark and screenshot analysis above, not the synthetic equivalent FPS, for release qualification.

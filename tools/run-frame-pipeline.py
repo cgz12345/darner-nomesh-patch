@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -51,6 +52,7 @@ def main():
         pair["offscreen_retention_delta"]=pair["B"]["offscreen_retention"]-pair["A"]["offscreen_retention"]
         runs.append(pair)
     result={"adapter":args.adapter,"resolution":[args.width,args.height],"pairs":runs,
+            "sha256":{k:hashlib.sha256(v.read_bytes()).hexdigest() for k,v in (("exe",args.exe),("baseline",args.baseline),("candidate",args.candidate))},
             "median_gpu_change_pct":statistics.median(r["gpu_change_pct"] for r in runs),
             "median_offscreen_retention_delta":statistics.median(r["offscreen_retention_delta"] for r in runs)}
     (out/"suite.json").write_text(json.dumps(result,indent=2)+"\n",encoding="utf-8")

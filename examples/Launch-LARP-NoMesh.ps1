@@ -33,6 +33,7 @@ param(
     [ValidateRange(-1, 60000)]
     [int]$PipelineWaitMs = -1,
     [switch]$DebugDred,
+    [switch]$ViewLightTest,
     [switch]$Reconfigure
 )
 
@@ -192,6 +193,12 @@ if ([string]::IsNullOrWhiteSpace($env:LARP_DSP_REVERB)) { $env:LARP_DSP_REVERB =
 
 if ($PipelineWaitMs -ge 0) { $env:LARP_PIPELINE_WAIT_MS = [string]$PipelineWaitMs }
 
+if ($ViewLightTest) {
+    $env:LARP_AMBIENT_COHERENT_GATHER = '1'
+    $env:LARP_AMBIENT_WORLD_CACHE = '1'
+    $env:LARP_FRAME_GENERATION = 'off'
+}
+
 if ($DebugDred) {
     $env:LARP_D3D12_DRED = '1'
     $env:LARP_D3D12_DEBUG = '1'
@@ -219,6 +226,7 @@ Write-Host "  Log     : $logFile"
 Write-Host "  DittoSR : $(if ($env:LARP_DITTOSR_PATH) { $env:LARP_DITTOSR_PATH } else { 'runtime not found' })"
 Write-Host "  Shadows : $ShadowMode | Console: $Console | StreamBudget: $(if ($StreamBudget -gt 0) { "$StreamBudget MB" } else { 'auto' })"
 Write-Host "  CardBudget: $(if ($CardBudget -gt 0) { "$CardBudget MB" } else { 'auto' }) | PipelineWait: $(if ($env:LARP_PIPELINE_WAIT_MS) { "$env:LARP_PIPELINE_WAIT_MS ms" } else { 'default' })"
+if ($ViewLightTest) { Write-Host "  Experiment: packed gather + world light cache (FG off)" -ForegroundColor Yellow }
 Write-Host "  Keys    : F10=Settings, F9=FPS Overlay, F7=First-Person; Alt+Enter=Fullscreen"
 Write-Host "============================================================" -ForegroundColor Cyan
 
