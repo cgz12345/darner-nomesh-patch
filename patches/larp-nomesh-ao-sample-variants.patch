@@ -1,7 +1,7 @@
-diff --git a/larp/crates/larp-gpu/src/ambient.rs b/larp/crates/larp-gpu/src/ambient.rs
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
 index e682f4f..d36df27 100644
---- a/larp/crates/larp-gpu/src/ambient.rs
-+++ b/larp/crates/larp-gpu/src/ambient.rs
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
 @@ -1231,6 +1231,30 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
  
  #ifdef RAISE
@@ -83,10 +83,10 @@ index e682f4f..d36df27 100644
              ("KEEP\n#define WORLD_CACHE", s!("keep")),
              ("PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER", s!("place")),
              ("WORLD_UPDATE", s!("world_update")),
-diff --git a/larp/crates/larp-gpu/src/pipeline/manifest.rs b/larp/crates/larp-gpu/src/pipeline/manifest.rs
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
 index 4c21ab4..3100e3c 100644
---- a/larp/crates/larp-gpu/src/pipeline/manifest.rs
-+++ b/larp/crates/larp-gpu/src/pipeline/manifest.rs
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
 @@ -48,7 +48,7 @@ const RECORD: usize = 32;
  
  /// Variables of these names change nothing a blob's name follows from:

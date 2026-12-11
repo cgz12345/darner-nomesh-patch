@@ -506,6 +506,52 @@ fn indexed_unpack_plan(plan: &[UnpackOutput]) -> bool {
         && matches!(o.src, OutputSource::Vertex { .. } | OutputSource::Zero))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MeshOutputMask {
+    pub(super) vertex: Vec<bool>,
+    pub(super) primitive: Vec<bool>,
+}
+
+impl MeshOutputMask {
+    pub(super) fn retains(&self, primitive: bool, slot: u32) -> bool {
+        let slots = if primitive { &self.primitive } else { &self.vertex };
+        slots.get(slot as usize).copied().unwrap_or(true)
+    }
+}
+
+fn output_mask(emu: &MeshEmu, plan: &[UnpackOutput]) -> Result<MeshOutputMask, ShaderError> {
+    let mut mask = MeshOutputMask {
+        vertex: vec![false; emu.vertex_dwords as usize],
+        primitive: vec![false; emu.prim_dwords as usize],
+    };
+    for load in attribute_loads(plan).0 {
+        let slots = match load.base {
+            LoadBase::Vertex | LoadBase::Corner(_) => &mut mask.vertex,
+            LoadBase::Prim => &mut mask.primitive,
+        };
+        let start = load.offset as usize;
+        let end = start + usize::from(load.cols);
+        if let Some(used) = slots.get_mut(start..end) {
+            used.fill(true);
+        } else {
+            return Err(ShaderError::Unsupported { offset: 0, what: "mesh output mask exceeds the output record" });
+        }
+    }
+    if mesh_position_guard_enabled() {
+        let (stride, offset) = emu.position_guard_layout().ok_or(ShaderError::Unsupported { offset: 0, what: "mesh position guard without valid layout" })?;
+        let start = ((offset - emu.vertex_offset_bytes()) / 4) as usize;
+        if stride == 0 || start + 4 > mask.vertex.len() {
+            return Err(ShaderError::Unsupported { offset: 0, what: "mesh position guard outside output mask" });
+        }
+        mask.vertex[start..start + 4].fill(true);
+    }
+    Ok(mask)
+}
+
+pub(super) fn mesh_output_mask(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<MeshOutputMask, ShaderError> {
+    output_mask(emu, &build_output_plan(emu, ps_dxil)?)
+}
+
 pub(super) fn vertex_plan(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<UnpackOutput>, ShaderError> {
     let plan = build_output_plan(emu, ps_dxil)?;
     if plan.iter().any(|o| matches!(o.src, OutputSource::Corner { .. })) {
@@ -897,6 +943,47 @@ mod tests {
         let unwound = std::panic::catch_unwind(|| lower::with_mesh_index_only(|| panic!("scope test")));
         assert!(unwound.is_err());
         assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
+    fn output_pruning_translation_preserves_layout_and_restores_scope() {
+        use super::super::{emit, lower};
+        let full = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true; 4], primitive: vec![] }, || fixture_fast_mesh(0, &[], emit)).unwrap();
+        let pruned = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true, true, true, false], primitive: vec![] }, || fixture_fast_mesh(0, &[], emit)).unwrap();
+        assert_eq!(full.mesh_emu, pruned.mesh_emu);
+        assert_ne!(full.dxil, pruned.dxil);
+        assert!(!lower::mesh_fast_translation());
+        let unwound = std::panic::catch_unwind(|| lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![], primitive: vec![] }, || panic!("scope test")));
+        assert!(unwound.is_err());
+        assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
+    fn output_pruning_retains_system_and_corner_attributes() {
+        let mut emu = sample_emu();
+        emu.vertex_dwords = 12;
+        emu.prim_dwords = 4;
+        let plan = vec![
+            UnpackOutput {
+                sig: SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(0), col: 0, cols: 4, usage: 15, half: false },
+                src: OutputSource::Vertex { dword_offset: 0, avail_cols: 4 },
+            },
+            UnpackOutput {
+                sig: SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 2, usage: 3, half: false },
+                src: OutputSource::Corner { k: 2, dword_offset: 6, avail_cols: 2 },
+            },
+            UnpackOutput {
+                sig: SigElement { name: "TEXCOORD".into(), index: 1, kind: 0, comp: 5, interp: 1, row: Some(2), col: 0, cols: 1, usage: 1, half: false },
+                src: OutputSource::Prim { dword_offset: 2, avail_cols: 1 },
+            },
+        ];
+        let mask = output_mask(&emu, &plan).unwrap();
+        assert_eq!(mask.vertex, vec![true,true,true,true,false,false,true,true,false,false,false,false]);
+        assert_eq!(mask.primitive, vec![false,false,true,false]);
+        let shadow = mesh_output_mask(&emu, None).unwrap();
+        assert_eq!(shadow.vertex.iter().filter(|&&v| v).count(), 4);
+        assert!(!shadow.primitive.iter().any(|&v| v));
+        assert!(mask.retains(false, 20));
     }
 
     #[test]

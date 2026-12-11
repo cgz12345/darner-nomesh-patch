@@ -1,7 +1,7 @@
-diff --git a/larp/crates/larp-gpu/src/ambient.rs b/larp/crates/larp-gpu/src/ambient.rs
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
 index 27c2bb1..f9c3737 100644
---- a/larp/crates/larp-gpu/src/ambient.rs
-+++ b/larp/crates/larp-gpu/src/ambient.rs
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
 @@ -1047,7 +1047,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
  #else
      uint count=CELLS;

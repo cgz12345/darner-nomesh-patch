@@ -1,7 +1,7 @@
-diff --git a/larp/crates/larp-gpu/src/ambient.rs b/larp/crates/larp-gpu/src/ambient.rs
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
 index fc37601..b50344b 100644
---- a/larp/crates/larp-gpu/src/ambient.rs
-+++ b/larp/crates/larp-gpu/src/ambient.rs
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
 @@ -427,7 +427,7 @@ cbuffer Set : register(b0) {
      uint frame_lo;
      uint frame_hi; uint camera_valid; float camera_near; float camera_tan;

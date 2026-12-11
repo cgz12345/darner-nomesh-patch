@@ -54,7 +54,9 @@ def rows(path):
     with Path(path).open(encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
         expected = {"elapsed_us", "window", "frame_us", "local_used_bytes", "local_budget_bytes", "shared_used_bytes", "fast_draws_total", "dropped_draws_total"}
-        if set(reader.fieldnames or []) not in (expected, expected | {"mesh_scoped_barriers_total"}):
+        optional = {"mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total"}
+        fields = set(reader.fieldnames or [])
+        if not expected <= fields <= expected | optional:
             raise ValueError(f"{path}: wrong frame CSV schema")
         for row in reader:
             if None in row or any(v is None for v in row.values()):
@@ -91,7 +93,7 @@ def summarize_frames(path, start_s, duration_s, window=None):
         if delta is None or abs((b - a) - delta) > 2:
             raise ValueError(f"{path}: interrupted frame sequence or incomplete CSV")
     metrics = frame_metrics(intervals)
-    for key in ("fast_draws_total", "dropped_draws_total", "mesh_scoped_barriers_total"):
+    for key in ("fast_draws_total", "dropped_draws_total", "mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total"):
         if key not in samples[0]:
             continue
         series = [r[key] for r in samples]
@@ -223,10 +225,10 @@ def record(args):
                 raise ValueError(f"{name}: golden image hash mismatch")
             golden_folder.mkdir(exist_ok=True)
             shutil.copyfile(golden, golden_folder / (name + ".png"))
-    manifest = {"scenario": scenario, "build": args.build, "mode": args.mode, "fast": args.fast, "mesh_scoped": args.mesh_scoped, "profile": args.profile, "duration_s": args.duration, "command": command}
+    manifest = {"scenario": scenario, "build": args.build, "mode": args.mode, "fast": args.fast, "mesh_scoped": args.mesh_scoped, "mesh_prune": args.mesh_prune, "mesh_indexed": args.mesh_indexed, "shader_opt": args.shader_opt, "host_float": args.host_float, "profile": args.profile, "duration_s": args.duration, "command": command}
     write_json(directory / "manifest.json", manifest)
     env = os.environ.copy()
-    env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_MESH_SCOPED_BARRIERS": str(args.mesh_scoped), "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0", "LARP_BENCH_CPU": "1" if args.profile else "0"})
+    env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_MESH_SCOPED_BARRIERS": str(args.mesh_scoped), "LARP_MESH_PRUNE_OUTPUTS": str(args.mesh_prune), "LARP_MESH_EMU_INDEXED": str(args.mesh_indexed), "LARP_SHADER_OPT": str(args.shader_opt), "LARP_HOST_FLOAT": str(args.host_float), "LARP_SKIP_SHADOW_MESH": "0", "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0", "LARP_BENCH_CPU": "1" if args.profile else "0"})
     for key in ("LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD", "LARP_DUMP_TARGETS"):
         env.pop(key, None)
     print(f"Recording {directory}. When in the warmed-up scene, run mark from another terminal. Exit the game normally after the measurement.", flush=True)
@@ -282,7 +284,7 @@ def compare(args):
     if any(m["profile"] for m in manifest_list):
         raise ValueError("profiling runs cannot be used for headline FPS comparison")
     for group in (reference, candidate):
-        if len({(r[1]["build"], r[1]["fast"], r[1].get("mesh_scoped", 0)) for r in group}) != 1:
+        if len({(r[1]["build"], r[1]["fast"], r[1].get("mesh_scoped", 0), r[1].get("mesh_prune", 0), r[1].get("mesh_indexed", 0), r[1].get("shader_opt", 127), r[1].get("host_float", 0)) for r in group}) != 1:
             raise ValueError("build or switch changed within a mode")
     failures, image_results, paired = [], [], []
     for i, (a, b) in enumerate(zip(reference, candidate), 1):
@@ -297,6 +299,12 @@ def compare(args):
                 failures.append(f"pair {i}: {r[1]['mode']} scoped barriers not observed in measurement window")
             if not r[1].get("mesh_scoped", 0) and r[2].get("mesh_scoped_barriers", 0):
                 failures.append(f"pair {i}: unexpected scoped barriers in {r[1]['mode']}")
+            for switch, counter in (("mesh_prune", "mesh_pruned_draws"), ("mesh_indexed", "mesh_indexed_draws")):
+                enabled, active = r[1].get(switch, 0), r[2].get(counter, 0)
+                if enabled and not active:
+                    failures.append(f"pair {i}: {r[1]['mode']} {switch} not observed in measurement window")
+                if not enabled and active:
+                    failures.append(f"pair {i}: unexpected {switch} in {r[1]['mode']}")
         if b[2]["dropped_per_frame"] > a[2]["dropped_per_frame"] + args.max_dropped_regression:
             failures.append(f"pair {i}: more dropped draws")
         paired.append({
@@ -404,6 +412,7 @@ def profile(args):
         if not manifest["profile"]:
             raise ValueError(f"{path}: run must be recorded with --profile")
         metric = summarize_phases(directory / "frames.phases.csv", manifest["start_s"], manifest["duration_s"])
+        metric["ranked_gpu_phases"] = [{"phase": name, "ms_per_frame": ms} for name, ms in sorted(metric["ms_per_frame"].items(), key=lambda item: -item[1])]
         if (directory / "frames.cpu.csv").is_file():
             metric["cpu"] = summarize_cpu(directory / "frames.cpu.csv", manifest["start_s"], manifest["duration_s"])
         if manifest["fast"] and not frame["fast_draws"]:
@@ -428,6 +437,10 @@ def main():
     r.add_argument("--mode", choices=["baseline", "candidate"], required=True)
     r.add_argument("--fast", type=int, choices=[0, 1], required=True)
     r.add_argument("--mesh-scoped", type=int, choices=[0, 1], default=0)
+    r.add_argument("--mesh-prune", type=int, choices=[0, 1], default=0)
+    r.add_argument("--mesh-indexed", type=int, choices=[0, 1], default=0)
+    r.add_argument("--shader-opt", type=int, choices=range(256), default=127)
+    r.add_argument("--host-float", type=int, choices=range(8), default=0)
     r.add_argument("--duration", type=int, default=60)
     r.add_argument("--profile", action="store_true")
     r.add_argument("command", nargs=argparse.REMAINDER)

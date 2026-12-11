@@ -589,6 +589,7 @@ fn mesh_fast_interface_matches(a: &larp_shader::emit::HostShader, b: &larp_shade
 /// Compute + unpack-VS pipeline state for a mesh shader emulated on GPUs
 /// without hardware mesh shaders (`LARP_MESH_EMULATION=1`).
 pub(crate) struct EmulatedMeshPipeline {
+    pub(crate) pruned_outputs: bool,
     pub(crate) batch_safe: bool,
     pub(crate) fast_indirect_safe: bool,
     pub(crate) info: larp_shader::emit::MeshEmu,
@@ -943,20 +944,39 @@ impl HostPipeline {
                     return None;
                 }
             };
-            let cs_code = D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ms_translated.host.dxil.as_ptr().cast(),
-                BytecodeLength: ms_translated.host.dxil.len(),
+            let ps_translated = stages.get(1).and_then(|&(s, _, sq)| translation(s, sq));
+            let ps_dxil = ps_translated.map(|t| t.host.dxil.as_slice());
+            let create_cs = |dxil: &[u8]| {
+                let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+                    ..Default::default()
+                };
+                let cs_name = super::blobs::name("mesh-emu-cs", &cs_root_blob, &[dxil], "");
+                super::blobs::pipeline(&cs_name, "mesh-emu-cs", |cached| unsafe {
+                    host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
+                })
             };
-            let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: borrowed pointer never released by desc.
-                pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
-                CS: cs_code,
-                ..Default::default()
-            };
-            let cs_name = super::blobs::name("mesh-emu-cs", &cs_root_blob, &[&ms_translated.host.dxil], "");
-            let cs_pso = match super::blobs::pipeline(&cs_name, "mesh-emu-cs", |cached| unsafe {
-                host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
-            }) {
+            let pruned = (|| {
+                if !std::env::var_os("LARP_MESH_PRUNE_OUTPUTS").is_some_and(|v| v == "1")
+                    || ms_translated.replaced || quad_stage.is_some()
+                {
+                    return None;
+                }
+                let mut cs = crate::shader_cache::mesh_output_pruned_shader(&ms_shader.container, &emu_meta, ps_dxil).ok()?;
+                if !mesh_fast_interface_matches(&ms_translated.host, &cs)
+                    || cs.mesh_emu.as_ref() != Some(&emu_meta)
+                {
+                    return None;
+                }
+                let mut validator = larp_shader::emit::validator::Validator::load(larp_shader::emit::validator::Validator::default_path().as_deref()).ok()?;
+                validator.validate(&mut cs.dxil).ok()?;
+                let pso = create_cs(&cs.dxil).ok()?;
+                tracing::info!(?shaders, depth_only = ps_dxil.is_none(), "mesh output pruning enabled for pipeline");
+                Some(pso)
+            })();
+            let pruned_outputs = pruned.is_some();
+            let cs_pso = match pruned.map(Ok).unwrap_or_else(|| create_cs(&ms_translated.host.dxil)) {
                 Ok(pso) => pso,
                 Err(e) => {
                     if e.code() != windows::Win32::Foundation::E_ABORT {
@@ -968,9 +988,6 @@ impl HostPipeline {
             };
             crate::host::name(&cs_pso, || format!("mesh-emu-cs {shaders:?}"));
 
-            // 2. Unpack vertex shader (`vs_6_6`) matched to the title's PS (if any).
-            let ps_translated = stages.get(1).and_then(|&(s, _, sq)| translation(s, sq));
-            let ps_dxil = ps_translated.map(|t| t.host.dxil.as_slice());
             let unpack_vs = match larp_shader::emit::unpack_vertex_shader(&emu_meta, ps_dxil) {
                 Ok(vs) => vs,
                 Err(e) => {
@@ -1261,6 +1278,7 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 mesh_emu: Some(EmulatedMeshPipeline {
+                    pruned_outputs,
                     batch_safe,
                     fast_indirect_safe,
                     info: emu_meta,

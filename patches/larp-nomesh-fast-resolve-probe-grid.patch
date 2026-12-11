@@ -1,7 +1,7 @@
-diff --git a/larp/crates/larp-gpu/src/ambient.rs b/larp/crates/larp-gpu/src/ambient.rs
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
 index f9c3737..e682f4f 100644
---- a/larp/crates/larp-gpu/src/ambient.rs
-+++ b/larp/crates/larp-gpu/src/ambient.rs
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
 @@ -454,7 +454,10 @@ RWStructuredBuffer<float4> points : register(u2);
  
  uint2 ready_grid() {
@@ -197,10 +197,10 @@ index f9c3737..e682f4f 100644
              ("KEEP\n#define WORLD_CACHE", s!("keep")),
              ("PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER", s!("place")),
              ("WORLD_UPDATE", s!("world_update")),
-diff --git a/larp/crates/larp-gpu/src/pipeline/manifest.rs b/larp/crates/larp-gpu/src/pipeline/manifest.rs
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
 index b16eb07..4c21ab4 100644
---- a/larp/crates/larp-gpu/src/pipeline/manifest.rs
-+++ b/larp/crates/larp-gpu/src/pipeline/manifest.rs
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
 @@ -48,7 +48,7 @@ const RECORD: usize = 32;
  
  /// Variables of these names change nothing a blob's name follows from:

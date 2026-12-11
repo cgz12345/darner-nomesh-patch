@@ -512,10 +512,20 @@ thread_local! {
     static MESH_VS: std::cell::RefCell<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>> = const { std::cell::RefCell::new(None) };
     static MESH_INDEX_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_VS_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MESH_OUTPUT_MASK: std::cell::RefCell<Option<super::mesh_emu::MeshOutputMask>> = const { std::cell::RefCell::new(None) };
 }
 pub(super) fn mesh_fast_translation() -> bool {
-    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some())
+    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some()) || MESH_OUTPUT_MASK.with(|v| v.borrow().is_some())
 }
+pub(super) fn with_mesh_output_mask<R>(mask: super::mesh_emu::MeshOutputMask, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<super::mesh_emu::MeshOutputMask>);
+    impl Drop for Reset {
+        fn drop(&mut self) { MESH_OUTPUT_MASK.replace(self.0.take()); }
+    }
+    let _reset = Reset(MESH_OUTPUT_MASK.replace(Some(mask)));
+    f()
+}
+
 pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
     let _reset = MeshScopeReset(Some(MESH_VS_INDEXED.replace(true)), None, None);
     f()
@@ -15976,7 +15986,6 @@ impl<'a> Lower<'a> {
         if (primitive && self.vs.is_some()) || (MESH_INDEX_ONLY.get() && (!primitive || MESH_VS_INDEXED.get())) { return Ok(()); }
         let mut items: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(stores.len());
         for &(id, col, value, half) in stores {
-            let x = self.i32_of(value)?;
             let slot = {
                 let m = self.mesh_emu.as_mut().expect("mesh emu");
                 let (sigs, offsets) = if primitive {
@@ -15987,8 +15996,13 @@ impl<'a> Lower<'a> {
                 sigs[id].usage |= 1 << col;
                 offsets[id] + u32::from(col)
             };
+            if !MESH_OUTPUT_MASK.with(|m| m.borrow().as_ref().is_none_or(|mask| mask.retains(primitive, slot))) {
+                continue;
+            }
+            let x = self.i32_of(value)?;
             items.push((slot, x, half));
         }
+        if items.is_empty() { return Ok(()); }
         items.sort_by_key(|&(slot, _, _)| slot);
         let mut deduped: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(items.len());
         for item in items {

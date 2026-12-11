@@ -119,6 +119,29 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(bench.compare(args), 1)
         self.assertIn("scoped barriers not observed", " ".join(bench.read_json(out)["failures"]))
 
+    def test_extended_mesh_counters_require_candidate_activity(self):
+        a1 = self.make_run("a1", "baseline", fast=False)
+        a2 = self.make_run("a2", "baseline", fast=False)
+        b1 = self.make_run("b1", "candidate", delta=18_000, fast=False)
+        b2 = self.make_run("b2", "candidate", delta=18_000, fast=False)
+        for folder in (b1, b2):
+            path = folder / "frames.csv"
+            manifest = bench.read_json(folder / "manifest.json")
+            manifest.update(mesh_prune=1, mesh_indexed=1)
+            bench.write_json(folder / "manifest.json", manifest)
+            with path.open(newline="") as file:
+                entries = list(csv.DictReader(file))
+            for i, entry in enumerate(entries):
+                entry.update(mesh_pruned_draws_total=str(i), mesh_indexed_draws_total=str(i if folder == b1 else 0))
+            with path.open("w", newline="") as file:
+                writer = csv.DictWriter(file, fieldnames=list(entries[0]))
+                writer.writeheader()
+                writer.writerows(entries)
+        out = self.root / "report.json"
+        args = SimpleNamespace(baseline=[a1, a2], candidate=[b1, b2], out=out, min_fps_improvement=3, max_low_regression=3, max_memory_regression=128, max_dropped_regression=0)
+        self.assertEqual(bench.compare(args), 1)
+        self.assertIn("mesh_indexed not observed", " ".join(bench.read_json(out)["failures"]))
+
     def test_profile_only_complete_intervals(self):
         path = self.root / "phases.csv"
         path.write_text("elapsed_us,frames,phase,ms_per_frame,stretches_per_frame,longest_ms\n1000000,10,phaseA,100,1,100\n5000000,40,phaseA,100,1,100\n10000000,50,phaseA,2,1,2\n15000000,100,phaseA,5,1,5\n20000000,50,phaseA,100,1,100\n")

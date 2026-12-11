@@ -1,7 +1,7 @@
-diff --git a/larp/crates/larp-gpu/src/ambient.rs b/larp/crates/larp-gpu/src/ambient.rs
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
 index 8ce611a..27c2bb1 100644
---- a/larp/crates/larp-gpu/src/ambient.rs
-+++ b/larp/crates/larp-gpu/src/ambient.rs
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
 @@ -580,7 +580,10 @@ float3 blend_trace(float3 found, float4 traced, float scale) {
      return found * (1.0 - 0.5 * confidence) + 0.5 * contribution;
  }
@@ -233,10 +233,10 @@ index 8ce611a..27c2bb1 100644
              ("KEEP\n#define WORLD_CACHE", s!("keep")),
              ("PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER", s!("place")),
              ("WORLD_UPDATE", s!("world_update")),
-diff --git a/larp/crates/larp-gpu/src/pipeline/manifest.rs b/larp/crates/larp-gpu/src/pipeline/manifest.rs
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
 index bb55604..b16eb07 100644
---- a/larp/crates/larp-gpu/src/pipeline/manifest.rs
-+++ b/larp/crates/larp-gpu/src/pipeline/manifest.rs
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
 @@ -48,7 +48,7 @@ const RECORD: usize = 32;
  
  /// Variables of these names change nothing a blob's name follows from:

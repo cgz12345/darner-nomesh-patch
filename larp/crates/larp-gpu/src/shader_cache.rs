@@ -149,6 +149,13 @@ fn mesh_vertex_scope(rules: &[u8; 32], emu: &MeshEmu, ps: Option<&[u8]>) -> [u8;
     *hash.finalize().as_bytes()
 }
 
+pub(crate) fn mesh_output_pruned_shader(container: &[u8], emu: &MeshEmu, ps: Option<&[u8]>) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_output_pruned(c, emu, ps).map_err(|e| e.to_string());
+    if CACHE.get().is_none() { return translate(container); }
+    let scope = mesh_vertex_scope(&larp_shader::emit::rules_for(container), emu, ps);
+    translation_scoped(container, "mesh-output-pruned.dxil", &scope, translate)
+}
+
 pub(crate) fn mesh_vertex_shader(container: &[u8], emu: &MeshEmu, ps: Option<&[u8]>, indexed: bool) -> Result<HostShader, String> {
     let translate = |c: &[u8]| {
         (if indexed {

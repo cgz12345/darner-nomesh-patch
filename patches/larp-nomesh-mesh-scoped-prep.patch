@@ -1,7 +1,7 @@
-diff --git a/larp/crates/larp-gpu/src/draw.rs b/larp/crates/larp-gpu/src/draw.rs
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
 index 4b15df7..e2e30b6 100644
---- a/larp/crates/larp-gpu/src/draw.rs
-+++ b/larp/crates/larp-gpu/src/draw.rs
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
 @@ -6067,6 +6067,7 @@ impl State {
                      direct_groups: total,
                      direct_base: 0,
@@ -26,10 +26,10 @@ index 4b15df7..e2e30b6 100644
                  args_off,
                  cap,
                  max_primitives: emu.info.max_primitives,
-diff --git a/larp/crates/larp-gpu/src/mesh_emu.rs b/larp/crates/larp-gpu/src/mesh_emu.rs
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
 index 7060145..ebceba2 100644
---- a/larp/crates/larp-gpu/src/mesh_emu.rs
-+++ b/larp/crates/larp-gpu/src/mesh_emu.rs
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
 @@ -25,6 +25,9 @@ pub(crate) static STAT_DIRECT_VERTS: AtomicU64 = AtomicU64::new(0);
  pub(crate) static STAT_FAST_DIRECT: AtomicU64 = AtomicU64::new(0);
  pub(crate) static STAT_FAST_INDIRECT: AtomicU64 = AtomicU64::new(0);

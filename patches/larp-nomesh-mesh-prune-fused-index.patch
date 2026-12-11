@@ -1,0 +1,649 @@
+diff --git a/crates/larp-gpu/build.rs b/crates/larp-gpu/build.rs
+index 2303a3e..be03148 100644
+--- a/crates/larp-gpu/build.rs
++++ b/crates/larp-gpu/build.rs
+@@ -316,6 +316,8 @@ fn compile(
+     let run = command
+         .arg("-I")
+         .arg(fsr3.join("include/gpu"))
++        .arg("-I")
++        .arg(fsr3.join("../../api/internal/gpu"))
+         .arg("-Fo")
+         .arg(to)
+         .arg(fsr3.join(format!(
+diff --git a/crates/larp-gpu/src/benchmark.rs b/crates/larp-gpu/src/benchmark.rs
+index 574a4ea..55dddd6 100644
+--- a/crates/larp-gpu/src/benchmark.rs
++++ b/crates/larp-gpu/src/benchmark.rs
+@@ -21,6 +21,8 @@ static CAPTURE: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
+ static FAST: AtomicU64 = AtomicU64::new(0);
+ static DROPPED: AtomicU64 = AtomicU64::new(0);
+ static MESH_SCOPED: AtomicU64 = AtomicU64::new(0);
++static MESH_PRUNED: AtomicU64 = AtomicU64::new(0);
++static MESH_INDEXED: AtomicU64 = AtomicU64::new(0);
+ const CPU_NAMES: [&str; 7] = ["submission", "plan_card_order", "late_blocked", "copyback_record", "mesh_batch_record", "heap_upload_send", "descriptor_sweep"];
+ static CPU_NS: [AtomicU64; CPU_NAMES.len()] = [const { AtomicU64::new(0) }; CPU_NAMES.len()];
+ static CPU_CALLS: [AtomicU64; CPU_NAMES.len()] = [const { AtomicU64::new(0) }; CPU_NAMES.len()];
+@@ -84,6 +86,9 @@ pub(crate) fn mesh_scoped_barrier() {
+     MESH_SCOPED.fetch_add(1, Relaxed);
+ }
+ 
++pub(crate) fn mesh_pruned_draw() { MESH_PRUNED.fetch_add(1, Relaxed); }
++pub(crate) fn mesh_indexed_draw() { MESH_INDEXED.fetch_add(1, Relaxed); }
++
+ fn capture() -> Option<&'static Mutex<Capture>> {
+     CAPTURE.get_or_init(|| {
+         let path = std::env::var_os("LARP_BENCH_CSV")?;
+@@ -94,7 +99,7 @@ fn capture() -> Option<&'static Mutex<Capture>> {
+                 return None;
+             }
+         });
+-        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total").and_then(|_| file.flush()).is_err() {
++        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total,mesh_pruned_draws_total,mesh_indexed_draws_total").and_then(|_| file.flush()).is_err() {
+             tracing::warn!(?path, "benchmark CSV header could not be written");
+             return None;
+         }
+@@ -117,9 +122,11 @@ pub(crate) fn record(window: usize, now: Instant, interval: Duration) {
+     let fast = FAST.load(Relaxed);
+     let dropped = DROPPED.load(Relaxed);
+     let scoped = MESH_SCOPED.load(Relaxed);
++    let pruned = MESH_PRUNED.load(Relaxed);
++    let indexed = MESH_INDEXED.load(Relaxed);
+     let written = match memory {
+-        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped}", local[1], local[0], shared[1]),
+-        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped}"),
++        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped},{pruned},{indexed}", local[1], local[0], shared[1]),
++        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped},{pruned},{indexed}"),
+     };
+     if written.and_then(|_| if sample { c.file.flush() } else { Ok(()) }).is_err() {
+         c.failed = true;
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e2e30b6..fc4241d 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -6073,6 +6073,7 @@ impl State {
+                     max_primitives: emu.info.max_primitives,
+                     group_bytes: emu.info.group_bytes(),
+                     cs_pso: emu.cs_pso.clone(),
++                    pruned_outputs: emu.pruned_outputs,
+                     cs_root: emu.cs_root.clone(),
+                     cs_uav_param: emu.cs_uav_param,
+                     cs_base_param: emu.cs_base_param,
+@@ -6104,6 +6105,7 @@ impl State {
+                         max_primitives: emu.info.max_primitives,
+                         group_bytes: emu.info.group_bytes(),
+                         cs_pso: emu.cs_pso.clone(),
++                        pruned_outputs: emu.pruned_outputs,
+                         cs_root: emu.cs_root.clone(),
+                         cs_uav_param: emu.cs_uav_param,
+                         cs_base_param: emu.cs_base_param,
+@@ -6164,6 +6166,7 @@ impl State {
+                 out_before,
+                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+             );
++            if emu.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
+             // SAFETY: an open list with `emu.cs_root` bound and live buffers.
+             unsafe {
+                 l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+@@ -6530,6 +6533,7 @@ impl State {
+                 max_primitives: emu.info.max_primitives,
+                 group_bytes: emu.info.group_bytes(),
+                 cs_pso: emu.cs_pso.clone(),
++                pruned_outputs: emu.pruned_outputs,
+                 cs_root: emu.cs_root.clone(),
+                 cs_uav_param: emu.cs_uav_param,
+                 cs_base_param: emu.cs_base_param,
+@@ -6656,6 +6660,7 @@ impl State {
+             );
+             return false;
+         }
++        if emu.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
+         // SAFETY: an open list with `emu.cs_root` bound and live indirect buffers.
+         unsafe {
+             l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index 3ac76ee..0e60a57 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -360,6 +360,7 @@ pub(crate) struct PendingMeshDraw {
+     pub(crate) max_primitives: u32,
+     pub(crate) group_bytes: u32,
+     pub(crate) cs_pso: ID3D12PipelineState,
++    pub(crate) pruned_outputs: bool,
+     pub(crate) cs_root: ID3D12RootSignature,
+     pub(crate) cs_uav_param: u32,
+     pub(crate) cs_base_param: Option<u32>,
+@@ -575,7 +576,9 @@ pub(crate) fn flush_batch(
+     let legacy_compact = compact_enabled() && items.iter().all(fits);
+     let indexed_draw = |item: &PendingMeshDraw| ordered(item) || legacy_compact;
+     let use_compact = items.iter().any(indexed_draw);
+-    let needs_prep = |item: &PendingMeshDraw| item.direct_groups == 0 || indexed_draw(item);
++    let needs_prep = |item: &PendingMeshDraw| item.direct_groups == 0 || (indexed_draw(item) && !ordered(item));
++    let needs_compact_prep = |item: &PendingMeshDraw| indexed_draw(item) && needs_prep(item);
++    let has_compact_prep = items.iter().any(|item| needs_compact_prep(item));
+     if use_compact {
+         STAT_PREP_SKIPPED.fetch_add(items.iter().filter(|item| !needs_prep(item)).count() as u64, Ordering::Relaxed);
+     }
+@@ -591,16 +594,18 @@ pub(crate) fn flush_batch(
+         let mut to_prep_uav: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
+             [None; RING * 2];
+         let mut n_prep_uav = 0usize;
+-        for item in items.iter().filter(|item| needs_prep(item)) {
++        for item in items.iter().filter(|item| needs_prep(item) || indexed_draw(item)) {
+             let slot = bufs.slot(item.slot_index);
+-            let ind_before = list.mesh_emu_take_indirect(item.slot_index);
+-            if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
+-                to_prep_uav[n_prep_uav] = Some((
+-                    &slot.indirect,
+-                    ind_before,
+-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+-                ));
+-                n_prep_uav += 1;
++            if needs_prep(item) {
++                let ind_before = list.mesh_emu_take_indirect(item.slot_index);
++                if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
++                    to_prep_uav[n_prep_uav] = Some((
++                        &slot.indirect,
++                        ind_before,
++                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    ));
++                    n_prep_uav += 1;
++                }
+             }
+             if !indexed_draw(item) {
+                 continue;
+@@ -621,30 +626,32 @@ pub(crate) fn flush_batch(
+         }
+ 
+         // Phase 1: Initialize `compact` header (and `indirect` for indirect draws) in ONE PSO bind.
+-        unsafe {
+-            l.SetComputeRootSignature(&bufs.prep_compact_root);
+-            l.SetPipelineState(&bufs.prep_compact_pso);
+-            for item in items.iter().filter(|item| indexed_draw(item)) {
+-                let slot = bufs.slot(item.slot_index);
+-                let consts: [u32; 4] = [
+-                    item.cap,
+-                    item.max_primitives,
+-                    item.args_off,
+-                    item.direct_groups,
+-                ];
+-                l.SetComputeRoot32BitConstants(0, 4, consts.as_ptr().cast(), 0);
+-                l.SetComputeRootShaderResourceView(
+-                    1,
+-                    if item.direct_groups == 0 { item.args_base } else { bufs.dummy_srv_va },
+-                );
+-                l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+-                l.SetComputeRootUnorderedAccessView(3, slot.compact_va);
+-                note_dred(list, || format!(
+-                    "mesh_emu prep compact slot={} ind={:#x} comp={:#x} {}",
+-                    slot.index, slot.indirect_va, slot.compact_va,
+-                    item.dred_label.as_deref().unwrap_or("")
+-                ));
+-                l.Dispatch(1, 1, 1);
++        if has_compact_prep {
++            unsafe {
++                l.SetComputeRootSignature(&bufs.prep_compact_root);
++                l.SetPipelineState(&bufs.prep_compact_pso);
++                for item in items.iter().filter(|item| needs_compact_prep(item)) {
++                    let slot = bufs.slot(item.slot_index);
++                    let consts: [u32; 4] = [
++                        item.cap,
++                        item.max_primitives,
++                        item.args_off,
++                        item.direct_groups,
++                    ];
++                    l.SetComputeRoot32BitConstants(0, 4, consts.as_ptr().cast(), 0);
++                    l.SetComputeRootShaderResourceView(
++                        1,
++                        if item.direct_groups == 0 { item.args_base } else { bufs.dummy_srv_va },
++                    );
++                    l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
++                    l.SetComputeRootUnorderedAccessView(3, slot.compact_va);
++                    note_dred(list, || format!(
++                        "mesh_emu prep compact slot={} ind={:#x} comp={:#x} {}",
++                        slot.index, slot.indirect_va, slot.compact_va,
++                        item.dred_label.as_deref().unwrap_or("")
++                    ));
++                    l.Dispatch(1, 1, 1);
++                }
+             }
+         }
+ 
+@@ -761,6 +768,7 @@ pub(crate) fn flush_batch(
+     let mut prev_cs: Option<&PendingMeshDraw> = None;
+     unsafe {
+         for item in items {
++            if item.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
+             let slot = bufs.slot(item.slot_index);
+             let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
+             let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
+@@ -854,11 +862,11 @@ pub(crate) fn flush_batch(
+     // + `D3D12_DRAW_INDEXED_ARGUMENTS`) so 60-80% culled triangles never enter IA/VS.
+     if use_compact {
+         crate::cardzones::own(list, "mesh emulation compact");
+-        if scoped_barriers_enabled() {
+-            scoped_uav_barriers(l, items.iter().filter(|item| indexed_draw(item)).map(|item| &bufs.slot(item.slot_index).compact));
++        if has_compact_prep && scoped_barriers_enabled() {
++            scoped_uav_barriers(l, items.iter().filter(|item| needs_compact_prep(item)).map(|item| &bufs.slot(item.slot_index).compact));
+             STAT_SCOPED_BARRIERS.fetch_add(1, Ordering::Relaxed);
+             crate::benchmark::mesh_scoped_barrier();
+-        } else {
++        } else if has_compact_prep {
+             uav_barrier_all(l);
+             STAT_GLOBAL_BARRIERS.fetch_add(1, Ordering::Relaxed);
+         }
+@@ -878,15 +886,16 @@ pub(crate) fn flush_batch(
+                 }
+                 let slot = bufs.slot(item.slot_index);
+                 let (vertex_stride, position_offset) = if ordered(item) { item.indexed_guard.unwrap_or((0, 0)) } else { (0, 0) };
+-                let consts: [u32; 6] = [
++                let consts: [u32; 7] = [
+                     item.max_primitives,
+                     item.group_bytes,
+                     max_compact_indices,
+                     if ordered(item) { item.max_vertices } else { 0 },
+                     vertex_stride,
+                     position_offset,
++                    if is_ordered { item.direct_groups * item.max_primitives } else { 0 },
+                 ];
+-                l.SetComputeRoot32BitConstants(0, if is_ordered { 6 } else { 4 }, consts.as_ptr().cast(), 0);
++                l.SetComputeRoot32BitConstants(0, if is_ordered { 7 } else { 4 }, consts.as_ptr().cast(), 0);
+                 l.SetComputeRootShaderResourceView(1, slot.output_va);
+                 l.SetComputeRootUnorderedAccessView(2, slot.compact_va);
+                 note_dred(list, || format!(
+@@ -987,7 +996,7 @@ pub(crate) fn flush_batch(
+                 continue;
+             }
+             if indexed_draw(item) {
+-                if ordered(item) { STAT_INDEXED_UNPACK.fetch_add(1, Ordering::Relaxed); }
++                if ordered(item) { STAT_INDEXED_UNPACK.fetch_add(1, Ordering::Relaxed); crate::benchmark::mesh_indexed_draw(); }
+                 note_dred(list, || {
+                     format!(
+                         "mesh_emu draw compact slot={} out={:#x} comp={:#x} {}",
+@@ -1407,6 +1416,7 @@ cbuffer OrderedIndexArgs : register(b0) {
+     uint max_vertices;
+     uint vertex_stride;
+     uint position_offset;
++    uint direct_prims;
+ };
+ 
+ ByteAddressBuffer mesh_out : register(t0);
+@@ -1414,10 +1424,18 @@ RWByteAddressBuffer out_comp : register(u0);
+ 
+ [numthreads(128, 1, 1)]
+ void main(uint3 gtid : SV_DispatchThreadID) {
+-    uint total_prims = out_comp.Load(20);
++    uint total_prims = direct_prims != 0u ? direct_prims : out_comp.Load(20);
+     uint limit = (max_compact_indices / 3u) * 3u;
+     uint tri = gtid.x;
+-    if (tri == 0u) out_comp.Store(0, min(total_prims * 3u, limit));
++    if (tri == 0u) {
++        uint count = min(total_prims * 3u, limit);
++        if (direct_prims != 0u) {
++            out_comp.Store4(0, uint4(count, 1u, 0u, 0u));
++            out_comp.Store3(16, uint3(0u, total_prims, 0u));
++        } else {
++            out_comp.Store(0, count);
++        }
++    }
+     if (tri >= total_prims || tri >= limit / 3u) return;
+     uint g = tri / max_primitives;
+     uint p = tri - g * max_primitives;
+@@ -1551,7 +1569,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+     let (prep_compact_root, prep_compact_pso) = create_prep_compact_pipeline(&h.device)?;
+     let (compact_root, compact_pso) = create_compact_pipeline(&h.device, COMPACT_SOURCE, 4)?;
+     let ordered_index = if indexed_unpack_enabled() {
+-        let pipeline = create_compact_pipeline(&h.device, ORDERED_INDEX_SOURCE, 6);
++        let pipeline = create_compact_pipeline(&h.device, ORDERED_INDEX_SOURCE, 7);
+         if pipeline.is_none() {
+             tracing::warn!("ordered mesh index compute pipeline unavailable; using baseline");
+         }
+@@ -2462,30 +2480,31 @@ mod tests {
+             transition(&list, &slot.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+             unsafe { list.CopyBufferRegion(&slot.output, 0, &output, 0, output_bytes) };
+             transition(&list, &slot.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++            let fused_direct = indexed && direct;
+             if compact {
+                 assert!(compact_fits(bufs.compact_bytes, groups, emu.max_primitives));
+-                transitions(&list, &[
+-                    (&slot.indirect, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+-                    (&slot.compact, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+-                ]);
+-                let prep = [5u32, emu.max_primitives, 0, if direct { groups } else { 0 }];
+-                unsafe {
+-                    list.SetComputeRootSignature(&bufs.prep_compact_root);
+-                    list.SetPipelineState(&bufs.prep_compact_pso);
+-                    list.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
+-                    list.SetComputeRootShaderResourceView(1, args_va);
+-                    list.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+-                    list.SetComputeRootUnorderedAccessView(3, slot.compact_va);
+-                    list.Dispatch(1, 1, 1);
+-                }
+-                transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+-                if scoped_barriers_enabled() {
+-                    scoped_uav_barriers(&list, std::iter::once(&slot.compact));
+-                } else {
+-                    uav_barrier_all(&list);
++                transition(&list, &slot.compact, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++                if !fused_direct {
++                    transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++                    let prep = [5u32, emu.max_primitives, 0, if direct { groups } else { 0 }];
++                    unsafe {
++                        list.SetComputeRootSignature(&bufs.prep_compact_root);
++                        list.SetPipelineState(&bufs.prep_compact_pso);
++                        list.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
++                        list.SetComputeRootShaderResourceView(1, args_va);
++                        list.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
++                        list.SetComputeRootUnorderedAccessView(3, slot.compact_va);
++                        list.Dispatch(1, 1, 1);
++                    }
++                    transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
++                    if scoped_barriers_enabled() {
++                        scoped_uav_barriers(&list, std::iter::once(&slot.compact));
++                    } else {
++                        uav_barrier_all(&list);
++                    }
+                 }
+                 let (stride, offset) = if guard { emu.position_guard_layout().unwrap() } else { (0, 0) };
+-                let c = [emu.max_primitives, group_bytes, ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32, if indexed { emu.max_vertices } else { 0 }, stride, offset];
++                let c = [emu.max_primitives, group_bytes, ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32, if indexed { emu.max_vertices } else { 0 }, stride, offset, if fused_direct { groups * emu.max_primitives } else { 0 }];
+                 unsafe {
+                     let (root, pso) = if indexed {
+                         let (root, pso) = bufs.ordered_index.as_ref().expect("ordered index pipeline");
+@@ -2493,7 +2512,7 @@ mod tests {
+                     } else { (&bufs.compact_root, &bufs.compact_pso) };
+                     list.SetComputeRootSignature(root);
+                     list.SetPipelineState(pso);
+-                    list.SetComputeRoot32BitConstants(0, if indexed { 6 } else { 4 }, c.as_ptr().cast(), 0);
++                    list.SetComputeRoot32BitConstants(0, if indexed { 7 } else { 4 }, c.as_ptr().cast(), 0);
+                     list.SetComputeRootShaderResourceView(1, slot.output_va);
+                     list.SetComputeRootUnorderedAccessView(2, slot.compact_va);
+                     if direct {
+@@ -2551,7 +2570,9 @@ mod tests {
+                 transition(&list, &slot.compact, COMPACT_READ_STATE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                 unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride, &slot.compact, 0, read_stride) };
+                 transition(&list, &slot.compact, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+-                transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
++                if !fused_direct {
++                    transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COMMON);
++                }
+             } else {
+                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                 unsafe { list.CopyBufferRegion(&readback, i as u64 * read_stride, &slot.indirect, 0, 36) };
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 416375d..bf75956 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -589,6 +589,7 @@ fn mesh_fast_interface_matches(a: &larp_shader::emit::HostShader, b: &larp_shade
+ /// Compute + unpack-VS pipeline state for a mesh shader emulated on GPUs
+ /// without hardware mesh shaders (`LARP_MESH_EMULATION=1`).
+ pub(crate) struct EmulatedMeshPipeline {
++    pub(crate) pruned_outputs: bool,
+     pub(crate) batch_safe: bool,
+     pub(crate) fast_indirect_safe: bool,
+     pub(crate) info: larp_shader::emit::MeshEmu,
+@@ -943,20 +944,39 @@ impl HostPipeline {
+                     return None;
+                 }
+             };
+-            let cs_code = D3D12_SHADER_BYTECODE {
+-                pShaderBytecode: ms_translated.host.dxil.as_ptr().cast(),
+-                BytecodeLength: ms_translated.host.dxil.len(),
+-            };
+-            let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+-                // SAFETY: borrowed pointer never released by desc.
+-                pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
+-                CS: cs_code,
+-                ..Default::default()
++            let ps_translated = stages.get(1).and_then(|&(s, _, sq)| translation(s, sq));
++            let ps_dxil = ps_translated.map(|t| t.host.dxil.as_slice());
++            let create_cs = |dxil: &[u8]| {
++                let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
++                    pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
++                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
++                    ..Default::default()
++                };
++                let cs_name = super::blobs::name("mesh-emu-cs", &cs_root_blob, &[dxil], "");
++                super::blobs::pipeline(&cs_name, "mesh-emu-cs", |cached| unsafe {
++                    host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
++                })
+             };
+-            let cs_name = super::blobs::name("mesh-emu-cs", &cs_root_blob, &[&ms_translated.host.dxil], "");
+-            let cs_pso = match super::blobs::pipeline(&cs_name, "mesh-emu-cs", |cached| unsafe {
+-                host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
+-            }) {
++            let pruned = (|| {
++                if !std::env::var_os("LARP_MESH_PRUNE_OUTPUTS").is_some_and(|v| v == "1")
++                    || ms_translated.replaced || quad_stage.is_some()
++                {
++                    return None;
++                }
++                let mut cs = crate::shader_cache::mesh_output_pruned_shader(&ms_shader.container, &emu_meta, ps_dxil).ok()?;
++                if !mesh_fast_interface_matches(&ms_translated.host, &cs)
++                    || cs.mesh_emu.as_ref() != Some(&emu_meta)
++                {
++                    return None;
++                }
++                let mut validator = larp_shader::emit::validator::Validator::load(larp_shader::emit::validator::Validator::default_path().as_deref()).ok()?;
++                validator.validate(&mut cs.dxil).ok()?;
++                let pso = create_cs(&cs.dxil).ok()?;
++                tracing::info!(?shaders, depth_only = ps_dxil.is_none(), "mesh output pruning enabled for pipeline");
++                Some(pso)
++            })();
++            let pruned_outputs = pruned.is_some();
++            let cs_pso = match pruned.map(Ok).unwrap_or_else(|| create_cs(&ms_translated.host.dxil)) {
+                 Ok(pso) => pso,
+                 Err(e) => {
+                     if e.code() != windows::Win32::Foundation::E_ABORT {
+@@ -968,9 +988,6 @@ impl HostPipeline {
+             };
+             crate::host::name(&cs_pso, || format!("mesh-emu-cs {shaders:?}"));
+ 
+-            // 2. Unpack vertex shader (`vs_6_6`) matched to the title's PS (if any).
+-            let ps_translated = stages.get(1).and_then(|&(s, _, sq)| translation(s, sq));
+-            let ps_dxil = ps_translated.map(|t| t.host.dxil.as_slice());
+             let unpack_vs = match larp_shader::emit::unpack_vertex_shader(&emu_meta, ps_dxil) {
+                 Ok(vs) => vs,
+                 Err(e) => {
+@@ -1261,6 +1278,7 @@ impl HostPipeline {
+                 quad_stage: quad_stage.is_some(),
+                 card_name: std::sync::OnceLock::new(),
+                 mesh_emu: Some(EmulatedMeshPipeline {
++                    pruned_outputs,
+                     batch_safe,
+                     fast_indirect_safe,
+                     info: emu_meta,
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index f9b421a..bfe28b5 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -149,6 +149,13 @@ fn mesh_vertex_scope(rules: &[u8; 32], emu: &MeshEmu, ps: Option<&[u8]>) -> [u8;
+     *hash.finalize().as_bytes()
+ }
+ 
++pub(crate) fn mesh_output_pruned_shader(container: &[u8], emu: &MeshEmu, ps: Option<&[u8]>) -> Result<HostShader, String> {
++    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_output_pruned(c, emu, ps).map_err(|e| e.to_string());
++    if CACHE.get().is_none() { return translate(container); }
++    let scope = mesh_vertex_scope(&larp_shader::emit::rules_for(container), emu, ps);
++    translation_scoped(container, "mesh-output-pruned.dxil", &scope, translate)
++}
++
+ pub(crate) fn mesh_vertex_shader(container: &[u8], emu: &MeshEmu, ps: Option<&[u8]>, indexed: bool) -> Result<HostShader, String> {
+     let translate = |c: &[u8]| {
+         (if indexed {
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 8085d70..fa0daa0 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -512,10 +512,20 @@ thread_local! {
+     static MESH_VS: std::cell::RefCell<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>> = const { std::cell::RefCell::new(None) };
+     static MESH_INDEX_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+     static MESH_VS_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    static MESH_OUTPUT_MASK: std::cell::RefCell<Option<super::mesh_emu::MeshOutputMask>> = const { std::cell::RefCell::new(None) };
+ }
+ pub(super) fn mesh_fast_translation() -> bool {
+-    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some())
++    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some()) || MESH_OUTPUT_MASK.with(|v| v.borrow().is_some())
+ }
++pub(super) fn with_mesh_output_mask<R>(mask: super::mesh_emu::MeshOutputMask, f: impl FnOnce() -> R) -> R {
++    struct Reset(Option<super::mesh_emu::MeshOutputMask>);
++    impl Drop for Reset {
++        fn drop(&mut self) { MESH_OUTPUT_MASK.replace(self.0.take()); }
++    }
++    let _reset = Reset(MESH_OUTPUT_MASK.replace(Some(mask)));
++    f()
++}
++
+ pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
+     let _reset = MeshScopeReset(Some(MESH_VS_INDEXED.replace(true)), None, None);
+     f()
+@@ -15976,7 +15986,6 @@ impl<'a> Lower<'a> {
+         if (primitive && self.vs.is_some()) || (MESH_INDEX_ONLY.get() && (!primitive || MESH_VS_INDEXED.get())) { return Ok(()); }
+         let mut items: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(stores.len());
+         for &(id, col, value, half) in stores {
+-            let x = self.i32_of(value)?;
+             let slot = {
+                 let m = self.mesh_emu.as_mut().expect("mesh emu");
+                 let (sigs, offsets) = if primitive {
+@@ -15987,8 +15996,13 @@ impl<'a> Lower<'a> {
+                 sigs[id].usage |= 1 << col;
+                 offsets[id] + u32::from(col)
+             };
++            if !MESH_OUTPUT_MASK.with(|m| m.borrow().as_ref().is_none_or(|mask| mask.retains(primitive, slot))) {
++                continue;
++            }
++            let x = self.i32_of(value)?;
+             items.push((slot, x, half));
+         }
++        if items.is_empty() { return Ok(()); }
+         items.sort_by_key(|&(slot, _, _)| slot);
+         let mut deduped: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(items.len());
+         for item in items {
+diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
+index bbc76be..d477ab3 100644
+--- a/crates/larp-shader/src/emit/mesh_emu.rs
++++ b/crates/larp-shader/src/emit/mesh_emu.rs
+@@ -506,6 +506,52 @@ fn indexed_unpack_plan(plan: &[UnpackOutput]) -> bool {
+         && matches!(o.src, OutputSource::Vertex { .. } | OutputSource::Zero))
+ }
+ 
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub(super) struct MeshOutputMask {
++    pub(super) vertex: Vec<bool>,
++    pub(super) primitive: Vec<bool>,
++}
++
++impl MeshOutputMask {
++    pub(super) fn retains(&self, primitive: bool, slot: u32) -> bool {
++        let slots = if primitive { &self.primitive } else { &self.vertex };
++        slots.get(slot as usize).copied().unwrap_or(true)
++    }
++}
++
++fn output_mask(emu: &MeshEmu, plan: &[UnpackOutput]) -> Result<MeshOutputMask, ShaderError> {
++    let mut mask = MeshOutputMask {
++        vertex: vec![false; emu.vertex_dwords as usize],
++        primitive: vec![false; emu.prim_dwords as usize],
++    };
++    for load in attribute_loads(plan).0 {
++        let slots = match load.base {
++            LoadBase::Vertex | LoadBase::Corner(_) => &mut mask.vertex,
++            LoadBase::Prim => &mut mask.primitive,
++        };
++        let start = load.offset as usize;
++        let end = start + usize::from(load.cols);
++        if let Some(used) = slots.get_mut(start..end) {
++            used.fill(true);
++        } else {
++            return Err(ShaderError::Unsupported { offset: 0, what: "mesh output mask exceeds the output record" });
++        }
++    }
++    if mesh_position_guard_enabled() {
++        let (stride, offset) = emu.position_guard_layout().ok_or(ShaderError::Unsupported { offset: 0, what: "mesh position guard without valid layout" })?;
++        let start = ((offset - emu.vertex_offset_bytes()) / 4) as usize;
++        if stride == 0 || start + 4 > mask.vertex.len() {
++            return Err(ShaderError::Unsupported { offset: 0, what: "mesh position guard outside output mask" });
++        }
++        mask.vertex[start..start + 4].fill(true);
++    }
++    Ok(mask)
++}
++
++pub(super) fn mesh_output_mask(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<MeshOutputMask, ShaderError> {
++    output_mask(emu, &build_output_plan(emu, ps_dxil)?)
++}
++
+ pub(super) fn vertex_plan(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<UnpackOutput>, ShaderError> {
+     let plan = build_output_plan(emu, ps_dxil)?;
+     if plan.iter().any(|o| matches!(o.src, OutputSource::Corner { .. })) {
+@@ -899,6 +945,47 @@ mod tests {
+         assert!(!lower::mesh_fast_translation());
+     }
+ 
++    #[test]
++    fn output_pruning_translation_preserves_layout_and_restores_scope() {
++        use super::super::{emit, lower};
++        let full = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true; 4], primitive: vec![] }, || fixture_fast_mesh(0, &[], emit)).unwrap();
++        let pruned = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true, true, true, false], primitive: vec![] }, || fixture_fast_mesh(0, &[], emit)).unwrap();
++        assert_eq!(full.mesh_emu, pruned.mesh_emu);
++        assert_ne!(full.dxil, pruned.dxil);
++        assert!(!lower::mesh_fast_translation());
++        let unwound = std::panic::catch_unwind(|| lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![], primitive: vec![] }, || panic!("scope test")));
++        assert!(unwound.is_err());
++        assert!(!lower::mesh_fast_translation());
++    }
++
++    #[test]
++    fn output_pruning_retains_system_and_corner_attributes() {
++        let mut emu = sample_emu();
++        emu.vertex_dwords = 12;
++        emu.prim_dwords = 4;
++        let plan = vec![
++            UnpackOutput {
++                sig: SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(0), col: 0, cols: 4, usage: 15, half: false },
++                src: OutputSource::Vertex { dword_offset: 0, avail_cols: 4 },
++            },
++            UnpackOutput {
++                sig: SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 2, usage: 3, half: false },
++                src: OutputSource::Corner { k: 2, dword_offset: 6, avail_cols: 2 },
++            },
++            UnpackOutput {
++                sig: SigElement { name: "TEXCOORD".into(), index: 1, kind: 0, comp: 5, interp: 1, row: Some(2), col: 0, cols: 1, usage: 1, half: false },
++                src: OutputSource::Prim { dword_offset: 2, avail_cols: 1 },
++            },
++        ];
++        let mask = output_mask(&emu, &plan).unwrap();
++        assert_eq!(mask.vertex, vec![true,true,true,true,false,false,true,true,false,false,false,false]);
++        assert_eq!(mask.primitive, vec![false,false,true,false]);
++        let shadow = mesh_output_mask(&emu, None).unwrap();
++        assert_eq!(shadow.vertex.iter().filter(|&&v| v).count(), 4);
++        assert!(!shadow.primitive.iter().any(|&v| v));
++        assert!(mask.retains(false, 20));
++    }
++
+     #[test]
+     fn attribute_loads_coalesce_only_contiguous_matching_records() {
+         let output = |src, comp, cols| UnpackOutput {
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 1c33163..e7597f2 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -432,6 +432,18 @@ pub struct UserData {
+ 
+ /// Translates the vertex, pixel, compute or mesh program of a console
+ /// shader container.
++pub fn translate_mesh_output_pruned(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
++    let mask = mesh_emu::mesh_output_mask(emu, ps_dxil)?;
++    if mask.vertex.iter().chain(&mask.primitive).all(|&used| used) {
++        return Err(ShaderError::Unsupported { offset: 0, what: "mesh output has no unused channels" });
++    }
++    let shader = lower::with_mesh_output_mask(mask, || translate(container))?;
++    if shader.mesh_emu.as_ref() != Some(emu) {
++        return Err(ShaderError::Unsupported { offset: 0, what: "mesh output pruning changed the original layout" });
++    }
++    Ok(shader)
++}
++
+ pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
+     lower::with_mesh_index_only(|| translate(container))
+ }

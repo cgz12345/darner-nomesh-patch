@@ -1,7 +1,7 @@
-diff --git a/larp/crates/larp-gpu/src/draw.rs b/larp/crates/larp-gpu/src/draw.rs
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
 index 5234e33..4b15df7 100644
---- a/larp/crates/larp-gpu/src/draw.rs
-+++ b/larp/crates/larp-gpu/src/draw.rs
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
 @@ -5848,16 +5848,6 @@ impl State {
          }
      }
@@ -60,10 +60,10 @@ index 5234e33..4b15df7 100644
  
          if can_batch {
              self.ensure_mesh_emu_heaps(list);
-diff --git a/larp/crates/larp-gpu/src/pipeline/host.rs b/larp/crates/larp-gpu/src/pipeline/host.rs
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
 index 45d116f..416375d 100644
---- a/larp/crates/larp-gpu/src/pipeline/host.rs
-+++ b/larp/crates/larp-gpu/src/pipeline/host.rs
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
 @@ -546,6 +546,13 @@ impl Plan {
  }
  
@@ -105,10 +105,10 @@ index 45d116f..416375d 100644
                      info: emu_meta,
                      cs_pso,
                      cs_root,
-diff --git a/larp/crates/larp-shader/src/emit/mesh_emu.rs b/larp/crates/larp-shader/src/emit/mesh_emu.rs
+diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
 index 1eeee84..bbc76be 100644
---- a/larp/crates/larp-shader/src/emit/mesh_emu.rs
-+++ b/larp/crates/larp-shader/src/emit/mesh_emu.rs
+--- a/crates/larp-shader/src/emit/mesh_emu.rs
++++ b/crates/larp-shader/src/emit/mesh_emu.rs
 @@ -191,6 +191,14 @@ pub fn unpack_vertex_shader_indexed(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Re
      unpack_vertex_shader_mode(emu, ps_dxil, true)
  }

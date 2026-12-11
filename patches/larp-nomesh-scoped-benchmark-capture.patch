@@ -1,7 +1,7 @@
-diff --git a/larp/crates/larp-gpu/src/benchmark.rs b/larp/crates/larp-gpu/src/benchmark.rs
+diff --git a/crates/larp-gpu/src/benchmark.rs b/crates/larp-gpu/src/benchmark.rs
 index 7d83b2f..574a4ea 100644
---- a/larp/crates/larp-gpu/src/benchmark.rs
-+++ b/larp/crates/larp-gpu/src/benchmark.rs
+--- a/crates/larp-gpu/src/benchmark.rs
++++ b/crates/larp-gpu/src/benchmark.rs
 @@ -20,6 +20,7 @@ struct Capture {
  static CAPTURE: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
  static FAST: AtomicU64 = AtomicU64::new(0);
@@ -43,10 +43,10 @@ index 7d83b2f..574a4ea 100644
      };
      if written.and_then(|_| if sample { c.file.flush() } else { Ok(()) }).is_err() {
          c.failed = true;
-diff --git a/larp/crates/larp-gpu/src/mesh_emu.rs b/larp/crates/larp-gpu/src/mesh_emu.rs
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
 index ebceba2..3ac76ee 100644
---- a/larp/crates/larp-gpu/src/mesh_emu.rs
-+++ b/larp/crates/larp-gpu/src/mesh_emu.rs
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
 @@ -445,6 +445,7 @@ fn batch_args_barrier(list: &ID3D12GraphicsCommandList, items: &[PendingMeshDraw
          if known {
              scoped_uav_barriers(list, resources[..count].iter().flatten().copied());

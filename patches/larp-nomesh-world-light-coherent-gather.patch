@@ -1,7 +1,7 @@
-diff --git a/larp/crates/larp-gpu/src/ambient.rs b/larp/crates/larp-gpu/src/ambient.rs
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
 index b50344b..8ce611a 100644
---- a/larp/crates/larp-gpu/src/ambient.rs
-+++ b/larp/crates/larp-gpu/src/ambient.rs
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
 @@ -448,6 +448,9 @@ RWStructuredBuffer<float4> points : register(u2);
  #define HIST_DEPTH (SNAP_DEPTH + HX * HY)
  #define TRACE (HIST_DEPTH + HX * HY)
@@ -476,10 +476,10 @@ index b50344b..8ce611a 100644
              ("SNAPSHOT", s!("snapshot")),
              ("LINK_HISTORY", s!("link_history")),
              ("TRACE_DIFFUSE", s!("trace_diffuse")),
-diff --git a/larp/crates/larp-gpu/src/draw.rs b/larp/crates/larp-gpu/src/draw.rs
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
 index bdc231a..5234e33 100644
---- a/larp/crates/larp-gpu/src/draw.rs
-+++ b/larp/crates/larp-gpu/src/draw.rs
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
 @@ -4778,7 +4778,7 @@ impl State {
              }
              return false;

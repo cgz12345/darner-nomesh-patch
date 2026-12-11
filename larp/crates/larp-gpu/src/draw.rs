@@ -6073,6 +6073,7 @@ impl State {
                     max_primitives: emu.info.max_primitives,
                     group_bytes: emu.info.group_bytes(),
                     cs_pso: emu.cs_pso.clone(),
+                    pruned_outputs: emu.pruned_outputs,
                     cs_root: emu.cs_root.clone(),
                     cs_uav_param: emu.cs_uav_param,
                     cs_base_param: emu.cs_base_param,
@@ -6104,6 +6105,7 @@ impl State {
                         max_primitives: emu.info.max_primitives,
                         group_bytes: emu.info.group_bytes(),
                         cs_pso: emu.cs_pso.clone(),
+                        pruned_outputs: emu.pruned_outputs,
                         cs_root: emu.cs_root.clone(),
                         cs_uav_param: emu.cs_uav_param,
                         cs_base_param: emu.cs_base_param,
@@ -6164,6 +6166,7 @@ impl State {
                 out_before,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             );
+            if emu.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
             // SAFETY: an open list with `emu.cs_root` bound and live buffers.
             unsafe {
                 l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
@@ -6530,6 +6533,7 @@ impl State {
                 max_primitives: emu.info.max_primitives,
                 group_bytes: emu.info.group_bytes(),
                 cs_pso: emu.cs_pso.clone(),
+                pruned_outputs: emu.pruned_outputs,
                 cs_root: emu.cs_root.clone(),
                 cs_uav_param: emu.cs_uav_param,
                 cs_base_param: emu.cs_base_param,
@@ -6656,6 +6660,7 @@ impl State {
             );
             return false;
         }
+        if emu.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
         // SAFETY: an open list with `emu.cs_root` bound and live indirect buffers.
         unsafe {
             l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);

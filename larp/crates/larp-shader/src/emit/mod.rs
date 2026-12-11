@@ -432,6 +432,18 @@ pub struct UserData {
 
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
+pub fn translate_mesh_output_pruned(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let mask = mesh_emu::mesh_output_mask(emu, ps_dxil)?;
+    if mask.vertex.iter().chain(&mask.primitive).all(|&used| used) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh output has no unused channels" });
+    }
+    let shader = lower::with_mesh_output_mask(mask, || translate(container))?;
+    if shader.mesh_emu.as_ref() != Some(emu) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh output pruning changed the original layout" });
+    }
+    Ok(shader)
+}
+
 pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_mesh_index_only(|| translate(container))
 }

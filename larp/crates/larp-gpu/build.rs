@@ -316,6 +316,8 @@ fn compile(
     let run = command
         .arg("-I")
         .arg(fsr3.join("include/gpu"))
+        .arg("-I")
+        .arg(fsr3.join("../../api/internal/gpu"))
         .arg("-Fo")
         .arg(to)
         .arg(fsr3.join(format!(

@@ -1,7 +1,7 @@
-diff --git a/larp/crates/larp-gpu/src/benchmark.rs b/larp/crates/larp-gpu/src/benchmark.rs
+diff --git a/crates/larp-gpu/src/benchmark.rs b/crates/larp-gpu/src/benchmark.rs
 index a9b9e2a..7d83b2f 100644
---- a/larp/crates/larp-gpu/src/benchmark.rs
-+++ b/larp/crates/larp-gpu/src/benchmark.rs
+--- a/crates/larp-gpu/src/benchmark.rs
++++ b/crates/larp-gpu/src/benchmark.rs
 @@ -12,11 +12,64 @@ struct Capture {
      failed: bool,
      phases: Option<BufWriter<std::fs::File>>,
@@ -84,10 +84,10 @@ index a9b9e2a..7d83b2f 100644
      let fast = FAST.load(Relaxed);
      let dropped = DROPPED.load(Relaxed);
      let written = match memory {
-diff --git a/larp/crates/larp-gpu/src/copyback.rs b/larp/crates/larp-gpu/src/copyback.rs
+diff --git a/crates/larp-gpu/src/copyback.rs b/crates/larp-gpu/src/copyback.rs
 index 46061db..0706b1e 100644
---- a/larp/crates/larp-gpu/src/copyback.rs
-+++ b/larp/crates/larp-gpu/src/copyback.rs
+--- a/crates/larp-gpu/src/copyback.rs
++++ b/crates/larp-gpu/src/copyback.rs
 @@ -230,6 +230,7 @@ pub(crate) fn behind(
      number: u64,
      moved: &mut Vec<usize>,
@@ -112,10 +112,10 @@ index 46061db..0706b1e 100644
              continue;
          }
          let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-diff --git a/larp/crates/larp-gpu/src/descriptor/stage.rs b/larp/crates/larp-gpu/src/descriptor/stage.rs
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
 index e7b6d22..89e54dd 100644
---- a/larp/crates/larp-gpu/src/descriptor/stage.rs
-+++ b/larp/crates/larp-gpu/src/descriptor/stage.rs
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
 @@ -2215,6 +2215,7 @@ fn sweep_table_incremental(
  /// the sets of threads that make views no more. Called before a submission
  /// starts, by the thread that submits.
@@ -124,10 +124,10 @@ index e7b6d22..89e54dd 100644
      static SWEPT: AtomicU64 = AtomicU64::new(0);
      static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
      static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
-diff --git a/larp/crates/larp-gpu/src/heapfeed.rs b/larp/crates/larp-gpu/src/heapfeed.rs
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
 index d6909f0..96a9399 100644
---- a/larp/crates/larp-gpu/src/heapfeed.rs
-+++ b/larp/crates/larp-gpu/src/heapfeed.rs
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
 @@ -1796,6 +1796,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
  /// pieces taken by `number`. The submission's queue goes behind them where
  /// its lists are sent (`Host::behind_copies`).
@@ -136,10 +136,10 @@ index d6909f0..96a9399 100644
      let (queued, buffer) = {
          let mut feed = feed();
          QUEUED.store(false, Ordering::Release);
-diff --git a/larp/crates/larp-gpu/src/host.rs b/larp/crates/larp-gpu/src/host.rs
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
 index 11da68b..e32d4e9 100644
---- a/larp/crates/larp-gpu/src/host.rs
-+++ b/larp/crates/larp-gpu/src/host.rs
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
 @@ -6351,9 +6351,10 @@ impl ReadSettle {
              (line.written.clone(), line.by_copy.clone())
          };
@@ -315,10 +315,10 @@ index 11da68b..e32d4e9 100644
          let queue = if late { queue } else { crate::queues::GRAPHICS };
          // Diagnostics, with the fed heap's check: the lists' host queue,
          // for its lines (`crate::heapfeed::Reads::check`).
-diff --git a/larp/crates/larp-gpu/src/lib.rs b/larp/crates/larp-gpu/src/lib.rs
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
 index 5732a26..2a1392e 100644
---- a/larp/crates/larp-gpu/src/lib.rs
-+++ b/larp/crates/larp-gpu/src/lib.rs
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
 @@ -91,6 +91,7 @@ pub mod hdr;
  pub mod hwinfo;
  pub(crate) mod hudless;
@@ -327,10 +327,10 @@ index 5732a26..2a1392e 100644
  pub mod nvapi;
  mod indirect;
  pub mod list;
-diff --git a/larp/crates/larp-gpu/src/mesh_emu.rs b/larp/crates/larp-gpu/src/mesh_emu.rs
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
 index 63c6584..7060145 100644
---- a/larp/crates/larp-gpu/src/mesh_emu.rs
-+++ b/larp/crates/larp-gpu/src/mesh_emu.rs
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
 @@ -398,8 +398,9 @@ fn indexed_unpack_enabled_for(value: Option<&str>, batch: bool, compact: bool, w
  }
  
@@ -366,10 +366,10 @@ index 63c6584..7060145 100644
      if items.is_empty() {
          apply_om(list, tail_om);
          return;
-diff --git a/larp/crates/larp-gpu/src/pipeline/manifest.rs b/larp/crates/larp-gpu/src/pipeline/manifest.rs
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
 index 3100e3c..890872f 100644
---- a/larp/crates/larp-gpu/src/pipeline/manifest.rs
-+++ b/larp/crates/larp-gpu/src/pipeline/manifest.rs
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
 @@ -48,7 +48,7 @@ const RECORD: usize = 32;
  
  /// Variables of these names change nothing a blob's name follows from:
@@ -396,11 +396,11 @@ index 3100e3c..890872f 100644
              let mut recording = base.clone();
              recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
              let entries = decode(&bytes, &recording.identity())
-diff --git a/larp/crates/larp-gpu/src/write_ranges.rs b/larp/crates/larp-gpu/src/write_ranges.rs
+diff --git a/crates/larp-gpu/src/write_ranges.rs b/crates/larp-gpu/src/write_ranges.rs
 new file mode 100644
 index 0000000..2ee0e4e
 --- /dev/null
-+++ b/larp/crates/larp-gpu/src/write_ranges.rs
++++ b/crates/larp-gpu/src/write_ranges.rs
 @@ -0,0 +1,136 @@
 +pub(crate) struct OtherWrites<'a> {
 +    ranges: &'a [(usize, usize, usize)],
