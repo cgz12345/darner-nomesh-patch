@@ -19,6 +19,14 @@ No new generated title shader replacements, runtimes, game files or game caches 
 - Restored capability query helpers and cached AMD vendor identification; legacy barrier recording and device selection are still unresolved.
 - The diagnostics workflow preserves checked-in line endings on Windows. It reports unresolved compiler errors and does not produce a release.
 
+## Third integration checkpoint
+
+- Restored shader emission metadata for emulated Mesh, fixed logical wave32-on-wave64 dispatch, and retained Vodka native exact mesh only on the native path. Regenerated cache identity for capability flags and translator switches.
+- Reconciled shader optimisation conflicts using Vodka's pass numbering and alias-aware merge. Restored safe trailing raw-load narrowing after DCE, then reused reads only through the existing memory-aware optimiser. The legacy opt-in PHI_FACTS and LOCAL_REUSE implementations are deferred, not silently mapped to Vodka's colliding switch bits. Their tests remain in the legacy source tree.
+- Normalised SDK source and patch line endings before strict patch matching (no fuzz). Compiled all four FSR3 pass shaders using Linux DXC with pinned, hash-checked SDK files.
+- Windows-target shader crate type checked with Rust 1.98.1 and pure BLAKE3. CPU-side shader suite: 203 passed, 0 failed, 7 ignored; Windows DXIL validation and D3D12 execution not performed.
+- The GPU Rust crate still has many unresolved API/ownership conflicts; native C++ build/link and gameplay remain unverified. Do not publish this checkpoint as a release.
+
 ## Work remaining
 
 - Complete semantic integration of Mesh emulation into Vodka's translated graphics/compute recording, preserving thin-list replay, ordered submission, coalesced sends and native close parking.

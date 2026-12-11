@@ -1,0 +1,856 @@
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index 55f06d8..04f56ed 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -185,7 +185,21 @@ fn build() -> &'static [u8; 32] {
+         // And whether the host runs waves of 32 (wave64 programs are made
+         // for them then) plus its reported max wave size for wave-bound folds:
+         // known once the host is made, as it is now.
+-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
++        hash.update(&[
++            u8::from(larp_shader::emit::host_uses_wave32()),
++            u8::from(larp_shader::emit::host_wave64_only()),
++            u8::from(larp_shader::emit::mesh_emulation()),
++            u8::from(larp_shader::emit::no_barycentrics()),
++            u8::from(larp_shader::emit::barycentrics_emulated()),
++            u8::from(larp_shader::emit::heap_first_lane_enabled()),
++            u8::from(larp_shader::emit::coherent_views_enabled()),
++            u8::from(larp_shader::emit::bvh_fences_enabled()),
++            u8::from(larp_shader::emit::mesh_position_guard_enabled()),
++            u8::from(larp_shader::emit::sites::missed()),
++            u8::from(larp_shader::emit::loop_exit()),
++            u8::from(larp_shader::emit::join_edges()),
++            u8::from(larp_shader::emit::ps_keep_waterfall_enabled()),
++        ]);
+         hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
+         hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
+         // And whether the host is NVIDIA's, whose graphics stages read user
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index d3c9ab1..8c1bf8a 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -532,7 +532,6 @@ type FxHashSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<F
+ /// comparisons (by their operands) with a known outcome, backed by flat undo
+ /// stacks to avoid per-block heap allocations during the dominator-tree walk.
+ struct Facts {
+-    select_facts: bool,
+     bits: Vec<u8>,
+     bits_undo: Vec<u32>,
+     compares: FxHashMap<(u8, V, V), bool>,
+@@ -542,9 +541,8 @@ struct Facts {
+ }
+ 
+ impl Facts {
+-    fn new(num_insts: usize, select_facts: bool) -> Self {
++    fn new(num_insts: usize) -> Self {
+         Self {
+-            select_facts,
+             bits: vec![0; num_insts],
+             bits_undo: Vec::new(),
+             compares: FxHashMap::default(),
+@@ -594,52 +592,6 @@ impl Demand {
+     }
+ }
+ 
+-/// Facts about the control-flow graph used to rule out incoming edges at joins.
+-struct EdgeCtx {
+-    preds: Vec<Vec<usize>>,
+-    block_of: Vec<Option<usize>>,
+-    reach: std::cell::RefCell<FxHashMap<usize, Vec<bool>>>,
+-}
+-
+-/// The integer comparison that holds of `(b, a)` exactly when `p` holds of
+-/// `(a, b)`; none for a float one.
+-fn swapped(p: u8) -> Option<u8> {
+-    Some(match p {
+-        pred::EQ => pred::EQ,
+-        pred::NE => pred::NE,
+-        pred::IUGT => pred::IULT,
+-        pred::IULT => pred::IUGT,
+-        pred::IUGE => pred::IULE,
+-        pred::IULE => pred::IUGE,
+-        pred::SGT => pred::SLT,
+-        pred::SLT => pred::SGT,
+-        pred::SGE => pred::SLE,
+-        pred::SLE => pred::SGE,
+-        _ => return None,
+-    })
+-}
+-
+-impl EdgeCtx {
+-    fn reaches(&self, m: &Module, from: usize, to: usize) -> bool {
+-        let mut cache = self.reach.borrow_mut();
+-        if cache.len() >= 128 && !cache.contains_key(&from) {
+-            return true;
+-        }
+-        let seen = cache.entry(from).or_insert_with(|| {
+-            let mut seen = vec![false; m.blocks.len()];
+-            let mut stack: Vec<usize> = successors(m.blocks[from].term).to_vec();
+-            while let Some(b) = stack.pop() {
+-                if !seen[b] {
+-                    seen[b] = true;
+-                    stack.extend(successors(m.blocks[b].term).iter().copied());
+-                }
+-            }
+-            seen
+-        });
+-        seen[to]
+-    }
+-}
+-
+ fn mask(bits: u32) -> u64 {
+     if bits >= 64 { !0 } else { (1 << bits) - 1 }
+ }
+@@ -798,11 +750,12 @@ impl Module {
+             // Retyping and widening can expose matches after the first walk.
+             self.merge(passes & (REUSE | FIXED));
+         }
+-        if passes & (LOADS | DEAD) == (LOADS | DEAD) {
+-            self.narrow_raw_loads();
+-        }
+         if passes & DEAD != 0 {
+             self.drop_dead();
++            let reuse = passes & (REUSE | LOADS | FIXED | DOM_LOADS);
++            if self.narrow_raw_loads() && reuse != 0 && self.merge(reuse) {
++                self.drop_dead();
++            }
+             self.dedup_barriers();
+         } else if passes & (FOLD | INT_RANGE | FIXED | LOADS | IDIOMS | WIDE | DOM_LOADS) != 0 {
+             // Folding can remove the last call to an intrinsic. Its unused
+@@ -881,74 +834,6 @@ impl Module {
+         }
+     }
+ 
+-    fn narrow_raw_loads(&mut self, check_reuse: bool) -> bool {
+-        let raw: Vec<bool> = self.funcs.iter().map(|f| {
+-            matches!(f.name.as_str(), "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32")
+-                && f.attr == Some(Attr::ReadOnly)
+-        }).collect();
+-        if !raw.iter().any(|&v| v) {
+-            return false;
+-        }
+-        let mut masks = vec![0u8; self.insts.len()];
+-        for blk in &self.blocks {
+-            for &i in blk.phis.iter().chain(&blk.body) {
+-                match &self.insts[i as usize].op {
+-                    Op::Extract(V::Inst(src), channel) if *channel < 4 => {
+-                        masks[*src as usize] |= 1 << *channel;
+-                    }
+-                    op => for_each_operand(op, |v| {
+-                        if let V::Inst(src) = v {
+-                            masks[src as usize] = 0xff;
+-                        }
+-                    }),
+-                }
+-            }
+-            if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
+-                masks[src as usize] = 0xff;
+-            }
+-        }
+-        let mut updates = Vec::new();
+-        for blk in &self.blocks {
+-            for &i in &blk.body {
+-                let used = masks[i as usize];
+-                if !(1..=15).contains(&used) {
+-                    continue;
+-                }
+-                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+-                if !raw[*f as usize] || args.len() != 6 {
+-                    continue;
+-                }
+-                if !matches!(args[3], V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)) {
+-                    continue;
+-                }
+-                let Some((8, old @ (1 | 3 | 7 | 15))) = self.int_k(args[4]) else { continue };
+-                let required = (1u64 << (u8::BITS - used.leading_zeros())) - 1;
+-                if used as u64 & !old != 0 || required >= old {
+-                    continue;
+-                }
+-                updates.push((i, required as u8));
+-            }
+-        }
+-        for &(i, mask) in &updates {
+-            let mask = self.i8(mask);
+-            let Op::Call(_, args) = &mut self.insts[i as usize].op else { unreachable!() };
+-            args[4] = mask;
+-        }
+-        if updates.is_empty() || !check_reuse {
+-            return false;
+-        }
+-        let mut loads = InstSet::default();
+-        for blk in &self.blocks {
+-            for &i in &blk.body {
+-                if matches!(&self.insts[i as usize].op, Op::Call(f, _) if raw[*f as usize])
+-                    && matches!(loads.get_or_insert(&self.insts, &self.types, i), Lookup::Hit(_)) {
+-                    return true;
+-                }
+-            }
+-        }
+-        false
+-    }
+-
+     /// Per function: what a call of it does.
+     pub(super) fn effects(&self) -> Vec<Effect> {
+         self.funcs.iter().map(effect).collect()
+@@ -6002,7 +5887,8 @@ impl Module {
+     /// floor came back wrong on RTX 50 cards (drivers 610.x), and the
+     /// auto-exposure ran away to white in 21:9 cutscenes, where the black
+     /// bars leave the floor as the only lower bound (PR #142 by @nuntax).
+-    fn narrow_raw_loads(&mut self) {
++    fn narrow_raw_loads(&mut self) -> bool {
++        let mut changed = false;
+         let reached = self.reached();
+         // Bitmask of extracted lanes 0..=3; `0xFF` means a non-extract or status (lane 4) use.
+         let mut used_lanes = vec![0u8; self.insts.len()];
+@@ -6048,18 +5934,21 @@ impl Module {
+                 if lanes == 0 || lanes == 0xFF {
+                     continue;
+                 }
+-                let Some((_, _, orig_w)) = self.raw_read_args(V::Inst(id)) else {
++                let Some((func, _, orig_w)) = self.raw_read_args(V::Inst(id)) else {
+                     continue;
+                 };
++                if self.funcs[func as usize].attr != Some(Attr::ReadOnly) { continue; }
+                 let max_lane = 31 - u32::from(lanes).leading_zeros();
+                 if max_lane + 1 < orig_w {
+                     let new_mask = self.i8(((1u32 << (max_lane + 1)) - 1) as u8);
+                     if let Op::Call(_, ref mut mut_args) = self.insts[id as usize].op {
+                         mut_args[4] = new_mask;
++                        changed = true;
+                     }
+                 }
+             }
+         }
++        changed
+     }
+ 
+     fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
+@@ -12531,11 +12420,11 @@ mod pr3145_tests {
+         for (result, expected, operand) in [(zz,Cast::ZExt,x),(zs,Cast::ZExt,x),(ss,Cast::SExt,x),(sz,Cast::ZExt,s),(st,Cast::Trunc,x)] {
+             let V::Inst(i) = result else { panic!("cast did not emit"); };
+             let mut changed = false;
+-            assert_eq!(m.simplify(i, &mut changed), None);
++            assert_eq!(m.simplify_integer(i, &mut changed), None);
+             assert!(matches!(m.insts[i as usize].op, Op::Cast(c,v) if c == expected && v == operand));
+         }
+         let V::Inst(i) = back else { panic!("cast did not emit"); };
+-        assert_eq!(m.simplify(i, &mut false), Some(x));
++        assert_eq!(m.simplify_integer(i, &mut false), Some(x));
+     }
+ 
+     #[test]
+@@ -12874,91 +12763,12 @@ mod pr3145_tests {
+     }
+ 
+     #[test]
+-    fn local_reuse_rematerializes_cheap_ops_without_repeating_expensive_ops() {
+-        fn sample(passes: u32) -> (bool, bool, bool) {
+-            let mut m = Module::default();
+-            let ty = m.int(32);
+-            let entry = m.new_block();
+-            let child = m.new_block();
+-            let ptr = m.global("input", ty, 0);
+-            let x = m.load(entry, ptr);
+-            let y = m.i32(3);
+-            m.bin(entry, Bin::Add, x, y);
+-            m.bin(entry, Bin::UDiv, x, y);
+-            m.terminate(entry, Term::Br(child));
+-            let V::Inst(add) = m.bin(child, Bin::Add, x, y) else { panic!("add"); };
+-            let V::Inst(duplicate) = m.bin(child, Bin::Add, x, y) else { panic!("duplicate"); };
+-            let V::Inst(divide) = m.bin(child, Bin::UDiv, x, y) else { panic!("divide"); };
+-            m.terminate(child, Term::Ret);
+-            m.merge(passes);
+-            let body = &m.blocks[child].body;
+-            (body.contains(&add), body.contains(&duplicate), body.contains(&divide))
+-        }
+-        assert_eq!(sample(REUSE), (false, false, false));
+-        assert_eq!(sample(REUSE | LOCAL_REUSE), (true, false, false));
+-    }
+-
+-    fn branch_phi_fixture(read_both: bool) -> (Module, u32, V, V) {
+-        let mut m = Module::default();
+-        let ty = m.int(32);
+-        let input = m.global("branch_input", ty, 0);
+-        let output = m.global("branch_output", ty, 0);
+-        let entry = m.new_block();
+-        let a = m.new_block();
+-        let b = m.new_block();
+-        let join = m.new_block();
+-        let yes = m.new_block();
+-        let no = m.new_block();
+-        let exit = m.new_block();
+-        let x = m.load(entry, input);
+-        let zero = m.i32(0);
+-        let cond = m.cmp(entry, pred::NE, x, zero);
+-        m.terminate(entry, Term::CondBr(cond, a, b));
+-        m.terminate(a, Term::Br(join));
+-        m.terminate(b, Term::Br(join));
+-        let va = m.i32(7);
+-        let vb = m.i32(9);
+-        let phi = m.phi(join, ty);
+-        m.set_phi(phi, vec![(va, a), (vb, b)]);
+-        m.terminate(join, Term::CondBr(cond, yes, no));
+-        m.store(yes, output, phi);
+-        m.terminate(yes, Term::Br(exit));
+-        m.store(no, output, if read_both { phi } else { zero });
+-        m.terminate(no, Term::Br(exit));
+-        m.terminate(exit, Term::Ret);
+-        let V::Inst(id) = phi else { unreachable!() };
+-        (m, id, va, vb)
+-    }
+-
+-    #[test]
+-    fn phi_facts_only_eliminate_an_impossible_incoming_edge() {
+-        let (mut m, id, a, b) = branch_phi_fixture(false);
+-        m.merge(FACTS);
+-        let Op::Phi(incoming) = &m.insts[id as usize].op else { panic!() };
+-        assert_eq!((incoming[0].0, incoming[1].0), (a, b));
+-
+-        let (mut m, id, a, b) = branch_phi_fixture(false);
+-        m.merge(FACTS | PHI_FACTS);
+-        let ty = m.insts[id as usize].ty;
+-        let undef = m.undef(ty);
+-        let Op::Phi(incoming) = &m.insts[id as usize].op else { panic!() };
+-        assert_eq!(incoming[0].0, a);
+-        assert_ne!(incoming[1].0, b);
+-        assert_eq!(incoming[1].0, undef);
+-
+-        let (mut m, id, a, b) = branch_phi_fixture(true);
+-        m.merge(FACTS | PHI_FACTS);
+-        let Op::Phi(incoming) = &m.insts[id as usize].op else { panic!() };
+-        assert_eq!((incoming[0].0, incoming[1].0), (a, b));
+-    }
+-
+-    #[test]
+-    fn phi_facts_optimise_random_modules_deterministically() {
++    fn vodka_optimise_random_modules_deterministically() {
+         for seed in 0..50u64 {
+             let mut a = build_random_module(seed);
+             let mut b = build_random_module(seed);
+-            a.optimise(AVAILABLE);
+-            b.optimise(AVAILABLE);
++            a.optimise(ALL);
++            b.optimise(ALL);
+             a.single_latches();
+             b.single_latches();
+             assert_eq!(a.write(), b.write());
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index 52064e4..fb79902 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -747,7 +747,7 @@ mod tiled_shadow_tests {
+ }
+ 
+ #[cfg(test)]
+-mod tiled_shadow_tests {
++mod vodka_tiled_shadow_tests {
+     use super::stripped_gone_of;
+ 
+     /// The nine tiled shadow programs this test names: a stripped form of any of them keeps its
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 94df1c5..0a9eadf 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -281,6 +281,9 @@ enum Val {
+ }
+ 
+ pub(crate) struct Lowered {
++    #[cfg(test)]
++    pub(super) user_rows: Vec<(i64, Option<V>)>,
++    pub mesh_emu: Option<super::MeshEmu>,
+     pub dxil: Vec<u8>,
+     /// Bit n: immediate sampler n is used for comparisons.
+     pub cmp_samplers: u64,
+@@ -1132,6 +1135,8 @@ fn pack_offsets(sigs: &[SigElement]) -> (Vec<u32>, u32) {
+ 
+ struct Lower<'a> {
+     s: Shader,
++    mesh_emu: Option<MeshEmuState>,
++    vs: Option<VsState>,
+     x: &'a Parts<'a>,
+     shared: &'a Shared,
+     bad: &'a HashMap<Value, Why>,
+@@ -2929,41 +2934,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
+ /// The widest wave the host GPU runs (0: not known â€“ no host-specific forms); see
+ /// [`set_host_max_wave`].
+ static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+-static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+-
+-/// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
+-/// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
+-pub fn set_host_nvidia(on: bool) {
+-    HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+-}
+-
+-/// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
+-pub fn host_nvidia() -> bool {
+-    HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+-}
+-
+-#[cfg(test)]
+-thread_local! {
+-    /// For tests on this thread: whether user-data rows add the host's zero
+-    /// ([`user_zero_wanted`]), whatever the host and the stage.
+-    pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+-}
+-
+-/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
+-/// stages of a graphics pipeline (`super::shader::USER_ZERO`, LarpCity #2811); compute programs
+-/// and other GPUs read their rows as before.
+-fn user_zero_wanted(stage: HwStage) -> bool {
+-    #[cfg(test)]
+-    if let Some(wanted) = TEST_USER_ZERO.get() {
+-        return wanted;
+-    }
+-    user_zero_for(host_nvidia(), stage)
+-}
+-
+-/// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
+-fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
+-    nvidia && stage != HwStage::Cs
+-}
++static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+ 
+ #[cfg(test)]
+ thread_local! {
+@@ -2975,12 +2946,12 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
+     TEST_HOST_FLOAT_BITS.replace(bits)
+ }
+ 
+-pub(crate) fn resolve_host_float_bits(raw_bits: u32) -> u32 {
+-    raw_bits & 0b111
++pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
++    if is_nvidia { raw_bits & 0b111 } else { 0 }
+ }
+ 
+ /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
+-/// bit 2: med3 clamp). Opt-in via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
++/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
+ /// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+ pub fn host_float_bits() -> u32 {
+     #[cfg(test)]
+@@ -3003,7 +2974,7 @@ pub fn host_float_bits() -> u32 {
+             })
+             .unwrap_or(0)
+     });
+-    resolve_host_float_bits(bits)
++    resolve_host_float_bits(bits, host_nvidia())
+ }
+ 
+ #[cfg(test)]
+@@ -3911,10 +3882,14 @@ impl<'a> Lower<'a> {
+                 s.wave_size = Some(wave);
+             }
+         }
++        let mut mesh_emu = None;
++        let mut vs = None;
+         let mut no_barrier = HashSet::new();
+         let (mut mesh_mode, mut mesh_plan, mut mesh_class) = (MeshExact::Off, None, None);
+         if let StageIo::Ms(ms) = &x.native.io {
+-            mesh_mode = super::mesh_exact();
++            if !super::mesh_emulation() && !mesh_fast_translation() {
++                mesh_mode = super::mesh_exact();
++            }
+             if mesh_mode != MeshExact::Off {
+                 let blocks: HashSet<usize> = x.io.exports.iter().map(|e| e.site.0).collect();
+                 match super::meshexact::plan(p, &blocks, GS_ALLOC_REQ) {
+@@ -4077,6 +4052,8 @@ impl<'a> Lower<'a> {
+         });
+         Lower {
+             s,
++            mesh_emu,
++            vs,
+             x,
+             shared,
+             bad,
+@@ -4994,11 +4971,44 @@ impl<'a> Lower<'a> {
+             self.s.outputs = vs.plan.iter().map(|o| o.sig.clone()).collect();
+         }
+         let wave_size = self.s.wave_size;
++        #[cfg(test)]
++        let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
++        let mesh_emu = self.mesh_emu.take().map(|m| {
++            let to_outputs = |sigs: Vec<SigElement>, offsets: Vec<u32>| {
++                sigs.into_iter()
++                    .zip(offsets)
++                    .filter(|&(_, offset)| offset != u32::MAX)
++                    .map(|(s, dword_offset)| super::MeshOutput {
++                        name: s.name,
++                        index: s.index,
++                        kind: s.kind,
++                        comp: s.comp,
++                        interp: s.interp,
++                        row: s.row,
++                        col: s.col,
++                        cols: s.cols,
++                        dword_offset,
++                    })
++                    .collect()
++            };
++            super::MeshEmu {
++                threads: m.threads,
++                max_vertices: m.max_vertices,
++                max_primitives: m.max_primitives,
++                vertex_dwords: m.vertex_dwords,
++                prim_dwords: m.prim_dwords,
++                reads_group_id: m.reads_group_id,
++                vertex_outputs: to_outputs(m.vertex_sigs, m.vertex_offsets),
++                prim_outputs: to_outputs(m.prim_sigs, m.prim_offsets),
++            }
++        });
+         let dxil = {
+             let _zone = larp_tracy::zone!("shader: write DXIL");
+             self.s.finish()
+         };
+         Ok(Lowered {
++            #[cfg(test)]
++            user_rows,
+             wave_size,
+             mesh_emu,
+             cmp_samplers,
+@@ -17965,6 +17975,7 @@ mod int_image_load_tests {
+                 inputs: Vec::new(),
+                 input_addr: 0,
+                 db_shader_control: 0,
++                cb_shader_mask: 0xf,
+                 patches: Vec::new(),
+             },
+             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 719bb8c..b8403df 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -133,7 +133,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
+ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use sampler::StaticSampler;
+-pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, host_wave64_only, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_wave_range, set_host_nvidia};
++pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, host_wave64_only, ps_keep_waterfall_enabled, set_ps_keep_waterfall_default, set_host_amd, set_host_max_wave, set_host_wave_range, set_host_nvidia};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+@@ -163,6 +163,63 @@ pub fn set_mesh_emulation(on: bool) {
+     MESH_EMULATION.store(on, std::sync::atomic::Ordering::Relaxed);
+ }
+ 
++fn on_wine() -> bool {
++    static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *WINE.get_or_init(|| {
++        #[cfg(windows)]
++        {
++            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
++            // SAFETY: plain lookups in ntdll, always loaded.
++            unsafe {
++                let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
++                !ntdll.is_null() && GetProcAddress(ntdll, c"wine_get_version".as_ptr().cast()).is_some()
++            }
++        }
++        #[cfg(not(windows))]
++        {
++            false
++        }
++    })
++}
++
++/// A translator switch that is on by default on Windows and off under Wine (vkd3d-proton):
++/// `1` turns it on, `0` off, anything else (or unset) leaves the default.
++fn windows_switch(name: &str) -> bool {
++    match std::env::var(name).ok().as_deref().map(str::trim) {
++        Some("1") => true,
++        Some("0") => false,
++        _ => !on_wine(),
++    }
++}
++
++/// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
++/// branch whose other side leaves the loop) meets its iteration limit ([`loop_limit`]) in that
++/// branch and leaves through the loop's own exit, as a loop whose branch goes straight back
++/// already does, instead of returning from the program at the latch. That return inside each
++/// loop made AMD's compiler keep the values of the whole program live through its loops
++/// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
++/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
++/// Windows (measured on an RX 7900 XT), off under Wine (never measured under vkd3d-proton);
++/// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
++/// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
++pub fn loop_exit() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
++}
++
++/// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
++/// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
++/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
++/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
++/// Exact: no instruction moves. On by default on Windows (measured on an RX 7900 XT), off
++/// under Wine (never measured under vkd3d-proton); `0` / `1` say otherwise. Part of the
++/// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
++/// takes it). Ported from cool_fox 1e316adbe.
++pub fn join_edges() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
++}
++
+ /// See [`set_mesh_emulation`].
+ pub fn mesh_emulation() -> bool {
+     if lower::mesh_fast_translation() { return true; }
+diff --git a/crates/larp-shader/src/emit/rayquery.rs b/crates/larp-shader/src/emit/rayquery.rs
+index 7a404aa..5a54351 100644
+--- a/crates/larp-shader/src/emit/rayquery.rs
++++ b/crates/larp-shader/src/emit/rayquery.rs
+@@ -821,7 +821,7 @@ mod tests {
+         }
+     }
+ 
+-    #[cfg(windows)]
++    #[cfg(all(windows, feature = "host"))]
+     #[test]
+     fn ray_valid_clamps_negative_tmin_and_rejects_nan_or_negative_tmax_on_gpu() {
+         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+diff --git a/crates/larp-shader/src/emit/shader.rs b/crates/larp-shader/src/emit/shader.rs
+index 4d85987..5a1e02c 100644
+--- a/crates/larp-shader/src/emit/shader.rs
++++ b/crates/larp-shader/src/emit/shader.rs
+@@ -667,6 +667,24 @@ impl Shader {
+         opcode: u32,
+         args: &[V],
+     ) -> V {
++        if self.wave32_on_64 && matches!(opcode, 111 | 113 | 114 | 117..=121) {
++            return self.wave32_op(block, name, attr, ret, opcode, args);
++        }
++        self.raw_op(block, name, attr, ret, opcode, args)
++    }
++
++    fn raw_op(
++        &mut self,
++        block: usize,
++        name: &str,
++        attr: Attr,
++        ret: Ty,
++        opcode: u32,
++        args: &[V],
++    ) -> V {
++        #[cfg(test)]
++        record(|| name.to_owned());
++        if self.vertex_lanes && self.refused.is_none() { self.refused = vertex_refusal(name); }
+         // A buffer offset or element index stays below 2 GiB of bytes.
+         // Offsets the title computes from data wrap to near 2^32 (a record
+         // before the first, `(x - 1) * stride`); the console reads zeros
+@@ -977,6 +995,8 @@ impl Shader {
+     }
+ 
+     pub fn annotate(&mut self, block: usize, h: V, props0: u32, props1: u32) -> V {
++        #[cfg(test)]
++        record(|| format!("handle {props0:#x} {props1:#x}"));
+         let p = [self.m.i32(props0), self.m.i32(props1)];
+         let p = self.m.aggregate(self.t.props, &p);
+         self.op(
+@@ -2128,3 +2148,46 @@ mod tests {
+         assert_eq!(ps_lp.flags & flags::WAVE_OPS, 0);
+     }
+ }
++
++#[cfg(test)]
++thread_local! {
++    /// While set ([`recording`]): the `dx.op` calls a translation on this
++    /// thread emits, by name, and its handles' properties, in order.
++    static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
++}
++
++#[cfg(test)]
++fn record(what: impl FnOnce() -> String) {
++    RECORDED.with(|r| {
++        if let Some(all) = r.borrow_mut().as_mut() {
++            all.push(what());
++        }
++    });
++}
++
++/// Runs `f`, and gives what it emitted ([`RECORDED`]) with its result.
++#[cfg(test)]
++pub(crate) fn recording<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
++    RECORDED.with(|r| *r.borrow_mut() = Some(Vec::new()));
++    let out = f();
++    let all = RECORDED.with(|r| r.borrow_mut().take()).unwrap_or_default();
++    (out, all)
++}
++
++fn vertex_refusal(name: &str) -> Option<&'static str> {
++    const PREFIXES: [(&str, &str); 12] = [
++        ("wave", "mesh vertex mode: a wave operation"),
++        ("quad", "mesh vertex mode: a quad operation"),
++        ("barrier", "mesh vertex mode: a group barrier"),
++        ("atomic", "mesh vertex mode: an atomic"),
++        ("rawBufferStore", "mesh vertex mode: a buffer write"),
++        ("bufferStore", "mesh vertex mode: a buffer write"),
++        ("textureStore", "mesh vertex mode: a texture write"),
++        ("threadId", "mesh vertex mode: a compute id"),
++        ("groupId", "mesh vertex mode: a compute id"),
++        ("flattenedThreadIdInGroup", "mesh vertex mode: a compute id"),
++        ("emitIndices", "mesh vertex mode: a mesh operation"),
++        ("setMeshOutputCounts", "mesh vertex mode: a mesh operation"),
++    ];
++    PREFIXES.iter().find(|(p, _)| name.starts_with(p)).map(|&(_, why)| why)
++}
+diff --git a/crates/larp-shader/src/emit/validator.rs b/crates/larp-shader/src/emit/validator.rs
+index 6c220a3..6db5e91 100644
+--- a/crates/larp-shader/src/emit/validator.rs
++++ b/crates/larp-shader/src/emit/validator.rs
+@@ -8,6 +8,7 @@
+ use std::ffi::c_void;
+ use std::path::PathBuf;
+ 
++#[cfg(windows)]
+ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+ 
+ type Hresult = i32;
+@@ -134,6 +135,7 @@ impl Validator {
+     }
+ 
+     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
++    #[cfg(windows)]
+     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
+         let name: Vec<u16> = path
+             .map_or_else(|| "dxil.dll".into(), |p| p.as_os_str().to_owned())
+@@ -161,6 +163,11 @@ impl Validator {
+         }
+     }
+ 
++    #[cfg(not(windows))]
++    pub fn load(_: Option<&std::path::Path>) -> Result<Self, String> {
++        Err("DXIL validator requires Windows".into())
++    }
++
+     /// Validates `container` and signs it in place; the error text if it
+     /// is rejected.
+     pub fn validate(&mut self, container: &mut [u8]) -> Result<(), String> {
+diff --git a/crates/larp-shader/src/ir.rs b/crates/larp-shader/src/ir.rs
+index 90b437e..20acba5 100644
+--- a/crates/larp-shader/src/ir.rs
++++ b/crates/larp-shader/src/ir.rs
+@@ -203,7 +203,8 @@ pub(crate) fn build_on(
+     }
+     leaders.sort_unstable();
+     leaders.dedup();
+-    let parked = unspill(&mut list, &leaders, &flows, wave64, lanes, vgprs);
++    let webs = host_wave32.then_some(flows.as_slice());
++    let parked = unspill(&mut list, &leaders, webs, wave64, lanes, vgprs);
+     let block_at = |offset: usize| {
+         leaders
+             .binary_search(&offset)
+@@ -307,7 +308,7 @@ pub(crate) fn build_on(
+ fn unspill(
+     list: &mut [gfx10::Instruction],
+     leaders: &[usize],
+-    flows: &[Flow],
++    flows: Option<&[Flow]>,
+     wave64: bool,
+     lanes: u8,
+     vgprs: u16,
+@@ -496,33 +497,6 @@ fn unspill(
+         codes.push(((reg, lane), c));
+         codes.push(((reg, lane + 1), c + 1));
+     }
+-    let graph = BlockGraph::new(list, leaders, flows);
+-    let candidates: Vec<(u8, u32)> = slots
+-        .iter()
+-        .copied()
+-        .filter(|&(reg, lane)| {
+-            let near = [lane.wrapping_sub(1), lane, lane + 1].map(|l| pairs.contains(&(reg, l)));
+-            wave64 && !near.contains(&true) && slots.contains(&(reg, lane + 1))
+-        })
+-        .collect();
+-    let mut webs = site_webs(&candidates, &parks, &partner, &graph);
+-    for web in &mut webs {
+-        let Some(c) = take_pair(&mut free) else {
+-            return Vec::new();
+-        };
+-        web.code = c;
+-    }
+-    let in_web: Vec<usize> = webs.iter().flat_map(WebPair::sites).collect();
+-    for &slot in &slots {
+-        if codes.iter().any(|c| c.0 == slot) {
+-            continue;
+-        }
+-        let Some(c) = (108..=123).chain((0..105).rev()).chain(past..255).find(|&c| free[c]) else {
+-            return Vec::new();
+-        };
+-        codes.push(((reg, lane), c));
+-        codes.push(((reg, lane + 1), c + 1));
+-    }
+     let mut webs = match flows {
+         Some(flows) => {
+             let graph = BlockGraph::new(list, leaders, flows);
+diff --git a/crates/larp-shader/src/ir/tests.rs b/crates/larp-shader/src/ir/tests.rs
+index 104aba0..9f23740 100644
+--- a/crates/larp-shader/src/ir/tests.rs
++++ b/crates/larp-shader/src/ir/tests.rs
+@@ -15,7 +15,7 @@ fn built_on(words: &[u32], wave64: bool) -> Program {
+     let mut words = words.to_vec();
+     words.push(S_ENDPGM);
+     let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+-    build(&code, wave64, 16).expect("ir::build")
++    super::build_on(&code, wave64, 16, true).expect("ir::build")
+ }
+ 
+ fn branches_named(p: &Program, name: &str) -> usize {
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 0ec5d07..b1548e6 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -99,6 +99,19 @@ pub fn sources() -> &'static [&'static str] {
+ /// `shader_cache` takes them from the settings and keys only the programs they change
+ /// ([`emit::with_postfx_strips`]).
+ pub const SWITCHES: &[&str] = &[
++    "LARP_COHERENT_VIEWS",
++    "LARP_EMULATE_BARYCENTRICS",
++    "LARP_HEAP_FIRST_LANE",
++    "LARP_HEAP_NONUNIFORM",
++    "LARP_JOIN_EDGES",
++    "LARP_LOOP_EXIT",
++    "LARP_MESH_EMU_CLEAR",
++    "LARP_MESH_EMU_COHERENT_VIEWS",
++    "LARP_MESH_EMU_GUARD_POS",
++    "LARP_MESH_EMU_HEAP_FIRST_LANE",
++    "LARP_PS_COLOR_SCALE",
++    "LARP_PS_KEEP_WATERFALL",
++    "LARP_RT_MISS",
+     "LARP_CLASSIFIER_UINT",
+     "LARP_F16_NATIVE",
+     "LARP_INTERP_HIGH_HALF",
+diff --git a/crates/larp-gpu/build.rs b/crates/larp-gpu/build.rs
+index 233ee97..83dea83 100644
+--- a/crates/larp-gpu/build.rs
++++ b/crates/larp-gpu/build.rs
+@@ -177,12 +177,13 @@ fn sources() -> PathBuf {
+                 "{}: blake3 {actual}, expected {hash} (FidelityFX SDK v2.4.0); {fix}",
+                 from.display()
+             );
+-            (path, crlf(&lf))
++            (path, lf)
+         })
+         .collect();
+     for name in PATCHES {
+         let from = patches.join(format!("{name}.patch"));
+         let text = std::fs::read(&from).unwrap_or_else(|e| panic!("{}: {e}", from.display()));
++        let text = lf(&text);
+         let changes = patch::parse(&text).unwrap_or_else(|e| panic!("{name}.patch: {e}"));
+         for change in changes {
+             let Some((_, bytes)) = files.iter_mut().find(|(path, _)| *path == change.path) else {
+@@ -210,17 +211,6 @@ fn lf(bytes: &[u8]) -> Vec<u8> {
+     out
+ }
+ 
+-/// LF as CRLF.
+-fn crlf(lf: &[u8]) -> Vec<u8> {
+-    let mut out = Vec::with_capacity(lf.len() + lf.len() / 32);
+-    for &b in lf {
+-        if b == b'\n' {
+-            out.push(b'\r');
+-        }
+-        out.push(b);
+-    }
+-    out
+-}
+ 
+ /// Writes `to` unless it already holds `bytes`; through a `.part` file and a rename, so a
+ /// build running beside this one never reads half a file. Builds with different target

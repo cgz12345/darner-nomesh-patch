@@ -11,7 +11,7 @@ VODKA = "8c65543e1b02bdb7c3c84e28a6f285f5685c7121"
 REPO = Path(__file__).resolve().parents[1]
 EXCLUDED = {".gitattributes", "Cargo.toml", "README.md"}
 DEFERRED = ("docs/", "locales/", "shaders/replace/")
-MANUAL = "vodka-port/adapt-source.patch"
+MANUAL = ("vodka-port/adapt-source.patch", "vodka-port/shader-source.patch")
 
 def run(args, cwd=None, check=True, **kw):
     return subprocess.run(args, cwd=cwd, check=check, **kw)
@@ -108,8 +108,9 @@ def materialize(vodka, destination, ledger, omit_manual=False):
             if (source / item).exists():
                 shutil.copy2(source / item, destination / item)
     if not omit_manual:
-        git(destination, "apply", "--check", str(REPO / MANUAL))
-        git(destination, "apply", str(REPO / MANUAL))
+        for patch in MANUAL:
+            git(destination, "apply", "--check", str(REPO / patch))
+            git(destination, "apply", str(REPO / patch))
     counts = Counter(x["status"] for x in report.values())
     result = {"vodka_commit": VODKA, "nomesh_commit": git(REPO, "rev-parse", "HEAD", capture_output=True, text=True).stdout.strip(),
               "production_ready": False, "counts": dict(counts), "unresolved_hunks": sum(x.get("hunks", 0) for x in report.values()),
