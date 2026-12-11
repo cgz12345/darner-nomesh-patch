@@ -1487,7 +1487,42 @@ fn frame_generation_hudless_rejects_stale_shape() {
     assert!(!matching_hudless(original, InputShape { samples: 4, ..original }));
 }
 
+const FG_LIST_LIMIT: usize = 8;
+
+fn fg_wait_target(sent: impl Iterator<Item = u64>, finished: u64) -> Option<u64> {
+    let mut count = 0;
+    let mut oldest = u64::MAX;
+    for value in sent {
+        if value <= finished {
+            return None;
+        }
+        count += 1;
+        oldest = oldest.min(value);
+    }
+    (count >= FG_LIST_LIMIT).then_some(oldest)
+}
+
+#[test]
+fn frame_generation_backpressure_waits_only_at_capacity() {
+    assert_eq!(fg_wait_target(1..8, 0), None);
+    assert_eq!(fg_wait_target(1..9, 0), Some(1));
+    assert_eq!(fg_wait_target(1..9, 1), None);
+    assert_eq!(fg_wait_target([17, 23, 15, 16, 24, 20, 21, 18].into_iter(), 14), Some(15));
+}
+
 impl Presenting {
+    fn wait_value(&self, target: u64) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.completed() < target {
+            if Instant::now() >= until {
+                crate::host::fail(format_args!(
+                    "frame generation: timed out waiting for fence {target}; context and textures still in use"
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
@@ -1548,7 +1583,11 @@ impl Presenting {
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
         // SAFETY: our fence.
-        let finished = self.completed();
+        let mut finished = self.completed();
+        if let Some(target) = fg_wait_target(self.lists.iter().map(|l| l.sent), finished) {
+            self.wait_value(target);
+            finished = self.completed();
+        }
         release_finished(&mut self.retiring, finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -1727,17 +1766,7 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(10);
-        // SAFETY: our fence.
-        while self.completed() < self.sent {
-            if Instant::now() >= until {
-                crate::host::fail(format_args!(
-                    "frame generation: timed out waiting for fence {}; context and textures still in use",
-                    self.sent
-                ));
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        }
+        self.wait_value(self.sent);
     }
 
     /// Our pictures for a frame of this size and format, with `count`
