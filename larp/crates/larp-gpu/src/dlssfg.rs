@@ -1463,15 +1463,11 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
-fn completed_fence(value: u64) -> Option<u64> {
-    (value != u64::MAX).then_some(value)
-}
-
 #[test]
 fn frame_generation_fence_removal_is_not_completion() {
-    assert_eq!(completed_fence(0), Some(0));
-    assert_eq!(completed_fence(42), Some(42));
-    assert_eq!(completed_fence(u64::MAX), None);
+    assert_eq!(crate::fence::completed_fence(0), Some(0));
+    assert_eq!(crate::fence::completed_fence(42), Some(42));
+    assert_eq!(crate::fence::completed_fence(u64::MAX), None);
 }
 
 fn matching_hudless(picture: InputShape, hudless: InputShape) -> bool {
@@ -1555,7 +1551,7 @@ impl Presenting {
     /// of ours that has run lands its marks, in the order the lists ran.
     /// (A list landed already lands nothing.)
     fn completed(&self) -> u64 {
-        completed_fence(unsafe { self.fence.GetCompletedValue() }).unwrap_or_else(|| {
+        crate::fence::completed_fence(unsafe { self.fence.GetCompletedValue() }).unwrap_or_else(|| {
             crate::host::fail(format_args!("frame generation: fence reports device removal"));
         })
     }

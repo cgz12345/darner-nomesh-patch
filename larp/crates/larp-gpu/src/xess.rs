@@ -372,6 +372,7 @@ struct Runtime {
 
 #[derive(Default)]
 struct State {
+    prebuilt: Option<u32>,
     initialised: Option<u32>,
     range: Option<([u32; 2], [u32; 2])>,
     failed: bool,
@@ -442,6 +443,10 @@ fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
     flags
 }
 
+fn prebuild_flags(ffx_flags: u32) -> Option<u32> {
+    (ffx_flags & FFX_AUTO_EXPOSURE != 0).then(|| init_flags(ffx_flags, false))
+}
+
 /// `ffxCreateContext` for XeSS: a runtime context for the title's flags and
 /// sizes (`ffxCreateContextDescUpscale`: flags at 0x10, the largest render
 /// size at 0x14, the output size at 0x1C).
@@ -484,9 +489,20 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     }
     // SAFETY: the context just made; a callback that lives for the program.
     unsafe { (api.logging)(handle, 2, Some(log)) };
+    let mut state = State::default();
+    if let Some(flags) = prebuild_flags(flags) {
+        let result = unsafe { (api.build)(handle, std::ptr::null_mut(), false, flags) };
+        if result < SUCCESS {
+            once_failed("starting asynchronous pipeline build", result);
+            unsafe { (api.destroy)(handle) };
+            disable("XeSS pipeline creation failed");
+            return (ctx, FFX_ERROR);
+        }
+        state.prebuilt = Some(flags);
+    }
     let runtime = Arc::new(Runtime {
         handle,
-        state: Mutex::new(State::default()),
+        state: Mutex::new(state),
     });
     CREATED.fetch_add(1, Relaxed);
     ctx.runtime = Some(runtime);
@@ -632,12 +648,20 @@ pub(crate) fn dispatch(
                 disable("XeSS: no SDK quality preset supports the render dimensions");
                 return Err("XeSS has no matching input-resolution preset");
             };
-            let built = unsafe { (api.build)(runtime.handle, std::ptr::null_mut(), true, flags) };
-            if built < SUCCESS {
-                s.failed = true;
-                once_failed("building pipelines", built);
-                disable("XeSS pipeline creation failed");
-                return Err("XeSS pipeline creation failed");
+            if let Some(prebuilt) = s.prebuilt {
+                if prebuilt != flags {
+                    s.failed = true;
+                    disable("XeSS prebuilt pipeline flags mismatch");
+                    return Err("XeSS prebuilt pipeline flags mismatch");
+                }
+            } else {
+                let built = unsafe { (api.build)(runtime.handle, std::ptr::null_mut(), true, flags) };
+                if built < SUCCESS {
+                    s.failed = true;
+                    once_failed("building pipelines", built);
+                    disable("XeSS pipeline creation failed");
+                    return Err("XeSS pipeline creation failed");
+                }
             }
             let params = InitParams {
                 output: ctx.output,
@@ -819,6 +843,18 @@ pub(crate) fn report(frames: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prebuild_requires_identical_flags_for_either_exposure_input() {
+        for flags in 0..64 {
+            if let Some(prebuilt) = prebuild_flags(flags) {
+                assert_eq!(prebuilt, init_flags(flags, false));
+                assert_eq!(prebuilt, init_flags(flags, true));
+            } else {
+                assert_ne!(init_flags(flags, false), init_flags(flags, true));
+            }
+        }
+    }
 
     #[test]
     fn flags_follow_the_title() {

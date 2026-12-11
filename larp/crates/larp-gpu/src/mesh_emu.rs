@@ -390,6 +390,34 @@ pub(crate) fn note_dred(list: &crate::host::HostList, what: impl FnOnce() -> Str
     list.note_op(what);
 }
 
+pub(crate) fn split_indirect_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_INDIRECT_SPLIT").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn indirect_chunk_bases(cap: u32, split: bool) -> impl Iterator<Item = u32> {
+    let step = cap.max(1);
+    let end = if split && cap != 0 { 65535 } else { 1 };
+    (0..end).step_by(step as usize)
+}
+
+#[cfg(test)]
+#[test]
+fn indirect_chunks_preserve_group_ids() {
+    for cap in [1u32, 7, 256, 4096, 65535] {
+        assert_eq!(indirect_chunk_bases(cap, false).collect::<Vec<_>>(), [0]);
+        for total in [0u32, 1, cap, 65534, 65535, 65536, u32::MAX] {
+            let emitted: Vec<u32> = indirect_chunk_bases(cap, true)
+                .flat_map(|base| {
+                    let count = if total <= 65535 { total.saturating_sub(base).min(cap) } else { 0 };
+                    base..base + count
+                }).collect();
+            let expected = if total <= 65535 { total } else { 0 };
+            assert_eq!(emitted, (0..expected).collect::<Vec<_>>());
+        }
+    }
+}
+
 /// Returns whether 3-phase emulated mesh batching is enabled (default: on).
 pub(crate) fn batch_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1323,7 +1351,7 @@ cbuffer PrepFastArgs : register(b0) {
     uint group_cap;
     uint max_primitives;
     uint args_offset;
-    uint _pad;
+    uint first_group;
 };
 
 ByteAddressBuffer args_buf  : register(t0);
@@ -1332,7 +1360,7 @@ RWByteAddressBuffer out_ind : register(u0);
 [numthreads(1, 1, 1)]
 void main() {
     uint gx = args_buf.Load(args_offset);
-    uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+    uint emitted = (gx > first_group && gx <= 65535u) ? min(gx - first_group, group_cap) : 0u;
     out_ind.Store3(0, uint3(emitted, 1, 1));
     out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
     out_ind.Store(32, 0u);

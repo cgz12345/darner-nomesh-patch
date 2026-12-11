@@ -422,3 +422,22 @@ mod tests {
         }
     }
 }
+
+
+pub(crate) fn completed_fence(value: u64) -> Option<u64> {
+    (value != u64::MAX).then_some(value)
+}
+
+pub(crate) fn host_completed(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence) -> u64 {
+    completed_fence(unsafe { fence.GetCompletedValue() }).unwrap_or_else(|| {
+        crate::host::fail(format_args!("host fence reports device removal"));
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn device_removal_is_not_fence_completion() {
+    assert_eq!(completed_fence(0), Some(0));
+    assert_eq!(completed_fence(u64::MAX - 1), Some(u64::MAX - 1));
+    assert_eq!(completed_fence(u64::MAX), None);
+}
