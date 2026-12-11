@@ -45,6 +45,9 @@ parts.extend([extract("host.rs", "twin_copy_indices"), extract("host.rs", "twin_
 parts.extend([extract("descriptor/host.rs", "word_mask"), extract("descriptor/host.rs", "DynamicSlots", "struct"), extract("descriptor/host.rs", "DynamicSlots", "impl"), extract("descriptor/host.rs", "free_run_tests", "mod")])
 parts.extend(["type This = *const std::ffi::c_void;", extract("list.rs", "Barrier", "struct"), extract("list.rs", "LegacyBarrierHost", "enum"), extract("list.rs", "resolve_legacy_barrier"), extract("list.rs", "legacy_barrier_tests", "mod"), extract("list.rs", "CopyBracket", "enum"), extract("list.rs", "copy_bracket"), extract("list.rs", "copy_bracket_tests", "mod")])
 parts.extend(["mod xess_policy {", source("xess/policy.rs"), "}"])
+parts.extend([extract("host.rs", "automatic_shader_modes"), extract("host.rs", "automatic_shader_modes_respect_hardware_and_explicit_forcing")])
+parts.extend([extract("shadow.rs", name) for name in ["for_each_changed_run_scalar", "for_each_changed_run_avx2", "for_each_changed_run", "changed_runs", "changed_runs_matches_scalar"]])
+parts.extend([extract("mesh_emu.rs", "RING", "const"), extract("mesh_emu.rs", "mesh_ring_candidates"), "#[test] fn ring_retries() { assert_eq!(mesh_ring_candidates(64).collect::<Vec<_>>(), [64,32,16,8]); assert_eq!(mesh_ring_candidates(32).collect::<Vec<_>>(), [32,16,8]); }"])
 with tempfile.TemporaryDirectory(prefix="vodka-crash-") as tmp:
     harness = Path(tmp) / "tests.rs"
     binary = Path(tmp) / "tests"

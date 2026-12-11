@@ -3,10 +3,10 @@
     Ready-to-run interactive launcher for LARP No-Mesh Edition (Volta / Pascal / RDNA 1).
     - Double-click `Play-LARP-NoMesh.cmd` (or run this script directly): on first run,
       drag & drop your game folder (or `game_scarlett_master.exe`) into the window!
-    - Saves your choices in `larp-nomesh-config.json` beside `larp.exe` (delete it or
+    - Saves your choices in `vodka-nomesh-config.json` beside `vodka.exe` (delete it or
       pass `-Reconfigure` to run setup again).
     - Automatically creates persistent `data`, `cache`, and `logs` folders beside
-      `larp.exe` and auto-wires `shader-replace` and `fidelityfx` if present.
+      `vodka.exe` and auto-wires `shader-replace` and `fidelityfx` if present.
 .EXAMPLE
     .\Launch-LARP-NoMesh.ps1
 .EXAMPLE
@@ -16,7 +16,7 @@
 #>
 param(
     [string]$GameExe = '',
-    [string]$LarpExe = (Join-Path $PSScriptRoot 'larp.exe'),
+    [string]$LarpExe = (Join-Path $PSScriptRoot 'vodka.exe'),
     [string]$Adapter = '',
     [ValidateSet('series-s', 'series-x')]
     [string]$Console = 'series-s',
@@ -45,13 +45,13 @@ if (-not $Resolution -and $env:LARP_RESOLUTION) { $Resolution = $env:LARP_RESOLU
 if (-not $DisplayMode -and $env:LARP_DISPLAY_MODE) { $DisplayMode = $env:LARP_DISPLAY_MODE }
 
 if (-not (Test-Path $LarpExe)) {
-    Write-Host "[ERROR] larp.exe not found at: $LarpExe" -ForegroundColor Red
-    Write-Host "Make sure you extracted the ENTIRE release zip and kept Play-LARP-NoMesh.cmd beside larp.exe." -ForegroundColor Yellow
+    Write-Host "[ERROR] vodka.exe not found at: $LarpExe" -ForegroundColor Red
+    Write-Host "Make sure you extracted the ENTIRE release zip and kept Play-LARP-NoMesh.cmd beside vodka.exe." -ForegroundColor Yellow
     exit 1
 }
 
 $larpDir = Split-Path -Parent (Resolve-Path $LarpExe)
-$configPath = Join-Path $larpDir 'larp-nomesh-config.json'
+$configPath = Join-Path $larpDir 'vodka-nomesh-config.json'
 
 function Resolve-GameExecutable([string]$rawInput) {
     $cleaned = $rawInput.Trim().Trim('"').Trim("'")
@@ -162,7 +162,7 @@ if (-not $resolvedGame) {
 
 $gameDir = Split-Path -Parent $resolvedGame
 
-# Ensure persistent home / save data / shader cache / logs directories beside larp.exe
+# Ensure persistent home / save data / shader cache / logs directories beside vodka.exe
 $dataDir  = Join-Path $larpDir 'data'
 $cacheDir = Join-Path $larpDir 'cache'
 $logsDir  = Join-Path $larpDir 'logs'
@@ -173,15 +173,13 @@ $env:LARP_DATA_DIR = $dataDir
 $env:LARP_CACHE_DIR = $cacheDir
 $env:LARP_GAME_DIR = $gameDir
 
-# Auto-wire bundled runtime folders if present beside larp.exe
+# Auto-wire bundled runtime folders if present beside vodka.exe
 $shaderReplace = Join-Path $larpDir 'shader-replace'
 if ((Test-Path $shaderReplace) -and [string]::IsNullOrWhiteSpace($env:LARP_SHADER_REPLACE)) { $env:LARP_SHADER_REPLACE = $shaderReplace }
 
-$fsrDir = Join-Path $larpDir 'fidelityfx'
+$fsrDir = Join-Path $larpDir 'fsr'
 if ((Test-Path $fsrDir) -and [string]::IsNullOrWhiteSpace($env:LARP_FSR_PATH)) { $env:LARP_FSR_PATH = $fsrDir }
 
-$dittoDir = Join-Path $larpDir 'dittosr'
-if ((Test-Path (Join-Path $dittoDir 'amd_fidelityfx_dx12.dll')) -and [string]::IsNullOrWhiteSpace($env:LARP_DITTOSR_PATH)) { $env:LARP_DITTOSR_PATH = $dittoDir }
 
 if ($Adapter) { $env:LARP_ADAPTER = $Adapter }
 if ($Resolution) { $env:LARP_RESOLUTION = $Resolution }
@@ -189,7 +187,7 @@ if ($DisplayMode) { $env:LARP_DISPLAY_MODE = $DisplayMode }
 if ([string]::IsNullOrWhiteSpace($env:LARP_ALLOW_NO_RT)) { $env:LARP_ALLOW_NO_RT = '1' }
 $env:LARP_SKIP_SHADOW_MESH = $ShadowMode
 $env:LARP_PROMPTS = $Prompts
-if ([string]::IsNullOrWhiteSpace($env:LARP_DSP_REVERB)) { $env:LARP_DSP_REVERB = '0' }
+if ([string]::IsNullOrWhiteSpace($env:LARP_DSP_REVERB)) { $env:LARP_DSP_REVERB = '1' }
 
 if ($PipelineWaitMs -ge 0) { $env:LARP_PIPELINE_WAIT_MS = [string]$PipelineWaitMs }
 
@@ -220,12 +218,11 @@ $logPrefix = if ($DebugDred) { 'dred' } else { 'larp' }
 $logFile = Join-Path $logsDir "$logPrefix-$stamp.log"
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  Launching LARP No-Mesh Edition" -ForegroundColor Cyan
+Write-Host "  Launching Vodka No-Mesh 0.7.1 Test" -ForegroundColor Cyan
 Write-Host "  Game    : $resolvedGame"
 Write-Host "  Saves   : $dataDir"
 Write-Host "  Cache   : $cacheDir"
 Write-Host "  Log     : $logFile"
-Write-Host "  DittoSR : $(if ($env:LARP_DITTOSR_PATH) { $env:LARP_DITTOSR_PATH } else { 'runtime not found' })"
 Write-Host "  Shadows : $ShadowMode | Console: $Console | StreamBudget: $(if ($StreamBudget -gt 0) { "$StreamBudget MB" } else { 'auto' })"
 Write-Host "  CardBudget: $(if ($CardBudget -gt 0) { "$CardBudget MB" } else { 'auto' }) | PipelineWait: $(if ($env:LARP_PIPELINE_WAIT_MS) { "$env:LARP_PIPELINE_WAIT_MS ms" } else { 'default' })"
 if ($ViewLightTest) { Write-Host "  Experiment: 48x27 probes + fast resolve + packed gather + world light cache (FG off)" -ForegroundColor Yellow }
@@ -241,7 +238,7 @@ $ErrorActionPreference = $prevEap
 
 if ($exitCode -ne 0) {
     Write-Host ""
-    Write-Host "[!] larp.exe exited with code $exitCode" -ForegroundColor Red
+    Write-Host "[!] vodka.exe exited with code $exitCode" -ForegroundColor Red
     Write-Host "    Full log saved to: $logFile" -ForegroundColor Yellow
     if (-not $DebugDred) {
         Write-Host "    To capture a GPU crash DRED log, run: .\Play-LARP-NoMesh.cmd -DebugDred" -ForegroundColor Yellow

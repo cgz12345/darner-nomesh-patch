@@ -74,3 +74,7 @@ Provenance for the exact backports and regression scope: [crash fixes](https://g
 - Build and run native Windows shader and D3D12 regressions, then real-game ABBA against 0.7.0 on V100 and Pascal/RDNA1. Keep the complete optimized path separate until it passes.
 
 Source reference: https://github.com/skuza-oss/vodka/tree/8c65543e1b02bdb7c3c84e28a6f285f5685c7121
+
+## Audit follow-up comparison candidate
+
+See [the follow-up](../docs/vodka-audit-followup.md). The extra manual patch restores compatibility initialization, central legacy barriers, shared-resource fencing, the upstream command-list work policy and old AVX2 copyback, and imports the original branch's independent recovery improvements. Native Windows CI now builds and packages a separate test artifact rather than only checking Rust source. The original LARP 0.7.1 branch remains separate.

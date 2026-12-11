@@ -40,7 +40,7 @@ jobs:
           path: migration.json
   check:
     runs-on: windows-2025
-    timeout-minutes: 25
+    timeout-minutes: 55
     steps:
       - name: Preserve patch input line endings
         run: git config --global core.autocrlf false
@@ -96,6 +96,53 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-shader --test fog_tile_bounds
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run native legacy-barrier WARP regression
+        working-directory: vodka-integration
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-gpu --lib legacy_warp_copy_and_texture_transitions -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Vodka 0.7.1 candidate
+        working-directory: vodka-integration
+        shell: pwsh
+        run: |
+          $env:VODKA_BUILD_ID = "$($env:GITHUB_SHA.Substring(0,12))-$(Get-Date -Format yyyyMMddHHmmss)"
+          cargo build --locked --release -p larp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path target/release/vodka.exe)) { throw 'Vodka executable not produced' }
+      - name: Package portable comparison candidate
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD 'dist/vodka-071'
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item vodka-integration/target/release/vodka.exe $stage
+          Copy-Item vodka-integration/target/shader-replace $stage -Recurse
+          Copy-Item vodka-integration/LICENSE $stage
+          Copy-Item examples/Play-LARP-NoMesh.cmd, examples/Launch-LARP-NoMesh.ps1 $stage
+          Copy-Item docs/vodka-code-audit.md, docs/vodka-audit-followup.md $stage
+          & vodka-integration/scripts/get-runtimes.ps1 -Destination $stage
+          $env:GITHUB_SHA | Set-Content -Encoding ascii "$stage/BUILD-COMMIT.txt"
+          '0.7.1-vodka-test' | Set-Content -Encoding ascii "$stage/VERSION.txt"
+          $required = @('vodka.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','shader-replace','fsr/amd_fidelityfx_loader_dx12.dll','xess/libxess.dll','xess/libxess_fg.dll','xess/libxell.dll','BUILD-COMMIT.txt')
+          foreach ($path in $required) {
+            if (-not (Test-Path "$stage/$path")) { throw "Missing package item: $path" }
+          }
+          $zip = 'dist/vodka-nomesh-v0.7.1-test-win64.zip'
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -CompressionLevel Optimal
+          Expand-Archive $zip -DestinationPath dist/verify
+          foreach ($path in $required) {
+            if (-not (Test-Path "dist/verify/$path")) { throw "Missing ZIP item: $path" }
+          }
+          if ((Get-FileHash "$stage/vodka.exe").Hash -ne (Get-FileHash dist/verify/vodka.exe).Hash) { throw 'Executable ZIP integrity failure' }
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  vodka-nomesh-v0.7.1-test-win64.zip" | Set-Content -Encoding ascii dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-nomesh-v0.7.1-test-win64
+          path: |
+            dist/vodka-nomesh-v0.7.1-test-win64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:
