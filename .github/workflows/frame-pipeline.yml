@@ -91,7 +91,14 @@ jobs:
             python tools/frame-pipeline-report.py --baseline complex80.csv --candidate "fast$grid.csv" --width 640 --height 360 --preserve-quality --output "fast$grid-report.json"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          Get-Content frame-report.json,coherent-report.json,world-report.json,combined-report.json,fast80-report.json,fast64-report.json,fast48-report.json >> $env:GITHUB_STEP_SUMMARY
+          foreach ($taps in @(8,6)) {
+            $env:LARP_FIXTURE_AO_TAPS = "$taps"
+            & .\frame_pipeline.exe --frame candidate.hlsl "ao$taps" 640 360 warp
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python tools/frame-pipeline-report.py --baseline complex80.csv --candidate "ao$taps.csv" --width 640 --height 360 --preserve-quality --output "ao$taps-report.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Get-Content ao8-report.json,ao6-report.json,frame-report.json,coherent-report.json,world-report.json,combined-report.json,fast80-report.json,fast64-report.json,fast48-report.json >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -114,6 +121,10 @@ jobs:
             fast80-report.json
             fast64-report.json
             fast48-report.json
+            ao8.csv
+            ao6.csv
+            ao8-report.json
+            ao6-report.json
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: success()

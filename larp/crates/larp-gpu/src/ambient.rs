@@ -1231,6 +1231,30 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
 
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
+#ifndef AO_TAPS
+#define AO_TAPS 12
+#endif
+#if AO_TAPS == 6
+static const float2 AO_OFFSETS[6] = {
+    float2(0.2886751346, 0.0000000000),
+    float2(-0.3686844390, 0.3377451471),
+    float2(0.0564330626, -0.6430256419),
+    float2(0.4647028560, 0.6061225857),
+    float2(-0.8527868937, -0.1508459939),
+    float2(0.8078341916, -0.5138779871)
+};
+#elif AO_TAPS == 8
+static const float2 AO_OFFSETS[8] = {
+    float2(0.2500000000, 0.0000000000),
+    float2(-0.3192900902, 0.2924958774),
+    float2(0.0488724659, -0.5568765411),
+    float2(0.4024444785, 0.5249175570),
+    float2(-0.7385351140, -0.1306364628),
+    float2(0.6996049319, -0.4450313913),
+    float2(-0.2340041582, 0.8704838045),
+    float2(-0.4462713077, -0.8592682468)
+};
+#else
 static const float2 AO_OFFSETS[12] = {
     float2(0.2041241452, 0.0000000000),
     float2(-0.2606992121, 0.2388219437),
@@ -1245,6 +1269,7 @@ static const float2 AO_OFFSETS[12] = {
     float2(0.3964696782, -0.8472377436),
     float2(0.2929848062, 0.9340734643)
 };
+#endif
 float3 unpack(uint v) {
 #ifdef FAST_RESOLVE
     float scale = asfloat((103u + (v >> 27)) << 23);
@@ -1287,7 +1312,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
-        const int N = 12;
+        const int N = AO_TAPS;
         float si, co;
         sincos(noise * 6.2831853, si, co);
         [unroll]
@@ -1546,14 +1571,21 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         _ => 80,
     };
     let fast_resolve = std::env::var_os("LARP_AMBIENT_FAST_RESOLVE").is_some_and(|v| v == "1");
-    let perf = if (fast_resolve || probes != 80) && !crate::rt::on() {
+    let ao_taps = match std::env::var("LARP_AMBIENT_AO_TAPS").as_deref() {
+        Ok("6") => 6,
+        Ok("8") => 8,
+        _ => 12,
+    };
+    let perf = if (fast_resolve || probes != 80 || ao_taps != 12) && !crate::rt::on() {
         (|| -> windows::core::Result<PerfPass> {
             let mut gather_define = format!("GATHER\n#define PERF_PROBES {probes}");
             if compact.is_some() { gather_define.push_str("\n#define COHERENT_GATHER"); }
             if fast_resolve { gather_define.push_str("\n#define PROBE_Z_CACHE"); }
+            let mut raise_define = format!("RAISE\n#define AO_TAPS {ao_taps}");
+            if fast_resolve { raise_define.push_str("\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE"); }
             Ok(PerfPass {
                 gather: pipeline(&gather_define, s!("gather"))?,
-                raise: pipeline(if fast_resolve { "RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE" } else { "RAISE" }, s!("raise"))?,
+                raise: pipeline(&raise_define, s!("raise"))?,
                 probes,
             })
         })().inspect_err(|e| tracing::warn!(error=%e, "optimized probe pipelines not available; keeping original grid")).ok()
@@ -2208,6 +2240,8 @@ mod tests {
             ("COMPACT_CELLS", s!("compact_cells")),
             ("GATHER\n#define COHERENT_GATHER\n#define PROBE_Z_CACHE\n#define PERF_PROBES 48", s!("gather")),
             ("RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE", s!("raise")),
+            ("RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE\n#define AO_TAPS 6", s!("raise")),
+            ("RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE\n#define AO_TAPS 8", s!("raise")),
             ("KEEP\n#define WORLD_CACHE", s!("keep")),
             ("PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER", s!("place")),
             ("WORLD_UPDATE", s!("world_update")),

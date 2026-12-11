@@ -28,6 +28,11 @@ static int frame_pipeline_test(ID3D12Device* dev, ID3D12InfoQueue* info, const c
     char grid_text[16]{};
     GetEnvironmentVariableA("LARP_FIXTURE_PROBES",grid_text,sizeof(grid_text));
     UINT probes=std::strcmp(grid_text,"48")==0?48:std::strcmp(grid_text,"64")==0?64:80;
+    char taps_text[16]{};
+    GetEnvironmentVariableA("LARP_FIXTURE_AO_TAPS",taps_text,sizeof(taps_text));
+    UINT taps=std::strcmp(taps_text,"6")==0?6:std::strcmp(taps_text,"8")==0?8:12;
+    std::string raise_def="RAISE\n#define AO_TAPS "+std::to_string(taps);
+    if(fast)raise_def+="\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE";
     if(complex_scene)fixture="#define COMPLEX_SCENE\n"+fixture;
     std::string gather_def="GATHER";
     if(coherent)gather_def+="\n#define COHERENT_GATHER";
@@ -38,7 +43,7 @@ static int frame_pipeline_test(ID3D12Device* dev, ID3D12InfoQueue* info, const c
     if(coherent)place_def+="\n#define COHERENT_GATHER";
     auto keep=compile(ambient,world?"KEEP\n#define WORLD_CACHE":"KEEP","keep",root), mean=compile(ambient,"KEEP","mean",root),
          place=compile(ambient,place_def.c_str(),"place",root), gather=compile(ambient,gather_def.c_str(),"gather",root),
-         raise=compile(ambient,fast?"RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE":"RAISE","raise",root), bound=compile(ambient,world?"BOUND\n#define WORLD_BOUND":"BOUND","bound_light",root),
+         raise=compile(ambient,raise_def.c_str(),"raise",root), bound=compile(ambient,world?"BOUND\n#define WORLD_BOUND":"BOUND","bound_light",root),
          depth_pso=compile(fixture,"SCENE_DEPTH","main",root), rad_pso=compile(fixture,"SCENE_RADIANCE","main",root),
          final_pso=compile(fixture,"SCENE_COMPOSITE","main",finish_root);
     ComPtr<ID3D12PipelineState> world_update, world_reflect, compact;

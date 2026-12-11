@@ -59,3 +59,14 @@ The development package's experimental profile can be started with `Play-LARP-No
 ## Second-stage performance variants
 
 The non-RT, non-hybrid resolve path now has an opt-in paired Gather/Resolve PSO with cached probe depth and exponent-bit RGB9E5 packing. It retains the default 80x45 grid unless explicitly selected. Trial grids of 64x36 and 48x27 reduce probe counts to 2,304 and 1,296 respectively. The production environment controls are `LARP_AMBIENT_FAST_RESOLVE=1` and `LARP_AMBIENT_PROBE_GRID=64` or `48`. These are experimental, not default settings. The 640x360 complex fixture adds occluders and differently colored diffuse surfaces and compares each candidate against the same 80x45 packed-gather/world-cache configuration. Quality evaluation checks diffuse p99 and p99.9, visible and offscreen red contrast, and spatial spill. Hardware A/B accepts `--fast-resolve --probes 64 --complex` (or 48/80).
+
+### Measured complex-scene result (640x360 WARP, same run)
+
+| Variant | Mean GPU ms | P99 GPU ms | Median gather ms | Median resolve ms | Diffuse p99 error | Diffuse p99.9 error |
+|---|---:|---:|---:|---:|---:|---:|
+| Packed/world, 80x45 | 141.60 | 154.40 | 48.18 | 75.39 | 0 | 0 |
+| Fast resolve, 80x45 | 141.28 | 158.59 | 50.78 | 72.65 | 0 | 0 |
+| Fast resolve, 64x36 | 121.45 | 139.06 | 31.52 | 72.22 | 0.00122 | 0.00684 |
+| Fast resolve, 48x27 | 109.49 | 120.55 | 19.20 | 72.92 | 0.00195 | 0.01025 |
+
+All three pass the configured quality thresholds; red retention is unchanged at 0.30282. The 48x27 variant reduces total frame GPU time 22.68% relative to the previous experimental profile, not relative to 0.7.0. Fast resolve at fixed grid is almost neutral overall. Source: [workflow 48817333277](https://github.com/cgz12345/larp-nomesh-patch/actions/runs/48817333277). The experimental launcher now uses 48x27; normal settings are unchanged. The next trials use 8 or 6 stratified disk samples instead of 12 for depth AO (`LARP_AMBIENT_AO_TAPS`, default 12). A reduced tap count is not enabled until measured against the full quality gate.

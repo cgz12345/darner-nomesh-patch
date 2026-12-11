@@ -26,6 +26,7 @@ def main():
     p.add_argument("--world",action="store_true")
     p.add_argument("--probes",type=int,choices=(80,64,48),default=80)
     p.add_argument("--fast-resolve",action="store_true")
+    p.add_argument("--ao-taps",type=int,choices=(12,8,6),default=12)
     p.add_argument("--complex",action="store_true")
     args=p.parse_args()
     if args.pairs<2 or args.width<64 or args.height<36 or args.width%2 or args.height%2:
@@ -36,7 +37,7 @@ def main():
     out.mkdir(parents=True,exist_ok=False)
     runs=[]
     env=os.environ.copy()
-    for key in ("LARP_FIXTURE_WORLD","LARP_FIXTURE_COHERENT","LARP_FIXTURE_PROBES","LARP_FIXTURE_FAST_RESOLVE","LARP_FIXTURE_COMPLEX"):
+    for key in ("LARP_FIXTURE_WORLD","LARP_FIXTURE_COHERENT","LARP_FIXTURE_PROBES","LARP_FIXTURE_FAST_RESOLVE","LARP_FIXTURE_COMPLEX","LARP_FIXTURE_AO_TAPS"):
         env.pop(key,None)
     env["LARP_FIXTURE_METRICS_ONLY"]="1"
     if args.complex:env["LARP_FIXTURE_COMPLEX"]="1"
@@ -49,6 +50,7 @@ def main():
                 if args.world:use["LARP_FIXTURE_WORLD"]="1"
                 if args.coherent:use["LARP_FIXTURE_COHERENT"]="1"
                 if args.probes!=80:use["LARP_FIXTURE_PROBES"]=str(args.probes)
+                if args.ao_taps!=12:use["LARP_FIXTURE_AO_TAPS"]=str(args.ao_taps)
                 if args.fast_resolve:use["LARP_FIXTURE_FAST_RESOLVE"]="1"
             source=(args.baseline if variant=="A" else args.candidate).resolve()
             prefix=out/f"{variant}{i+1}"
@@ -57,7 +59,7 @@ def main():
         pair["gpu_change_pct"]=100*(pair["B"]["gpu_ms"]["mean"]/pair["A"]["gpu_ms"]["mean"]-1)
         pair["offscreen_retention_delta"]=pair["B"]["offscreen_retention"]-pair["A"]["offscreen_retention"]
         runs.append(pair)
-    result={"adapter":args.adapter,"resolution":[args.width,args.height],"pairs":runs,"candidate_probes":args.probes,"fast_resolve":args.fast_resolve,"complex":args.complex,
+    result={"adapter":args.adapter,"resolution":[args.width,args.height],"pairs":runs,"candidate_probes":args.probes,"ao_taps":args.ao_taps,"fast_resolve":args.fast_resolve,"complex":args.complex,
             "sha256":{k:hashlib.sha256(v.read_bytes()).hexdigest() for k,v in (("exe",args.exe),("baseline",args.baseline),("candidate",args.candidate))},
             "median_gpu_change_pct":statistics.median(r["gpu_change_pct"] for r in runs),
             "median_offscreen_retention_delta":statistics.median(r["offscreen_retention_delta"] for r in runs)}

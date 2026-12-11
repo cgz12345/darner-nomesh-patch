@@ -49,3 +49,4 @@ larp-nomesh-world-light-coherent-gather.patch
 larp-nomesh-packed-light-gather.patch
 larp-nomesh-packed-gather-uniform-barrier.patch
 larp-nomesh-fast-resolve-probe-grid.patch
+larp-nomesh-ao-sample-variants.patch
