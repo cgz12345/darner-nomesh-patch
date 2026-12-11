@@ -291,6 +291,7 @@ pub fn join_edges() -> bool {
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
 ///   128 experimental control-flow and PHI-edge optimization.
+///   256 experimental block-local reuse of cheap ALU operations.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

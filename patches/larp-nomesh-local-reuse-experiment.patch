@@ -1,0 +1,105 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index 328d2ea..5d26204 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -57,6 +57,7 @@ pub const REUSE: u32 = 4;
+ /// What a branch taken says about its condition.
+ pub const FACTS: u32 = 8;
+ pub const PHI_FACTS: u32 = 128;
++pub const LOCAL_REUSE: u32 = 256;
+ /// One read for one place within a block, while nothing is stored.
+ pub const LOADS: u32 = 16;
+ /// One read for one place of a buffer the program cannot change, over the
+@@ -68,10 +69,10 @@ pub const FIXED: u32 = 64;
+ /// `v_readfirstlane_b32`).
+ pub const FIRST: u32 = 32;
+ /// The passes over the module.
+-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | PHI_FACTS;
++pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | PHI_FACTS | LOCAL_REUSE;
+ /// Established default passes.
+-pub const ALL: u32 = (MODULE & !PHI_FACTS) | FIRST;
+-pub const AVAILABLE: u32 = ALL | PHI_FACTS;
++pub const ALL: u32 = (MODULE & !(PHI_FACTS | LOCAL_REUSE)) | FIRST;
++pub const AVAILABLE: u32 = ALL | PHI_FACTS | LOCAL_REUSE;
+ 
+ /// What the instructions a module writes use, of the features a shader
+ /// declares by flag (the validator's "flags must match usage").
+@@ -1155,6 +1156,7 @@ impl Module {
+         let mut known_undo: Vec<(u64, u32)> = Vec::new();
+         // The reads of the block being walked since its last store.
+         let mut read = InstSet::default();
++        let mut cheap = InstSet::default();
+         let mut facts = Facts::new(self.insts.len(), passes & PHI_FACTS != 0);
+         let mut joins_at: FxHashMap<u32, usize> = FxHashMap::default();
+         let mut edges: FxHashMap<u32, u64> = FxHashMap::default();
+@@ -1220,6 +1222,7 @@ impl Module {
+                 _ => v,
+             };
+             read.clear();
++            cheap.clear();
+             // Two joins of the same values from the same blocks are one.
+             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
+                 joins.clear();
+@@ -1312,7 +1315,17 @@ impl Module {
+                         .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
+                     _ => false,
+                 };
+-                if unchanging {
++                let local = passes & LOCAL_REUSE != 0 && class == Effect::Pure
++                    && matches!(&self.insts[i as usize].op,
++                        Op::Bin(Bin::Add | Bin::Sub | Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr, ..)
++                        | Op::Cmp(..) | Op::Select(..));
++                if unchanging && local {
++                    if let Lookup::Hit(first) = cheap.get_or_insert(&self.insts, &self.types, i) {
++                        repl[i as usize] = Some(first);
++                        changed = true;
++                        continue;
++                    }
++                } else if unchanging {
+                     match known.get_or_insert(&self.insts, &self.types, i) {
+                         Lookup::Hit(first) => {
+                             repl[i as usize] = Some(first);
+@@ -1839,6 +1852,31 @@ mod tests {
+         assert!(ref_map.is_empty());
+     }
+ 
++    #[test]
++    fn local_reuse_rematerializes_cheap_ops_without_repeating_expensive_ops() {
++        fn sample(passes: u32) -> (bool, bool, bool) {
++            let mut m = Module::default();
++            let ty = m.int(32);
++            let entry = m.new_block();
++            let child = m.new_block();
++            let ptr = m.global("input", ty, 0);
++            let x = m.load(entry, ptr);
++            let y = m.i32(3);
++            m.bin(entry, Bin::Add, x, y);
++            m.bin(entry, Bin::UDiv, x, y);
++            m.terminate(entry, Term::Br(child));
++            let V::Inst(add) = m.bin(child, Bin::Add, x, y) else { panic!("add"); };
++            let V::Inst(duplicate) = m.bin(child, Bin::Add, x, y) else { panic!("duplicate"); };
++            let V::Inst(divide) = m.bin(child, Bin::UDiv, x, y) else { panic!("divide"); };
++            m.terminate(child, Term::Ret);
++            m.merge(passes);
++            let body = &m.blocks[child].body;
++            (body.contains(&add), body.contains(&duplicate), body.contains(&divide))
++        }
++        assert_eq!(sample(REUSE), (false, false, false));
++        assert_eq!(sample(REUSE | LOCAL_REUSE), (true, false, false));
++    }
++
+     fn branch_phi_fixture(read_both: bool) -> (Module, u32, V, V) {
+         let mut m = Module::default();
+         let ty = m.int(32);
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index e7597f2..ae89d53 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -291,6 +291,7 @@ pub fn join_edges() -> bool {
+ ///   64 one read for one place of a buffer the program cannot change,
+ ///   over the blocks above it.
+ ///   128 experimental control-flow and PHI-edge optimization.
++///   256 experimental block-local reuse of cheap ALU operations.
+ ///
+ /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
+ /// does).
