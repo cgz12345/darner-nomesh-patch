@@ -1,0 +1,62 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 8e9cb7d..1778838 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -646,11 +646,17 @@ mod tests {
+     fn a_reader_never_pairs_one_looks_count_with_anothers_room() {
+         static WORD: AtomicU64 = AtomicU64::new(NO_FIGURES as u64);
+         static DONE: AtomicBool = AtomicBool::new(false);
++        let (mid_tx, mid_rx) = std::sync::mpsc::channel();
++        let start = std::sync::Arc::new(std::sync::Barrier::new(4));
+         let readers: Vec<_> = (0..3)
+             .map(|_| {
+-                std::thread::spawn(|| {
++                let start = start.clone();
++                let mid_tx = mid_tx.clone();
++                std::thread::spawn(move || {
+                     let (mut reads, mut last) = (0u64, 0u64);
+-                    while !DONE.load(Relaxed) {
++                    let mut midpoint = false;
++                    start.wait();
++                    loop {
+                         let (count, room) = read_room(&WORD);
+                         if count == 0 {
+                             assert_eq!(room, None, "before the first look");
+@@ -660,17 +666,35 @@ mod tests {
+                         assert!(count >= last, "a look read before one already read");
+                         last = count;
+                         reads += 1;
++                        if !midpoint && count >= 100_000 {
++                            midpoint = true;
++                            mid_tx.send(()).expect("writer is waiting");
++                        }
++                        if DONE.load(Relaxed) {
++                            break;
++                        }
++                        if reads % 256 == 0 {
++                            std::thread::yield_now();
++                        }
+                     }
+                     reads
+                 })
+             })
+             .collect();
+-        for count in 1..=200_000 {
++        drop(mid_tx);
++        start.wait();
++        for count in 1..=100_000 {
++            publish_room(&WORD, Some(room_of(count)));
++        }
++        for _ in 0..3 {
++            mid_rx.recv_timeout(Duration::from_secs(10)).expect("reader did not observe the midpoint");
++        }
++        for count in 100_001..=200_000 {
+             publish_room(&WORD, Some(room_of(count)));
+         }
+         DONE.store(true, Relaxed);
+         let reads: u64 = readers.into_iter().map(|r| r.join().expect("a reader held")).sum();
+-        assert!(reads > 0);
++        assert!(reads >= 3);
+         assert_eq!(read_room(&WORD), (200_000, Some(room_of(200_000))));
+     }
+ 

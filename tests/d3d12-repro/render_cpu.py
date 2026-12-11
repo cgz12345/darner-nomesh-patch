@@ -159,6 +159,12 @@ def main():
             for i in (3, 4, 5, 9, 10, 11):
                 assert len(reads[i]) == 1, (i, reads[i])
         assert actual == reference, (frame, actual, reference)
+        if frame < 3:
+            for i in (0, 1, 2, 6, 7, 8):
+                group, corner = i // 6, i % 3
+                offset = group * 112 + 8 + corner * 32 + 16
+                assert (offset, 15) in reads[i], (i, reads[i])
+                assert len(reads[i]) == (7 if guarded else 4), (i, reads[i])
         a, b = raster(actual), raster(reference)
         lit = sum(p[3] > 0 for p in b)
         bad = sum(any(not math.isfinite(v) or abs(v-w)>0.0002 for v,w in zip(p,q)) for p,q in zip(a,b))

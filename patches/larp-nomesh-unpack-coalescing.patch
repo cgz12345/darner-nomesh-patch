@@ -1,0 +1,217 @@
+diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
+index c516a23..9def55e 100644
+--- a/crates/larp-shader/src/emit/mesh_emu.rs
++++ b/crates/larp-shader/src/emit/mesh_emu.rs
+@@ -115,6 +115,57 @@ pub(super) struct UnpackOutput {
+     pub(super) src: OutputSource,
+ }
+ 
++#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
++enum LoadBase {
++    Vertex,
++    Prim,
++    Corner(u32),
++}
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct AttributeLoad {
++    base: LoadBase,
++    float: bool,
++    offset: u32,
++    cols: u8,
++}
++
++fn attribute_loads(plan: &[UnpackOutput]) -> (Vec<AttributeLoad>, Vec<Option<(usize, u8)>>) {
++    let mut requests = Vec::new();
++    for (id, out) in plan.iter().enumerate() {
++        let (base, offset, avail) = match out.src {
++            OutputSource::Vertex { dword_offset, avail_cols } => (LoadBase::Vertex, dword_offset, avail_cols),
++            OutputSource::Prim { dword_offset, avail_cols } => (LoadBase::Prim, dword_offset, avail_cols),
++            OutputSource::Corner { k, dword_offset, avail_cols } => (LoadBase::Corner(k), dword_offset, avail_cols),
++            _ => continue,
++        };
++        let cols = out.sig.cols.min(avail).min(4);
++        if cols > 0 {
++            requests.push((base, out.sig.comp == 9, offset, cols, id));
++        }
++    }
++    requests.sort_unstable();
++    let mut loads: Vec<AttributeLoad> = Vec::new();
++    let mut selected = vec![None; plan.len()];
++    for (base, float, offset, cols, id) in requests {
++        let end = u64::from(offset) + u64::from(cols);
++        if let Some(last) = loads.last_mut()
++            && last.base == base && last.float == float
++            && offset >= last.offset
++            && u64::from(offset) <= u64::from(last.offset) + u64::from(last.cols)
++            && end <= u64::from(last.offset) + 4
++        {
++            let channel = (offset - last.offset) as u8;
++            last.cols = last.cols.max(channel + cols);
++            selected[id] = Some((loads.len() - 1, channel));
++        } else {
++            selected[id] = Some((loads.len(), 0));
++            loads.push(AttributeLoad { base, float, offset, cols });
++        }
++    }
++    (loads, selected)
++}
++
+ /// Generates a `vs_6_6` DXIL container that unpacks `emu`'s raw buffer (`t0,
+ /// space 3`) by `SV_VertexID` into the input signature expected by `ps_dxil`
+ /// (or rasterizer system values only for depth-only pipelines).
+@@ -332,6 +383,8 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
+     }
+     let zero_f = s.m.f32(0);
+     let align4 = s.m.i32(4);
++    let (loads, selected) = attribute_loads(&plan);
++    let mut loaded = vec![None; loads.len()];
+     for (id, out) in plan.iter().enumerate() {
+         if let OutputSource::Weights = out.src {
+             for c in 0..out.sig.cols {
+@@ -346,74 +399,41 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
+             }
+             continue;
+         }
+-        let (base, dword_offset, avail_cols) = match out.src {
+-            OutputSource::Weights => unreachable!(),
+-            OutputSource::Corner { k, dword_offset, avail_cols } => {
+-                (corners[k as usize].expect("corner base"), dword_offset, avail_cols)
+-            }
+-            OutputSource::Vertex {
+-                dword_offset,
+-                avail_cols,
+-            } => (v_base.expect("vertex base"), dword_offset, avail_cols),
+-            OutputSource::Prim {
+-                dword_offset,
+-                avail_cols,
+-            } => (p_base.expect("prim base"), dword_offset, avail_cols),
+-            OutputSource::Zero => {
+-                for c in 0..out.sig.cols {
+-                    let (suffix, val) = if out.sig.comp == 9 {
+-                        (".f32", zero_f)
+-                    } else {
+-                        (".i32", zero_i)
+-                    };
+-                    let id_k = s.m.i32(id as u32);
+-                    let col_k = s.m.i8(c);
+-                    s.op(
+-                        draw_bb,
+-                        &format!("storeOutput{suffix}"),
+-                        Attr::NoUnwind,
+-                        s.t.void,
+-                        5,
+-                        &[id_k, zero_i, col_k, val],
+-                    );
+-                }
+-                continue;
+-            }
++        let avail = match out.src {
++            OutputSource::Vertex { avail_cols, .. } | OutputSource::Prim { avail_cols, .. }
++            | OutputSource::Corner { avail_cols, .. } => avail_cols,
++            _ => 0,
+         };
+-
+-        let load_cols = out.sig.cols.min(avail_cols).min(4);
+-        let loaded = if load_cols > 0 {
+-            let addr = if dword_offset == 0 {
++        let load_cols = out.sig.cols.min(avail).min(4);
++        if let Some((index, _)) = selected[id] && loaded[index].is_none() {
++            let load = loads[index];
++            let base = match load.base {
++                LoadBase::Vertex => v_base.expect("vertex base"),
++                LoadBase::Prim => p_base.expect("prim base"),
++                LoadBase::Corner(k) => corners[k as usize].expect("corner base"),
++            };
++            let addr = if load.offset == 0 {
+                 base
+             } else {
+-                let disp = s.m.i32(dword_offset * 4);
++                let disp = s.m.i32(load.offset * 4);
+                 s.m.bin(draw_bb, Bin::Add, base, disp)
+             };
+-            let mask = s.m.i8((1u8 << load_cols) - 1);
+-            Some(s.op(
++            let mask = s.m.i8((1u8 << load.cols) - 1);
++            loaded[index] = Some(s.op(
+                 draw_bb,
+-                if out.sig.comp == 9 { "rawBufferLoad.f32" } else { "rawBufferLoad.i32" },
++                if load.float { "rawBufferLoad.f32" } else { "rawBufferLoad.i32" },
+                 Attr::ReadOnly,
+-                if out.sig.comp == 9 { s.t.res_ret } else { int_ret },
++                if load.float { s.t.res_ret } else { int_ret },
+                 139,
+                 &[buf, addr, undef_i32, mask, align4],
+-            ))
+-        } else {
+-            None
+-        };
+-
++            ));
++        }
+         for c in 0..out.sig.cols {
+-            let (suffix, val) = match loaded {
+-                Some(agg) if c < load_cols => {
+-                    let f = s.m.extract(draw_bb, agg, u32::from(c));
+-                    if out.sig.comp == 9 {
+-                        (".f32", f)
+-                    } else {
+-                        (".i32", f)
+-                    }
+-                }
+-                _ if out.sig.comp == 9 => (".f32", zero_f),
+-                _ => (".i32", zero_i),
++            let suffix = if out.sig.comp == 9 { ".f32" } else { ".i32" };
++            let val = match selected[id] {
++                Some((index, channel)) if c < load_cols => s.m.extract(draw_bb, loaded[index].expect("attribute load"), u32::from(channel + c)),
++                _ if out.sig.comp == 9 => zero_f,
++                _ => zero_i,
+             };
+             let id_k = s.m.i32(id as u32);
+             let col_k = s.m.i8(c);
+@@ -824,6 +844,45 @@ mod tests {
+         assert!(!lower::mesh_fast_translation());
+     }
+ 
++    #[test]
++    fn attribute_loads_coalesce_only_contiguous_matching_records() {
++        let output = |src, comp, cols| UnpackOutput {
++            sig: SigElement {
++                name: "TEST".into(), index: 0, kind: 0, comp, interp: 2,
++                row: Some(0), col: 0, cols, usage: 1, half: false,
++            },
++            src,
++        };
++        let vertex = |offset, avail| OutputSource::Vertex { dword_offset: offset, avail_cols: avail };
++        let plan = vec![
++            output(vertex(7, 1), 9, 1),
++            output(vertex(4, 3), 9, 3),
++            output(vertex(5, 1), 9, 1),
++            output(vertex(8, 1), 9, 1),
++            output(vertex(10, 1), 9, 1),
++            output(vertex(4, 1), 5, 1),
++            output(OutputSource::Prim { dword_offset: 4, avail_cols: 1 }, 9, 1),
++            output(OutputSource::Corner { k: 0, dword_offset: 4, avail_cols: 1 }, 9, 1),
++            output(OutputSource::Corner { k: 1, dword_offset: 4, avail_cols: 1 }, 9, 1),
++            output(OutputSource::Zero, 9, 4),
++            output(vertex(4, 0), 9, 2),
++        ];
++        let (loads, selected) = attribute_loads(&plan);
++        assert_eq!(loads.len(), 7);
++        let (group, channel) = selected[0].unwrap();
++        assert_eq!(loads[group], AttributeLoad { base: LoadBase::Vertex, float: true, offset: 4, cols: 4 });
++        assert_eq!(channel, 3);
++        assert_eq!(selected[1], Some((group, 0)));
++        assert_eq!(selected[2], Some((group, 1)));
++        assert_ne!(selected[3].unwrap().0, group);
++        assert_ne!(selected[4].unwrap().0, selected[3].unwrap().0);
++        for i in 5..9 {
++            assert_ne!(selected[i].unwrap().0, group);
++        }
++        assert_eq!(selected[9], None);
++        assert_eq!(selected[10], None);
++    }
++
+     #[test]
+     fn unpack_vs_depth_only_builds_valid_dxil_container() {
+         let emu = sample_emu();
