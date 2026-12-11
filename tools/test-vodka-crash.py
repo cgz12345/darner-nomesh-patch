@@ -48,6 +48,10 @@ parts.extend(["mod xess_policy {", source("xess/policy.rs"), "}"])
 parts.extend([extract("host.rs", "automatic_shader_modes"), extract("host.rs", "automatic_shader_modes_respect_hardware_and_explicit_forcing")])
 parts.extend([extract("shadow.rs", name) for name in ["for_each_changed_run_scalar", "for_each_changed_run_avx2", "for_each_changed_run", "changed_runs", "changed_runs_matches_scalar"]])
 parts.extend([extract("mesh_emu.rs", "RING", "const"), extract("mesh_emu.rs", "mesh_ring_candidates"), "#[test] fn ring_retries() { assert_eq!(mesh_ring_candidates(64).collect::<Vec<_>>(), [64,32,16,8]); assert_eq!(mesh_ring_candidates(32).collect::<Vec<_>>(), [32,16,8]); }"])
+parts.extend([extract("mesh_emu.rs", name) for name in ["indirect_chunk_bases", "indirect_chunks_preserve_group_ids"]])
+parts.extend([extract("fence.rs", name) for name in ["completed_fence", "device_removal_is_not_fence_completion"]])
+parts.extend([extract("xess.rs", name, "const") for name in ["HIGH_RES_MV", "INVERTED_DEPTH", "EXPOSURE_SCALE_TEXTURE", "LDR_INPUT_COLOR", "JITTERED_MV", "ENABLE_AUTOEXPOSURE", "FFX_HDR", "FFX_DISPLAY_RESOLUTION_MV", "FFX_MV_JITTERED", "FFX_DEPTH_INVERTED", "FFX_AUTO_EXPOSURE"]])
+parts.extend([extract("xess.rs", name) for name in ["init_flags", "prebuild_flags", "prebuild_requires_identical_flags_for_either_exposure_input"]])
 with tempfile.TemporaryDirectory(prefix="vodka-crash-") as tmp:
     harness = Path(tmp) / "tests.rs"
     binary = Path(tmp) / "tests"
