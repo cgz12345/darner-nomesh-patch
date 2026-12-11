@@ -128,6 +128,9 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+mod range_filter;
+use range_filter::RangeFilter;
+
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::{KIND_SHIFT, MIP, PLACED, Record, View, view_at};
@@ -288,6 +291,7 @@ pub(crate) struct FrameSet {
     /// Its number, never 0 and never another set's: what a record that
     /// carries one of its slots names it by.
     serial: u64,
+    filter: RangeFilter,
     inner: Mutex<SetInner>,
 }
 // SAFETY: D3D12 resources are free-threaded.
@@ -299,6 +303,7 @@ unsafe impl Sync for FrameSet {}
 struct SetInner {
     slots: Vec<u32>,
     resources: Vec<ID3D12Resource>,
+    ranges: Vec<(u64, u64, u32)>,
     /// Its views, by their place in the set (what a record carries).
     framed: Vec<Arc<Framed>>,
 }
@@ -319,7 +324,7 @@ static FRAMED_TO: AtomicU64 = AtomicU64::new(0);
 impl FrameSet {
     fn new() -> Arc<Self> {
         SETS[0].fetch_add(1, Relaxed);
-        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), inner: Mutex::default() });
+        let set = Arc::new(FrameSet { serial: SERIALS.fetch_add(1, Relaxed), filter: RangeFilter::new(), inner: Mutex::default() });
         let mut open = OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner());
         open.retain(|s| s.strong_count() > 0);
         open.push(Arc::downgrade(&set));
@@ -344,6 +349,7 @@ impl FrameSet {
         if framed.range.1 > FRAMED_TO.load(SeqCst) {
             FRAMED_TO.fetch_max(framed.range.1, SeqCst);
         }
+        self.filter.record(framed.range.0, framed.range.1);
         let framed = Arc::new(framed);
         heap.framed[slot as usize].store(Arc::as_ptr(&framed).cast_mut(), Release);
         heap.owner[slot as usize].store(self.serial, Release);
@@ -354,6 +360,7 @@ impl FrameSet {
         {
             inner.resources.push(resource);
         }
+        inner.ranges.push((framed.range.0, framed.range.1, slot));
         inner.framed.push(framed.clone());
         (framed, inner.framed.len() as u32 - 1)
     }
@@ -460,7 +467,7 @@ unsafe impl Send for Ended {}
 impl Drop for Ended {
     fn drop(&mut self) {
         let Ended::Set(inner) = self else { return };
-        let SetInner { slots, resources, framed } = std::mem::take(inner);
+        let SetInner { slots, resources, framed, ranges: _ } = std::mem::take(inner);
         SETS[2].fetch_add(1, Relaxed);
         SETS[3].fetch_add(slots.len() as u64, Relaxed);
         if let Some(heap) = heap()
@@ -664,10 +671,13 @@ pub(crate) fn changed(start: u64, end: u64) {
     let sets: Vec<Arc<FrameSet>> =
         OPEN_SETS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade).collect();
     for set in sets {
+        if !set.filter.may_meet(start, end) {
+            continue;
+        }
         let inner = set.inner.lock().unwrap_or_else(|e| e.into_inner());
-        count_n(N::LookedFramed, inner.framed.len() as u64);
-        for f in inner.framed.iter().filter(|f| f.range.0 < end && start < f.range.1) {
-            if heap.owner[f.slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
+        count_n(N::LookedFramed, inner.ranges.len() as u64);
+        for &(_, _, slot) in inner.ranges.iter().filter(|&&(lo, hi, _)| lo < end && start < hi) {
+            if heap.owner[slot as usize].compare_exchange(set.serial, 0, AcqRel, Relaxed).is_ok() {
                 moved_now();
                 count(N::Cleared);
             }

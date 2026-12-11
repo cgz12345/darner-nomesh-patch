@@ -609,19 +609,36 @@ fn shape_hash(shape: &Shape) -> u64 {
     h
 }
 
-/// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
-/// place for its number if it has none.
+const SHAPE_INDEX_MASK: u32 = (1 << 23) - 1;
+const SHAPE_TAG_SHIFT: u32 = 23;
+const SHAPE_TAG_MASK: u32 = !SHAPE_INDEX_MASK;
+
+#[inline(always)]
+fn shape_tag(h: u64) -> u32 {
+    ((h as u32) << SHAPE_TAG_SHIFT) & SHAPE_TAG_MASK
+}
+
 fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
+    const _: () = assert!(SHAPES <= SHAPE_INDEX_MASK as usize);
+    let mask = (SHAPES * 2) - 1;
     let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
+    let tag = shape_tag(h);
     loop {
-        match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
-            0 => return Err(at),
-            n if shape_at(n as usize - 1) == Some(shape) => return Ok(n - 1),
-            _ => at = (at + 1) % (SHAPES * 2),
+        let entry = SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire);
+        if entry == 0 {
+            return Err(at);
         }
+        if (entry & SHAPE_TAG_MASK) == tag {
+            let n = (entry & SHAPE_INDEX_MASK) - 1;
+            if shape_at(n as usize) == Some(shape) {
+                return Ok(n);
+            }
+        }
+        at = (at + 1) & mask;
     }
 }
+
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
 const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
@@ -903,7 +920,7 @@ impl Views {
         let _ = page[at % SHAPE_PAGE].set(shape);
         self.shapes += 1;
         FILL[0].store(self.shapes as u64, std::sync::atomic::Ordering::Relaxed);
-        SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+        SHAPE_INDEX[place].store(shape_tag(h) | (at as u32 + 1), std::sync::atomic::Ordering::Release);
         Some(at as u32)
     }
 

@@ -187,6 +187,12 @@ jobs:
         working-directory: larp
         shell: pwsh
         run: |
+          cargo test --locked -p larp-gpu --lib 'descriptor::stage::range_filter::tests'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib host::copy_stream::tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib idle_cap_never_releases_current_or_inflight_arena
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'resource::published::tests'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-formats --profile vodka-perf

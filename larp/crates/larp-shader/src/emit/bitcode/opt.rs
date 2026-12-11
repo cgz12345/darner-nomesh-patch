@@ -965,12 +965,24 @@ impl Module {
                             };
                             return Some(self.k(ty, to, k));
                         }
-                        // Widened and narrowed again.
-                        if op == Cast::Trunc
-                            && let Some((Cast::ZExt | Cast::SExt, z)) = through
-                            && self.type_of(z) == ty
+                        if let Some((inner, z)) = through
+                            && let Some(original) = self.int_bits(self.type_of(z))
+                            && let Some(middle) = self.int_bits(from)
                         {
-                            return Some(z);
+                            let merged = match (inner, op) {
+                                (Cast::ZExt, Cast::ZExt | Cast::SExt) if original < middle && middle < to => Some(Cast::ZExt),
+                                (Cast::SExt, Cast::SExt) if original < middle && middle < to => Some(Cast::SExt),
+                                (Cast::Trunc, Cast::Trunc) if original > middle && middle > to => Some(Cast::Trunc),
+                                (Cast::ZExt | Cast::SExt, Cast::Trunc) if original < middle && to < middle => {
+                                    if to == original { return Some(z); }
+                                    Some(if to < original { Cast::Trunc } else { inner })
+                                }
+                                _ => None,
+                            };
+                            if let Some(cast) = merged {
+                                self.insts[i as usize].op = Op::Cast(cast, z);
+                                *changed = true;
+                            }
                         }
                         None
                     }
@@ -1710,6 +1722,34 @@ mod tests {
             Op::Load(p) => RefKey::Load(*p),
             _ => return None,
         })
+    }
+
+    #[test]
+    fn integer_cast_chain_folding_preserves_sign_and_low_bits() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let i8 = m.int(8);
+        let i16 = m.int(16);
+        let i32 = m.int(32);
+        let i64 = m.int(64);
+        let ptr = m.global("word", i16, 3);
+        let x = m.load(b, ptr);
+        let z = m.cast(b, Cast::ZExt, x, i32);
+        let s = m.cast(b, Cast::SExt, x, i32);
+        let zz = m.cast(b, Cast::ZExt, z, i64);
+        let zs = m.cast(b, Cast::SExt, z, i64);
+        let ss = m.cast(b, Cast::SExt, s, i64);
+        let sz = m.cast(b, Cast::ZExt, s, i64);
+        let st = m.cast(b, Cast::Trunc, s, i8);
+        let back = m.cast(b, Cast::Trunc, s, i16);
+        for (result, expected, operand) in [(zz,Cast::ZExt,x),(zs,Cast::ZExt,x),(ss,Cast::SExt,x),(sz,Cast::ZExt,s),(st,Cast::Trunc,x)] {
+            let V::Inst(i) = result else { panic!("cast did not emit"); };
+            let mut changed = false;
+            assert_eq!(m.simplify(i, &mut changed), None);
+            assert!(matches!(m.insts[i as usize].op, Op::Cast(c,v) if c == expected && v == operand));
+        }
+        let V::Inst(i) = back else { panic!("cast did not emit"); };
+        assert_eq!(m.simplify(i, &mut false), Some(x));
     }
 
     #[test]

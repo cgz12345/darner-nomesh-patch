@@ -10,6 +10,16 @@ spec.loader.exec_module(v)
 
 
 class Visibility(unittest.TestCase):
+    def test_gather_all_lanes_reach_group_barriers(self):
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "larp/crates/larp-gpu/src/ambient.rs").read_text(encoding="utf-8")
+        gather = source.split("void gather(", 1)[1].split("#endif", 1)[0]
+        before_last_barrier = gather.rsplit("GroupMemoryBarrierWithGroupSync();", 1)[0]
+        self.assertNotIn("return", before_last_barrier)
+        self.assertIn("if (valid)", before_last_barrier)
+        self.assertIn("at.x < grid.x && at.y < grid.y", gather)
+        self.assertEqual(gather.count("GroupMemoryBarrierWithGroupSync();"), 2)
+
     def test_depthless_probe_fallback_is_continuous_and_finite(self):
         probes = np.array([[[1., .5, 0.], [0., .5, 1.]], [[1., .5, 0.], [0., .5, 1.]]])
         fallback = np.array([.25, .25, .25])

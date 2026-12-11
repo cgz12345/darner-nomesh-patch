@@ -741,10 +741,9 @@ groupshared float4 sh_cpos[128];
 groupshared float3 sh_clight[128];
 [RootSignature(RS)]
 [numthreads(16, 8, 1)]
-void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
+void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     // The CPU can record a keep ahead of a gather that executes first.
     uint2 grid = probe_grid();
-    if (group.x * 16u >= grid.x || group.y * 8u >= grid.y) return;
     bool valid = (cells[CELLS].a != 0.0) && (at.x < grid.x && at.y < grid.y);
     float2 size = float2(width, height);
     float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(grid)), size) : float3(0, 0, 1);

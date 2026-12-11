@@ -34,6 +34,7 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+const MAX_IDLE_ARENAS: usize = 4;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -222,14 +223,25 @@ impl Staging {
 
     pub(crate) fn trim_with_pressure(&mut self, finished: u64, now: u64, pressure: bool) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
+        let mut idle = 0;
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            let expired = slot.as_mut().is_some_and(|a| a.usage.expired(finished, now));
-            if release_arena(expired, Some(i) == self.current, pressure) {
+            let Some(arena) = slot.as_mut() else { continue };
+            let current = Some(i) == self.current;
+            let expired = arena.usage.expired(finished, now);
+            let reusable = arena.usage.reusable(finished);
+            if release_arena(expired, current, pressure)
+                || excess_idle(reusable, current, idle)
+            {
                 released.push(slot.take().unwrap().buffer);
                 if Some(i) == self.current {
                     self.current = None;
                 }
+            } else if reusable && !current {
+                idle += 1;
             }
+        }
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
         }
         released
     }
@@ -248,6 +260,18 @@ fn upload_tail_reuse_prefers_the_smallest_available_tail() {
     assert_eq!(best_tail(used.into_iter(), 16), Some(3));
     assert_eq!(best_tail(used.into_iter(), 32), Some(1));
     assert_eq!(best_tail(used.into_iter(), 48), None);
+}
+
+fn excess_idle(reusable: bool, current: bool, idle: usize) -> bool {
+    reusable && !current && idle >= MAX_IDLE_ARENAS
+}
+
+#[test]
+fn idle_cap_never_releases_current_or_inflight_arena() {
+    assert!(excess_idle(true, false, MAX_IDLE_ARENAS));
+    assert!(!excess_idle(false, false, MAX_IDLE_ARENAS));
+    assert!(!excess_idle(true, true, MAX_IDLE_ARENAS));
+    assert!(!excess_idle(true, false, MAX_IDLE_ARENAS - 1));
 }
 
 fn release_arena(expired: bool, current: bool, pressure: bool) -> bool {

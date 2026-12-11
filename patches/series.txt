@@ -36,3 +36,5 @@ larp-nomesh-allocator-pressure-followup.patch
 larp-nomesh-paged-allocator-followup.patch
 larp-nomesh-visual-history-followup.patch
 larp-nomesh-vodka-perf-experimental.patch
+larp-nomesh-v063-ci-fg-followup.patch
+larp-nomesh-vodka-perf-stage2.patch

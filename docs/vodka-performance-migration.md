@@ -58,3 +58,12 @@ python tools/vodka-profile.py use
 ```
 
 Use the printed instrumented executable directory and provide the same legally obtained D3D12/other runtime files and replacement shaders as a usual package. Train both CPU-heavy city and GPU-heavy scenes, exiting normally to flush raw profiles. Do not reuse raw profiles from different revisions, targets or compiler versions. Do not upload game assets or instrumented profile data to the repository. Compare the optimized executable separately from the stock release and fat-only build; actual PGO has not been trained in this environment.
+
+## Stage 2: descriptor, upload and exact integer optimisation
+
+- Imported the 256-bit monotonic descriptor range filter with an exact contiguous overlap scan. Publication occurs before insertion and retains the existing sequence-log check; no resource references, generation rules or retirement behavior are changed. Three portable tests (including 60,000 randomized queries and concurrent publication) passed. Sparse-query microbenchmark: 2.385 ms -> 0.548 ms (4.35x), 65,536 queries over 64 ranges.
+- Added hash tags to the placed-shape index, with full shape equality still required; the NoMesh descriptor table's recycling and limit remain intact.
+- The upload planner skips scratch allocation and sorting for gapped, ordered, interleaved writes to up to eight independent destinations. Contiguous per-destination ranges fall back to the established coalescer to avoid losing batching. Four portable copy-stream tests passed (byte/class/source-offset oracle and 1,200 randomized workloads). Synthetic 4096-upload planning and emission (200 passes): 18.587 ms -> 1.799 ms (10.33x); not GPU throughput.
+- Cap idle reusable staging arenas at four spares per pool, preserving best-tail reuse and pressure retirement. Queued or unsignaled arenas are never reclaimed.
+- Fold exact integer cast chains, preserving non-equivalent sign-extension followed by zero-extension. Five pure bitcode optimiser tests passed locally (Windows validator entries were linked with abort-only test stubs, never called). Full native DXIL validation is left to Windows CI; no floating-point reassociation, native FP16, or wave-dependent lowering changes.
+- Incorporate the same ambient group-sync/FG fixes as current compatibility branch 9bc5a7f. Previous Windows CI rejected the preexisting nonuniform gather early-return (FXC X4026); every thread now reaches the fixed tile barriers, with only valid probes writing output. No change to the actual probe weights.
