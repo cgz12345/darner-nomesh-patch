@@ -206,6 +206,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'dlssfg::frame_generation_'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'hudless::presented_consumes_only_current_epoch'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'wcheap::mirror_mode_tests'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'host::automatic_shader_modes'

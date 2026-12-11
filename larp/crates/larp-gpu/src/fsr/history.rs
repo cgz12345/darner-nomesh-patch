@@ -1,4 +1,4 @@
-pub(super) fn valid_dispatch(
+pub(crate) fn valid_dispatch(
     render: [u32; 2], upscale: [u32; 2], max_render: [u32; 2], max_upscale: [u32; 2],
     jitter: [f32; 2], scale: [f32; 2],
 ) -> bool {
@@ -9,13 +9,29 @@ pub(super) fn valid_dispatch(
         && jitter.into_iter().chain(scale).all(f32::is_finite)
 }
 
+pub(crate) fn frame_time(ms: f32) -> (f32, bool) {
+    if !ms.is_finite() || ms <= 0.0 {
+        (33.333, true)
+    } else {
+        (ms.min(250.0), ms > 250.0)
+    }
+}
+
 #[derive(Default)]
-pub(super) struct History {
+pub(crate) struct History {
     last: Option<([u32; 2], [u32; 2], u64)>,
+    epoch: Option<u64>,
 }
 
 impl History {
-    pub(super) fn reset(&self, render: [u32; 2], upscale: [u32; 2], frame: u64, requested: bool) -> bool {
+    pub(crate) fn begin_epoch(&mut self, epoch: u64) {
+        if self.epoch != Some(epoch) {
+            self.invalidate();
+            self.epoch = Some(epoch);
+        }
+    }
+
+    pub(crate) fn reset(&self, render: [u32; 2], upscale: [u32; 2], frame: u64, requested: bool) -> bool {
         requested || self.last.is_none_or(|(old_render, old_upscale, old_frame)| {
             let gap = frame != 0 && old_frame != 0 && (frame < old_frame || frame - old_frame > 1);
             gap || old_upscale != upscale || old_render.into_iter().zip(render).any(|(old, new)| {
@@ -24,18 +40,18 @@ impl History {
         })
     }
 
-    pub(super) fn record(&mut self, render: [u32; 2], upscale: [u32; 2], frame: u64, succeeded: bool) {
+    pub(crate) fn record(&mut self, render: [u32; 2], upscale: [u32; 2], frame: u64, succeeded: bool) {
         self.last = succeeded.then_some((render, upscale, frame));
     }
 
-    pub(super) fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         self.last = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{History, valid_dispatch};
+    use super::{History, frame_time, valid_dispatch};
 
     #[test]
     fn invalid_upscale_dispatch_never_reaches_runtime() {
@@ -50,6 +66,23 @@ mod tests {
         assert!(!check(render, [0, 1080], [0.0; 2], [1.0; 2]));
         assert!(!check(render, output, [f32::NAN, 0.0], [1.0; 2]));
         assert!(!check(render, output, [0.0; 2], [1.0, f32::INFINITY]));
+    }
+
+    #[test]
+    fn frame_reset_epoch_and_invalid_frame_times_restart_history() {
+        let mut h = History::default();
+        let a = [960, 540];
+        let b = [1920, 1080];
+        h.begin_epoch(1);
+        h.record(a, b, 10, true);
+        h.begin_epoch(1);
+        assert!(!h.reset(a, b, 11, false));
+        h.begin_epoch(2);
+        assert!(h.reset(a, b, 11, false));
+        assert_eq!(frame_time(60.0), (60.0, false));
+        assert_eq!(frame_time(500.0), (250.0, true));
+        assert_eq!(frame_time(f32::NAN), (33.333, true));
+        assert_eq!(frame_time(0.0), (33.333, true));
     }
 
     #[test]

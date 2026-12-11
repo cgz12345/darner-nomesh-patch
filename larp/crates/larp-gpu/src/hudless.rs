@@ -66,6 +66,7 @@ static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 /// A copy of a presented texture taken in front of the interface composite.
 struct Copied {
     id: u64,
+    epoch: u64,
     /// The host texture copied (its address).
     target: usize,
     texture: ID3D12Resource,
@@ -154,6 +155,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
         HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
         return;
     }
+    let epoch = crate::dlss::temporal_epoch();
     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
     // The target's host copy and the layout it is in at this point of the
     // list's recording: the copy's barriers bracket from and back to it.
@@ -184,8 +186,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     // list has run.
     list.hold(Box::new(host_texture));
     let mut pending = lock(&HUD_PENDING);
-    pending.retain(|c| id.saturating_sub(c.id) < 16);
-    pending.push(Copied { id, target: shown, texture: copy });
+    pending.push(Copied { id, epoch, target: shown, texture: copy });
     drop(pending);
     list.mark_hudless(id);
     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -265,6 +266,12 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
 
 /// A host list that recorded copy `id` of the colour without the interface
 /// is submitted (in submission order, before the present that follows it).
+pub(crate) fn discard(id: u64) {
+    if id != 0 {
+        lock(&HUD_PENDING).retain(|c| c.id != id);
+    }
+}
+
 pub(crate) fn submitted(id: u64) {
     if id == 0 {
         return;
@@ -288,14 +295,28 @@ pub(crate) fn submitted(id: u64) {
 /// if any, is the frame's colour without the interface. Called for every
 /// present, frame generation or not: a copy is never left for a later
 /// frame's present to take.
+fn take_presented<T>(submitted: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> Option<T> {
+    let first = submitted.iter().position(matches).map(|i| submitted.remove(i));
+    submitted.clear();
+    first
+}
+
+#[test]
+fn presented_consumes_only_current_epoch_and_never_reuses_old_copies() {
+    let mut copies = vec![(42, 1), (99, 2), (42, 2), (42, 2)];
+    assert_eq!(take_presented(&mut copies, |c| *c == (42, 2)), Some((42, 2)));
+    assert!(copies.is_empty());
+    assert_eq!(take_presented(&mut copies, |_| true), None);
+}
+
 pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     let shown_addr = shown.as_raw() as usize;
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
     let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
+    let epoch = crate::dlss::temporal_epoch();
+    let first = take_presented(&mut submitted, |c| c.target == shown_addr && c.epoch == epoch);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {

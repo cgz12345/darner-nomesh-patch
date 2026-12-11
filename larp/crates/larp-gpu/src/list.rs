@@ -151,8 +151,20 @@ impl OpenEvents {
     }
 }
 
+impl List {
+    fn discard_hudless(&self) {
+        for part in &self.earlier {
+            crate::hudless::discard(part.host.take_hudless());
+        }
+        if let Some(host) = &self.host {
+            crate::hudless::discard(host.take_hudless());
+        }
+    }
+}
+
 impl Drop for List {
     fn drop(&mut self) {
+        self.discard_hudless();
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
     }
 }
@@ -1006,6 +1018,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // SAFETY: the title passes one of our lists, and neither records
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        list.discard_hudless();
         list.earlier.clear();
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);

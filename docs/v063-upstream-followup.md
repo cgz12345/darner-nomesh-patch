@@ -36,3 +36,14 @@ Prior FF7 and older compatibility-layer findings remain in [nomesh-cross-project
 ## Validation
 
 Replayed the patch series and compared vendored changed files. New Windows test gates cover slow camera frames, alias generation filtering, all 128 FSR resource-presence masks, buffer overflow, texture description changes and offset conversion. The current Linux environment lacks Rust and cannot run these new native tests; the Windows CI and physical GPU tests remain separate gates. No issue is closed purely on these code changes.
+
+## Temporal pipeline follow-up
+
+[Issue #18 latest Ditto FG feedback](https://github.com/cgz12345/larp-nomesh-patch/issues/18#issuecomment-7609741179) describes severe low-FPS ghosting. [The next report](https://github.com/cgz12345/larp-nomesh-patch/issues/18#issuecomment-7610050512) describes a crash with Ditto Quality upscaling and FSR 2x. These reports are not exclusive to one provider. #16 also reports long-session artifacts, #21 a frame-generation crash, and #35 a long session with external Lossless Scaling.
+
+- DLSS SR, FSR SR and Ditto SR share temporal epoch tracking, frame-time sanitation, resource extent validation, and restart history after failed or skipped dispatches, major render-size changes or title frame resets. NGX's existing dynamic feature recreation is retained. The optional DLSS SR jitter sign override does not leak into an unrelated frame-generation backend.
+- Native DLSS-G, FSR FG, Ditto FG, MVFG and Streamline reject stale pre-reset inputs and incompatible motion/depth descriptions. The native present path seeds history without showing a synthetic frame at a reset. All providers skip gaps above 125 ms; existing stricter FSR/Ditto 45 ms cadence guard remains. Stable 15–20 FPS remains eligible for MVFG and DLSS-G, but no interpolation quality is guaranteed.
+- Camera aspect must fit the active render dimensions; an explicitly invalid camera is not silently substituted in Streamline. The explicit existing no-camera diagnostic remains available.
+- Streamline's four-copy pool could starve after holding four prior input textures. Scale retention with the proxy swap-chain depth, keep four extra pool slots, and retire evicted copies only after in-flight work finishes, following [upstream #4409](https://github.com/larpcity/larp/pull/4409). Late copies cannot overwrite current-epoch inputs.
+- The HUDless capture path discards recordings from abandoned title lists and consumes each submitted batch once. Pre-reset copies cannot be picked for the current frame even if a texture address is reused.
+- New regression cases cover epoch/time resets, camera aspect, shape/signature changes, pool headroom, cross-backend cadence and stale HUDless copy selection. Native GPU output quality, motion/jitter convention and external Lossless Scaling still require real scene testing. A lack of artifacts in WARP does not validate the vendor SDKs or low-FPS game behavior.

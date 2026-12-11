@@ -36,7 +36,7 @@ use windows::core::Interface;
 use crate::ffx::{self, Header};
 use crate::object::This;
 
-mod history;
+pub(crate) mod history;
 use history::{History, valid_dispatch};
 
 /// `ffxCreateContextDescUpscale`.
@@ -410,6 +410,14 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
     }
 }
 
+pub(crate) fn resource_fits(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, size: [u32; 2]) -> bool {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    let d = unsafe { texture.GetDesc() };
+    !size.contains(&0) && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && d.Width >= u64::from(size[0]) && d.Height >= size[1]
+        && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1 && d.MipLevels != 0
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
@@ -472,8 +480,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         });
         let mut slots = [0; REQUIRED.len()];
         let missing = missing_slots(&host, &mut slots);
+        let output = if title.upscale == [0, 0] { runtime.max_upscale } else { title.upscale };
+        let motion = if ctx_flags & DISPLAY_RESOLUTION_MV != 0 { output } else { title.render };
+        let sizes = [title.render, title.render, motion, output];
+        let fits = REQUIRED.into_iter().zip(sizes).all(|(i, size)| host[i].is_some_and(|r| resource_fits(r, size)));
         let mut result = None;
-        if missing.is_empty() {
+        if missing.is_empty() && fits {
             let mut d = title;
             d.header.next = std::ptr::null_mut();
             d.command_list = list.list.as_raw();
@@ -497,12 +509,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             let mut history = runtime.history.lock().unwrap_or_else(|e| e.into_inner());
             let frame = crate::frame::current();
-            temporal_reset = history.reset(title.render, title.upscale, frame, temporal_reset);
+            history.begin_epoch(crate::dlss::temporal_epoch());
+            let (frame_ms, invalid_time) = history::frame_time(d.frame_ms);
+            d.frame_ms = frame_ms;
+            temporal_reset = history.reset(title.render, output, frame, temporal_reset || invalid_time);
             d.reset = u8::from(temporal_reset);
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             let dispatched = unsafe { (api.dispatch)(&mut *context, &d.header) };
-            history.record(title.render, title.upscale, frame, dispatched == ffx::OK);
+            history.record(title.render, output, frame, dispatched == ffx::OK);
             result = Some(dispatched);
         } else {
             SKIPPED.fetch_add(1, Relaxed);
@@ -510,8 +525,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(
                     missing = ?missing,
-                    "upscaler (FidelityFX): a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
-                     motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
+                    resource_sizes_fit = fits,
+                    "upscaler (FidelityFX): missing or incorrectly sized resources; output unchanged (said once; counted)"
                 );
             }
         }
@@ -544,7 +559,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 depth: named[1],
                 vectors: named[2],
                 render: title.render,
-                upscale: title.upscale,
+                upscale: if title.upscale == [0, 0] { runtime.max_upscale } else { title.upscale },
                 vectors_scale: title.vectors_scale,
                 jitter: title.jitter,
                 reset: temporal_reset,

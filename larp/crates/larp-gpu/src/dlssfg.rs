@@ -811,6 +811,7 @@ struct InputCopies {
 
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
+    epoch: u64,
     copies: Arc<InputCopies>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
@@ -826,12 +827,43 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InputSignature {
+    shapes: [InputShape; 2],
+    render: [u32; 2],
+    vectors_size: [u32; 2],
+    flags: [bool; 3],
+}
+
+impl Inputs {
+    fn signature(&self) -> InputSignature {
+        InputSignature {
+            shapes: self.copies.made_for,
+            render: self.render,
+            vectors_size: self.vectors_size,
+            flags: [self.depth_inverted, self.vectors_jittered, self.vectors_at_output],
+        }
+    }
+}
+
 const MAX_INPUT_COPIES: usize = 4;
+
+fn input_copy_limit(streamline: bool, buffers: u32) -> usize {
+    if streamline { crate::slfg::kept_limit(buffers) + MAX_INPUT_COPIES } else { MAX_INPUT_COPIES }
+}
+
+#[test]
+fn frame_generation_streamline_input_pool_has_free_slots() {
+    assert_eq!(input_copy_limit(false, 4), 4);
+    for buffers in 2..=8 {
+        assert_eq!(input_copy_limit(true, buffers) - crate::slfg::kept_limit(buffers), 4);
+    }
+}
 static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
-static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<(usize, (u64, Option<Inputs>))>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The inputs of the dispatch last submitted, until a present takes them.
@@ -886,7 +918,19 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, InputShape) {
 fn valid_frame_inputs(sizes: [[u32; 2]; 2], shapes: [InputShape; 2], jitter: [f32; 2], scale: [f32; 2]) -> bool {
     sizes.into_iter().zip(shapes).all(|(size, shape)| {
         !size.contains(&0) && u64::from(size[0]) <= shape.width && size[1] <= shape.height
+            && shape.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+            && shape.array_or_depth == 1 && shape.samples == 1 && shape.mips != 0
     }) && jitter.into_iter().chain(scale).all(f32::is_finite)
+}
+
+#[test]
+fn frame_generation_signature_changes_on_motion_layout_or_depth_convention() {
+    let shape = InputShape { width: 960, height: 544, format: 28, dimension: 3, array_or_depth: 1, mips: 1, samples: 1, quality: 0 };
+    let original = InputSignature { shapes: [shape; 2], render: [960, 540], vectors_size: [960, 540], flags: [true, false, false] };
+    assert!(original == original);
+    assert!(original != InputSignature { flags: [false, false, false], ..original });
+    assert!(original != InputSignature { vectors_size: [1920, 1080], ..original });
+    assert!(original != InputSignature { shapes: [shape, InputShape { format: 10, ..shape }], ..original });
 }
 
 #[test]
@@ -898,6 +942,7 @@ fn frame_inputs_reject_out_of_bounds_and_nonfinite_values() {
     let sizes = [[960, 540], [960, 540]];
     assert!(valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [960.0, 540.0]));
     assert!(!valid_frame_inputs([[960, 545], [960, 540]], [shape; 2], [0.0; 2], [1.0; 2]));
+    assert!(!valid_frame_inputs(sizes, [shape, InputShape { samples: 4, ..shape }], [0.0; 2], [1.0; 2]));
     assert!(!valid_frame_inputs(sizes, [shape; 2], [f32::NAN, 0.0], [1.0; 2]));
     assert!(!valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [1.0, f32::INFINITY]));
 }
@@ -941,7 +986,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         return Some(copies.clone());
     }
     slot.retain(|c| c.made_for == key || Arc::strong_count(c) > 1);
-    if slot.len() >= MAX_INPUT_COPIES {
+    if slot.len() >= input_copy_limit(crate::slfg::live(), crate::slfg::buffers()) {
         return None;
     }
     // As the title's, less what only its own use needs: a copy is written
@@ -978,6 +1023,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;
     }
+    let epoch = crate::dlss::temporal_epoch();
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         missing(title_list);
@@ -1010,6 +1056,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
     let inputs = Inputs {
+        epoch,
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
@@ -1041,7 +1088,8 @@ fn record_inputs(title_list: This, inputs: Option<Inputs>) {
         pending.remove(0);
         UNSUBMITTED.fetch_add(1, Relaxed);
     }
-    pending.push((key, inputs));
+    let epoch = inputs.as_ref().map_or_else(crate::dlss::temporal_epoch, |input| input.epoch);
+    pending.push((key, (epoch, inputs)));
     PENDING_ANY.store(true, Relaxed);
 }
 
@@ -1070,10 +1118,13 @@ pub(crate) fn submitted(lists: &[This]) {
     }
     let mut pending = held(&PENDING);
     for &list in lists {
-        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
+        if let Some((epoch, mut inputs)) = take_pending(&mut pending, list as usize) {
+            if epoch != crate::dlss::temporal_epoch() {
+                continue;
+            }
             let mut submitted = held(&SUBMITTED);
             if let Some(new) = inputs.as_mut() {
-                new.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+                new.reset |= submitted.as_ref().is_some_and(|earlier| earlier.epoch == new.epoch && earlier.reset);
             }
             *submitted = inputs;
         }
@@ -1088,6 +1139,10 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
     assert_eq!(take_pending(&mut pending, 1), None);
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+}
+
+fn take_current_inputs() -> Option<Inputs> {
+    held(&SUBMITTED).take().filter(|inputs| inputs.epoch == crate::dlss::temporal_epoch())
 }
 
 type M4 = [[f64; 4]; 4];
@@ -1123,12 +1178,24 @@ struct View {
     aspect: f32,
 }
 
+fn aspect_matches(aspect: f32, size: [u32; 2]) -> bool {
+    !size.contains(&0) && ((aspect / (size[0] as f32 / size[1] as f32)) - 1.0).abs() <= 0.05
+}
+
+#[test]
+fn frame_generation_camera_aspect_checks_render_dimensions() {
+    assert!(aspect_matches(16.0 / 9.0, [736, 416]));
+    assert!(!aspect_matches(16.0 / 9.0, [2560, 1080]));
+    assert!(!aspect_matches(16.0 / 9.0, [0, 720]));
+}
+
 impl View {
     /// From the title's camera, if it is one: finite, its axes of length
     /// one and at right angles, and its projection the one the dispatch
     /// names.
     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
-        View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
+        let view = View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)?;
+        aspect_matches(view.aspect, inputs.render).then_some(view)
     }
 
     /// [`View::of`], from what it reads of the dispatch: its two planes, its
@@ -1355,6 +1422,8 @@ struct Presenting {
     anew: bool,
     /// The time between the title's last two presents.
     step: Duration,
+    epoch: u64,
+    input_signature: Option<InputSignature>,
     failures: u32,
     /// The first generated picture of the title's last frame, until the card
     /// has made it: our fence's value behind it, and the title's present.
@@ -1425,6 +1494,8 @@ impl Presenting {
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
+            epoch: crate::dlss::temporal_epoch(),
+            input_signature: None,
             failures: 0,
             anchor: None,
             car: None,
@@ -1602,6 +1673,19 @@ impl Presenting {
 
     /// The title's next frame is here: of what still waits, the generated
     /// pictures are let go and the title's own picture is shown now.
+    fn check_epoch(&mut self) {
+        let epoch = crate::dlss::temporal_epoch();
+        if self.epoch != epoch {
+            self.epoch = epoch;
+            self.anew = true;
+            self.earlier = None;
+            self.input_signature = None;
+            DROPPED.fetch_add(self.waiting.len() as u64, Relaxed);
+            self.waiting.clear();
+            self.anchor = None;
+        }
+    }
+
     fn catch_up(&mut self, host: &Host) {
         self.anchor = None;
         let waiting = std::mem::take(&mut self.waiting);
@@ -2201,6 +2285,7 @@ fn switch(
         if let Some(mut p) = presenting.take() {
             // The last frame's own picture before the caller presents this
             // one; then nothing of ours runs when all of it is released.
+            p.check_epoch();
             p.catch_up(host);
             p.wait();
             p.land();
@@ -2292,6 +2377,7 @@ pub(crate) fn present(
     let completed = p.completed();
     release_finished(&mut p.retiring, completed);
     // What still waits is shown in the window as it was when it was made.
+    p.check_epoch();
     p.catch_up(host);
     p.window = (window, format);
     TITLE_FRAMES.fetch_add(1, Relaxed);
@@ -2303,7 +2389,7 @@ pub(crate) fn present(
         let step = clamp_step(p.step);
         p.interval = (p.interval + step) / 2;
     }
-    let inputs = held(&SUBMITTED).take();
+    let inputs = take_current_inputs();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
@@ -2311,7 +2397,8 @@ pub(crate) fn present(
         p.earlier = None;
         false
     };
-    if plain || (matches!(generator, Generator::Fsr | Generator::Ditto) && !software_fg_cadence_ok(p.step, p.interval)) {
+    if plain || !frame_generation_cadence_ok(p.step)
+        || (matches!(generator, Generator::Fsr | Generator::Ditto) && !software_fg_cadence_ok(p.step, p.interval)) {
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
@@ -2381,7 +2468,9 @@ pub(crate) fn present(
         return aside(p, failed);
     };
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
-    let reset = p.anew || inputs.reset || p.earlier.is_none() || feature.is_none();
+    let signature = inputs.signature();
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || feature.is_none()
+        || p.input_signature != Some(signature);
     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
     let mut made = None;
     // Why the generation failed, if it did.
@@ -2612,7 +2701,12 @@ pub(crate) fn present(
     p.failures = 0;
     p.anew = false;
     p.earlier = Some(view);
+    p.input_signature = Some(signature);
     RESETS.fetch_add(u64::from(reset), Relaxed);
+    if reset {
+        p.show(host, Shown::Kept);
+        return true;
+    }
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
@@ -2655,7 +2749,18 @@ fn pace_from_made() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
-/// Clamps a measured title frame step before smoothing into `Presenting::interval`.
+pub(crate) fn frame_generation_cadence_ok(step: Duration) -> bool {
+    step <= Duration::from_millis(125)
+}
+
+#[test]
+fn frame_generation_all_backends_skip_discontinuous_frames() {
+    assert!(frame_generation_cadence_ok(Duration::from_millis(67)));
+    assert!(frame_generation_cadence_ok(Duration::from_millis(125)));
+    assert!(!frame_generation_cadence_ok(Duration::from_millis(126)));
+    assert!(!frame_generation_cadence_ok(Duration::from_secs(1)));
+}
+
 fn software_fg_cadence_ok(step: Duration, smoothed: Duration) -> bool {
     let limit = Duration::from_millis(45);
     step <= limit && smoothed <= limit
@@ -2670,6 +2775,7 @@ fn software_fg_skips_slow_or_stalled_base_frames() {
     assert!(!software_fg_cadence_ok(ms(500), ms(40)));
 }
 
+/// Clamps a measured title frame step before smoothing into `Presenting::interval`.
 fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
 }
@@ -2693,6 +2799,7 @@ fn pacer() {
     let mut presenting = held(&PRESENTING);
     loop {
         if let Some(p) = presenting.as_mut() {
+            p.check_epoch();
             p.land();
         }
         // The first generated picture not yet made: once the card has made
@@ -2838,6 +2945,7 @@ struct StreamlineCamera {
 /// The camera of the last frame given to Streamline: `None` when the present
 /// before had no usable frame, `Some(None)` when its frame had no camera.
 static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
+static SL_SIGNATURE: Mutex<Option<InputSignature>> = Mutex::new(None);
 
 /// `LARP_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
 /// clip-to-clip transforms and a camera at the origin, as from #590 to
@@ -3005,19 +3113,24 @@ fn streamline_projection_rejects_invalid_inputs() {
     assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
 }
 
+pub(crate) fn forget_streamline_history() {
+    *held(&SL_EARLIER) = None;
+    *held(&SL_SIGNATURE) = None;
+}
+
 /// The inputs of the frame last submitted, taken (each frame's once), for
 /// Streamline's frame generation. Consume the frame even with generation off.
 pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
     let frame = streamline_frame(enabled);
     if frame.is_none() {
         // No frame given: the next one has no earlier camera.
-        *held(&SL_EARLIER) = None;
+        forget_streamline_history();
     }
     frame
 }
 
 fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
-    let inputs = held(&SUBMITTED).take()?;
+    let inputs = take_current_inputs()?;
     if !enabled {
         return None;
     }
@@ -3028,7 +3141,14 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         NO_CAMERA.fetch_add(1, Relaxed);
         return None;
     };
-    let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
+    let without_camera = streamline_without_camera();
+    let view = if without_camera { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
+    if !without_camera && inputs.camera.is_some() && view.is_none() {
+        NO_CAMERA.fetch_add(1, Relaxed);
+        return None;
+    }
+    let signature = inputs.signature();
+    let changed = held(&SL_SIGNATURE).replace(signature) != Some(signature);
     let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
     TITLE_FRAMES.fetch_add(1, Relaxed);
     Some(ForStreamline {
@@ -3040,7 +3160,7 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
         camera,
         jitter: inputs.jitter,
         vectors_scale: inputs.vectors_scale,
-        reset: inputs.reset || anew,
+        reset: inputs.reset || anew || changed,
         depth_inverted: inputs.depth_inverted,
         vectors_jittered: inputs.vectors_jittered,
         keep: Box::new(inputs.copies.clone()),

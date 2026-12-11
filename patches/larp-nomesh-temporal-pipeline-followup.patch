@@ -1,0 +1,859 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 91403cc..9ca10a7 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -294,9 +294,16 @@ pub(crate) fn on() -> bool {
+     upscaler() != OWN
+ }
+ 
++static TEMPORAL_EPOCH: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn temporal_epoch() -> u64 {
++    TEMPORAL_EPOCH.load(std::sync::atomic::Ordering::Acquire)
++}
++
+ /// The title's frame reset is about to set its output and render size, the
+ /// first thing it makes again: what is asked is taken from here on.
+ pub fn resetting() {
++    TEMPORAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+     crate::slotfree::frame_reset();
+     let asked = asked_for();
+     let was = TAKEN.swap(asked, Relaxed);
+@@ -1078,6 +1085,7 @@ struct Feature {
+     handle: usize,
+     params: usize,
+     history: History,
++    temporal: Mutex<crate::fsr::history::History>,
+     /// Render and output size it was made for.
+     render: [u32; 2],
+     output: [u32; 2],
+@@ -1514,6 +1522,7 @@ fn make_feature(
+         handle: handle as usize,
+         params: params as usize,
+         history: History::default(),
++        temporal: Mutex::new(crate::fsr::history::History::default()),
+         render,
+         output,
+         auto_exposure,
+@@ -1549,11 +1558,6 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
+ 
+ /// The output's host copy: the title hands its upscaler an output in the
+ /// unordered access layout.
+-fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
+-    output_resource(list, resource).map(ID3D12Resource::as_raw)
+-}
+-
+-/// As [`output`], the host copy itself (for [`crate::fsr`]).
+ pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
+     const UNORDERED_ACCESS: u32 = 0x8;
+     if resource.is_null() {
+@@ -1591,7 +1595,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+     let resource = |offset: usize| read::<usize>(desc, offset) as This;
+     let (color, depth, vectors, exposure, out) =
+         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
++    let title_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
++    let mut jitter = title_jitter;
+     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+         jitter = [-jitter[0], -jitter[1]];
+     }
+@@ -1647,14 +1652,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+     if let Some(fsr) = &ctx.fsr {
+         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+     }
+-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
+     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
++    let Some(ngx) = NGX.get() else {
++        crate::dlssfg::missing(title_list);
++        return FFX_ERROR;
++    };
++    if upscale.contains(&0) || !crate::fsr::history::valid_dispatch(render, upscale, [u32::MAX; 2], [u32::MAX; 2], jitter, scale) {
++        crate::dlssfg::missing(title_list);
++        SKIPPED.fetch_add(1, Relaxed);
++        return FFX_ERROR;
++    }
++    let (frame_ms, invalid_time) = crate::fsr::history::frame_time(frame_ms);
+     let mut code = FFX_ERROR;
+     let mut ran = false;
+     let (title_depth, title_vectors) = (depth, vectors);
+     crate::list::with_state(title_list, |list, state| {
+         ran = true;
+-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
++        let found = (input_resource(list, color), input_resource(list, depth), input_resource(list, vectors), output_resource(list, out));
+         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
+             SKIPPED.fetch_add(1, Relaxed);
+             static SAID: AtomicBool = AtomicBool::new(false);
+@@ -1670,6 +1684,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+             }
+             return;
+         };
++        let motion = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
++        if ![(color, render), (depth, render), (vectors, motion), (out, upscale)].into_iter()
++            .all(|(texture, size)| crate::fsr::resource_fits(texture, size))
++        {
++            SKIPPED.fetch_add(1, Relaxed);
++            static SAID: AtomicBool = AtomicBool::new(false);
++            if !SAID.swap(true, Relaxed) {
++                tracing::warn!(?render, ?upscale, "DLSS: input or output texture dimensions do not fit the dispatch");
++            }
++            return;
++        }
++        let (color, depth, vectors, out) = (color.as_raw(), depth.as_raw(), vectors.as_raw(), out.as_raw());
+         let exposure = input(list, exposure);
+         if exposure.is_none() {
+             NO_EXPOSURE.fetch_add(1, Relaxed);
+@@ -1735,7 +1761,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                     );
+                 }
+             }
+-            let reset = feature.history.needs_reset(dispatch, reset);
++            let mut temporal = feature.temporal.lock().unwrap_or_else(|e| e.into_inner());
++            temporal.begin_epoch(temporal_epoch());
++            let frame = crate::frame::current();
++            let reset = temporal.reset(render, upscale, frame, feature.history.needs_reset(dispatch, reset) || invalid_time);
+             map.set_resource(c"Color", color);
+             map.set_resource(c"Output", out);
+             map.set_resource(c"Depth", depth);
+@@ -1755,6 +1784,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+             // SAFETY: an open host list, a live feature and its map.
+             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
+             feature.history.evaluated(dispatch, result);
++            temporal.record(render, upscale, frame, succeeded(result));
+             (result, reset)
+         };
+         // NGX left the list in a state of its own.
+@@ -1777,7 +1807,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                     render,
+                     upscale,
+                     vectors_scale: scale,
+-                    jitter,
++                    jitter: title_jitter,
+                     reset,
+                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
+                     fov: read(desc, 0x1A4),
+@@ -1802,6 +1832,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+             );
+         }
+     }
++    if code != FFX_OK {
++        crate::dlssfg::missing(title_list);
++    }
+     code
+ }
+ 
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 4b9cee3..2e231b5 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -811,6 +811,7 @@ struct InputCopies {
+ 
+ /// A frame's inputs, from its dispatch to its present.
+ struct Inputs {
++    epoch: u64,
+     copies: Arc<InputCopies>,
+     render: [u32; 2],
+     /// The part of the motion vector texture the frame uses.
+@@ -826,12 +827,43 @@ struct Inputs {
+     camera: Option<Camera>,
+ }
+ 
++#[derive(Clone, Copy, PartialEq, Eq)]
++struct InputSignature {
++    shapes: [InputShape; 2],
++    render: [u32; 2],
++    vectors_size: [u32; 2],
++    flags: [bool; 3],
++}
++
++impl Inputs {
++    fn signature(&self) -> InputSignature {
++        InputSignature {
++            shapes: self.copies.made_for,
++            render: self.render,
++            vectors_size: self.vectors_size,
++            flags: [self.depth_inverted, self.vectors_jittered, self.vectors_at_output],
++        }
++    }
++}
++
+ const MAX_INPUT_COPIES: usize = 4;
++
++fn input_copy_limit(streamline: bool, buffers: u32) -> usize {
++    if streamline { crate::slfg::kept_limit(buffers) + MAX_INPUT_COPIES } else { MAX_INPUT_COPIES }
++}
++
++#[test]
++fn frame_generation_streamline_input_pool_has_free_slots() {
++    assert_eq!(input_copy_limit(false, 4), 4);
++    for buffers in 2..=8 {
++        assert_eq!(input_copy_limit(true, buffers) - crate::slfg::kept_limit(buffers), 4);
++    }
++}
+ static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+ 
+ /// Inputs by the title list their dispatch was recorded into, until that
+ /// list is submitted; and whether there are any.
+-static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
++static PENDING: Mutex<Vec<(usize, (u64, Option<Inputs>))>> = Mutex::new(Vec::new());
+ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
+ 
+ /// The inputs of the dispatch last submitted, until a present takes them.
+@@ -886,9 +918,21 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, InputShape) {
+ fn valid_frame_inputs(sizes: [[u32; 2]; 2], shapes: [InputShape; 2], jitter: [f32; 2], scale: [f32; 2]) -> bool {
+     sizes.into_iter().zip(shapes).all(|(size, shape)| {
+         !size.contains(&0) && u64::from(size[0]) <= shape.width && size[1] <= shape.height
++            && shape.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
++            && shape.array_or_depth == 1 && shape.samples == 1 && shape.mips != 0
+     }) && jitter.into_iter().chain(scale).all(f32::is_finite)
+ }
+ 
++#[test]
++fn frame_generation_signature_changes_on_motion_layout_or_depth_convention() {
++    let shape = InputShape { width: 960, height: 544, format: 28, dimension: 3, array_or_depth: 1, mips: 1, samples: 1, quality: 0 };
++    let original = InputSignature { shapes: [shape; 2], render: [960, 540], vectors_size: [960, 540], flags: [true, false, false] };
++    assert!(original == original);
++    assert!(original != InputSignature { flags: [false, false, false], ..original });
++    assert!(original != InputSignature { vectors_size: [1920, 1080], ..original });
++    assert!(original != InputSignature { shapes: [shape, InputShape { format: 10, ..shape }], ..original });
++}
++
+ #[test]
+ fn frame_inputs_reject_out_of_bounds_and_nonfinite_values() {
+     let shape = InputShape {
+@@ -898,6 +942,7 @@ fn frame_inputs_reject_out_of_bounds_and_nonfinite_values() {
+     let sizes = [[960, 540], [960, 540]];
+     assert!(valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [960.0, 540.0]));
+     assert!(!valid_frame_inputs([[960, 545], [960, 540]], [shape; 2], [0.0; 2], [1.0; 2]));
++    assert!(!valid_frame_inputs(sizes, [shape, InputShape { samples: 4, ..shape }], [0.0; 2], [1.0; 2]));
+     assert!(!valid_frame_inputs(sizes, [shape; 2], [f32::NAN, 0.0], [1.0; 2]));
+     assert!(!valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [1.0, f32::INFINITY]));
+ }
+@@ -941,7 +986,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
+         return Some(copies.clone());
+     }
+     slot.retain(|c| c.made_for == key || Arc::strong_count(c) > 1);
+-    if slot.len() >= MAX_INPUT_COPIES {
++    if slot.len() >= input_copy_limit(crate::slfg::live(), crate::slfg::buffers()) {
+         return None;
+     }
+     // As the title's, less what only its own use needs: a copy is written
+@@ -978,6 +1023,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+     if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+         return;
+     }
++    let epoch = crate::dlss::temporal_epoch();
+     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
+     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+         missing(title_list);
+@@ -1010,6 +1056,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+     list.hold(Box::new(copies.clone()));
+     COPIED.fetch_add(1, Relaxed);
+     let inputs = Inputs {
++        epoch,
+         copies,
+         render: d.render,
+         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
+@@ -1041,7 +1088,8 @@ fn record_inputs(title_list: This, inputs: Option<Inputs>) {
+         pending.remove(0);
+         UNSUBMITTED.fetch_add(1, Relaxed);
+     }
+-    pending.push((key, inputs));
++    let epoch = inputs.as_ref().map_or_else(crate::dlss::temporal_epoch, |input| input.epoch);
++    pending.push((key, (epoch, inputs)));
+     PENDING_ANY.store(true, Relaxed);
+ }
+ 
+@@ -1070,10 +1118,13 @@ pub(crate) fn submitted(lists: &[This]) {
+     }
+     let mut pending = held(&PENDING);
+     for &list in lists {
+-        if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
++        if let Some((epoch, mut inputs)) = take_pending(&mut pending, list as usize) {
++            if epoch != crate::dlss::temporal_epoch() {
++                continue;
++            }
+             let mut submitted = held(&SUBMITTED);
+             if let Some(new) = inputs.as_mut() {
+-                new.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
++                new.reset |= submitted.as_ref().is_some_and(|earlier| earlier.epoch == new.epoch && earlier.reset);
+             }
+             *submitted = inputs;
+         }
+@@ -1090,6 +1141,10 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
+     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+ }
+ 
++fn take_current_inputs() -> Option<Inputs> {
++    held(&SUBMITTED).take().filter(|inputs| inputs.epoch == crate::dlss::temporal_epoch())
++}
++
+ type M4 = [[f64; 4]; 4];
+ 
+ fn mul(a: &M4, b: &M4) -> M4 {
+@@ -1123,12 +1178,24 @@ struct View {
+     aspect: f32,
+ }
+ 
++fn aspect_matches(aspect: f32, size: [u32; 2]) -> bool {
++    !size.contains(&0) && ((aspect / (size[0] as f32 / size[1] as f32)) - 1.0).abs() <= 0.05
++}
++
++#[test]
++fn frame_generation_camera_aspect_checks_render_dimensions() {
++    assert!(aspect_matches(16.0 / 9.0, [736, 416]));
++    assert!(!aspect_matches(16.0 / 9.0, [2560, 1080]));
++    assert!(!aspect_matches(16.0 / 9.0, [0, 720]));
++}
++
+ impl View {
+     /// From the title's camera, if it is one: finite, its axes of length
+     /// one and at right angles, and its projection the one the dispatch
+     /// names.
+     fn of(camera: &Camera, inputs: &Inputs) -> Option<View> {
+-        View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)
++        let view = View::of_dispatch(camera, inputs.planes, inputs.fov, inputs.depth_inverted)?;
++        aspect_matches(view.aspect, inputs.render).then_some(view)
+     }
+ 
+     /// [`View::of`], from what it reads of the dispatch: its two planes, its
+@@ -1355,6 +1422,8 @@ struct Presenting {
+     anew: bool,
+     /// The time between the title's last two presents.
+     step: Duration,
++    epoch: u64,
++    input_signature: Option<InputSignature>,
+     failures: u32,
+     /// The first generated picture of the title's last frame, until the card
+     /// has made it: our fence's value behind it, and the title's present.
+@@ -1425,6 +1494,8 @@ impl Presenting {
+             earlier: None,
+             anew: true,
+             step: Duration::from_micros(33_333),
++            epoch: crate::dlss::temporal_epoch(),
++            input_signature: None,
+             failures: 0,
+             anchor: None,
+             car: None,
+@@ -1602,6 +1673,19 @@ impl Presenting {
+ 
+     /// The title's next frame is here: of what still waits, the generated
+     /// pictures are let go and the title's own picture is shown now.
++    fn check_epoch(&mut self) {
++        let epoch = crate::dlss::temporal_epoch();
++        if self.epoch != epoch {
++            self.epoch = epoch;
++            self.anew = true;
++            self.earlier = None;
++            self.input_signature = None;
++            DROPPED.fetch_add(self.waiting.len() as u64, Relaxed);
++            self.waiting.clear();
++            self.anchor = None;
++        }
++    }
++
+     fn catch_up(&mut self, host: &Host) {
+         self.anchor = None;
+         let waiting = std::mem::take(&mut self.waiting);
+@@ -2201,6 +2285,7 @@ fn switch(
+         if let Some(mut p) = presenting.take() {
+             // The last frame's own picture before the caller presents this
+             // one; then nothing of ours runs when all of it is released.
++            p.check_epoch();
+             p.catch_up(host);
+             p.wait();
+             p.land();
+@@ -2292,6 +2377,7 @@ pub(crate) fn present(
+     let completed = p.completed();
+     release_finished(&mut p.retiring, completed);
+     // What still waits is shown in the window as it was when it was made.
++    p.check_epoch();
+     p.catch_up(host);
+     p.window = (window, format);
+     TITLE_FRAMES.fetch_add(1, Relaxed);
+@@ -2303,7 +2389,7 @@ pub(crate) fn present(
+         let step = clamp_step(p.step);
+         p.interval = (p.interval + step) / 2;
+     }
+-    let inputs = held(&SUBMITTED).take();
++    let inputs = take_current_inputs();
+     // Why this frame is presented as it is, if it is.
+     let aside = |p: &mut Presenting, counter: &AtomicU64| {
+         counter.fetch_add(1, Relaxed);
+@@ -2311,7 +2397,8 @@ pub(crate) fn present(
+         p.earlier = None;
+         false
+     };
+-    if plain || (matches!(generator, Generator::Fsr | Generator::Ditto) && !software_fg_cadence_ok(p.step, p.interval)) {
++    if plain || !frame_generation_cadence_ok(p.step)
++        || (matches!(generator, Generator::Fsr | Generator::Ditto) && !software_fg_cadence_ok(p.step, p.interval)) {
+         return aside(p, &STEPPED_ASIDE);
+     }
+     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+@@ -2381,7 +2468,9 @@ pub(crate) fn present(
+         return aside(p, failed);
+     };
+     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+-    let reset = p.anew || inputs.reset || p.earlier.is_none() || feature.is_none();
++    let signature = inputs.signature();
++    let reset = p.anew || inputs.reset || p.earlier.is_none() || feature.is_none()
++        || p.input_signature != Some(signature);
+     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
+     let mut made = None;
+     // Why the generation failed, if it did.
+@@ -2612,7 +2701,12 @@ pub(crate) fn present(
+     p.failures = 0;
+     p.anew = false;
+     p.earlier = Some(view);
++    p.input_signature = Some(signature);
+     RESETS.fetch_add(u64::from(reset), Relaxed);
++    if reset {
++        p.show(host, Shown::Kept);
++        return true;
++    }
+     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+     crate::host::frames_generated();
+     // The first generated frame now; the others and the title's own at
+@@ -2655,7 +2749,18 @@ fn pace_from_made() -> bool {
+     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
+ }
+ 
+-/// Clamps a measured title frame step before smoothing into `Presenting::interval`.
++pub(crate) fn frame_generation_cadence_ok(step: Duration) -> bool {
++    step <= Duration::from_millis(125)
++}
++
++#[test]
++fn frame_generation_all_backends_skip_discontinuous_frames() {
++    assert!(frame_generation_cadence_ok(Duration::from_millis(67)));
++    assert!(frame_generation_cadence_ok(Duration::from_millis(125)));
++    assert!(!frame_generation_cadence_ok(Duration::from_millis(126)));
++    assert!(!frame_generation_cadence_ok(Duration::from_secs(1)));
++}
++
+ fn software_fg_cadence_ok(step: Duration, smoothed: Duration) -> bool {
+     let limit = Duration::from_millis(45);
+     step <= limit && smoothed <= limit
+@@ -2670,6 +2775,7 @@ fn software_fg_skips_slow_or_stalled_base_frames() {
+     assert!(!software_fg_cadence_ok(ms(500), ms(40)));
+ }
+ 
++/// Clamps a measured title frame step before smoothing into `Presenting::interval`.
+ fn clamp_step(step: Duration) -> Duration {
+     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+ }
+@@ -2693,6 +2799,7 @@ fn pacer() {
+     let mut presenting = held(&PRESENTING);
+     loop {
+         if let Some(p) = presenting.as_mut() {
++            p.check_epoch();
+             p.land();
+         }
+         // The first generated picture not yet made: once the card has made
+@@ -2838,6 +2945,7 @@ struct StreamlineCamera {
+ /// The camera of the last frame given to Streamline: `None` when the present
+ /// before had no usable frame, `Some(None)` when its frame had no camera.
+ static SL_EARLIER: Mutex<Option<Option<View>>> = Mutex::new(None);
++static SL_SIGNATURE: Mutex<Option<InputSignature>> = Mutex::new(None);
+ 
+ /// `LARP_SLFG_NO_CAMERA=1`: Streamline's frame generation is given identity
+ /// clip-to-clip transforms and a camera at the origin, as from #590 to
+@@ -3005,19 +3113,24 @@ fn streamline_projection_rejects_invalid_inputs() {
+     assert!(StreamlineProjection::new([1.0, 20.0], 1.0, [0, 720], true).is_none());
+ }
+ 
++pub(crate) fn forget_streamline_history() {
++    *held(&SL_EARLIER) = None;
++    *held(&SL_SIGNATURE) = None;
++}
++
+ /// The inputs of the frame last submitted, taken (each frame's once), for
+ /// Streamline's frame generation. Consume the frame even with generation off.
+ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
+     let frame = streamline_frame(enabled);
+     if frame.is_none() {
+         // No frame given: the next one has no earlier camera.
+-        *held(&SL_EARLIER) = None;
++        forget_streamline_history();
+     }
+     frame
+ }
+ 
+ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
+-    let inputs = held(&SUBMITTED).take()?;
++    let inputs = take_current_inputs()?;
+     if !enabled {
+         return None;
+     }
+@@ -3028,7 +3141,14 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
+         NO_CAMERA.fetch_add(1, Relaxed);
+         return None;
+     };
+-    let view = if streamline_without_camera() { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
++    let without_camera = streamline_without_camera();
++    let view = if without_camera { None } else { inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) };
++    if !without_camera && inputs.camera.is_some() && view.is_none() {
++        NO_CAMERA.fetch_add(1, Relaxed);
++        return None;
++    }
++    let signature = inputs.signature();
++    let changed = held(&SL_SIGNATURE).replace(signature) != Some(signature);
+     let (camera, anew) = streamline_camera(held(&SL_EARLIER).replace(view), view);
+     TITLE_FRAMES.fetch_add(1, Relaxed);
+     Some(ForStreamline {
+@@ -3040,7 +3160,7 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
+         camera,
+         jitter: inputs.jitter,
+         vectors_scale: inputs.vectors_scale,
+-        reset: inputs.reset || anew,
++        reset: inputs.reset || anew || changed,
+         depth_inverted: inputs.depth_inverted,
+         vectors_jittered: inputs.vectors_jittered,
+         keep: Box::new(inputs.copies.clone()),
+diff --git a/crates/larp-gpu/src/fsr.rs b/crates/larp-gpu/src/fsr.rs
+index 28650c1..751aabb 100644
+--- a/crates/larp-gpu/src/fsr.rs
++++ b/crates/larp-gpu/src/fsr.rs
+@@ -36,7 +36,7 @@ use windows::core::Interface;
+ use crate::ffx::{self, Header};
+ use crate::object::This;
+ 
+-mod history;
++pub(crate) mod history;
+ use history::{History, valid_dispatch};
+ 
+ /// `ffxCreateContextDescUpscale`.
+@@ -410,6 +410,14 @@ pub(crate) fn card_name(library: ffx::Library) -> &'static str {
+     }
+ }
+ 
++pub(crate) fn resource_fits(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, size: [u32; 2]) -> bool {
++    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    let d = unsafe { texture.GetDesc() };
++    !size.contains(&0) && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
++        && d.Width >= u64::from(size[0]) && d.Height >= size[1]
++        && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1 && d.MipLevels != 0
++}
++
+ /// `ffxDispatch` on an FSR context: the title's description recorded by the
+ /// runtime into the title's host list where the dispatch stands, with the
+ /// host list and host resources in place of the title's (each described as
+@@ -472,8 +480,12 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+         });
+         let mut slots = [0; REQUIRED.len()];
+         let missing = missing_slots(&host, &mut slots);
++        let output = if title.upscale == [0, 0] { runtime.max_upscale } else { title.upscale };
++        let motion = if ctx_flags & DISPLAY_RESOLUTION_MV != 0 { output } else { title.render };
++        let sizes = [title.render, title.render, motion, output];
++        let fits = REQUIRED.into_iter().zip(sizes).all(|(i, size)| host[i].is_some_and(|r| resource_fits(r, size)));
+         let mut result = None;
+-        if missing.is_empty() {
++        if missing.is_empty() && fits {
+             let mut d = title;
+             d.header.next = std::ptr::null_mut();
+             d.command_list = list.list.as_raw();
+@@ -497,12 +509,15 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
+             let mut history = runtime.history.lock().unwrap_or_else(|e| e.into_inner());
+             let frame = crate::frame::current();
+-            temporal_reset = history.reset(title.render, title.upscale, frame, temporal_reset);
++            history.begin_epoch(crate::dlss::temporal_epoch());
++            let (frame_ms, invalid_time) = history::frame_time(d.frame_ms);
++            d.frame_ms = frame_ms;
++            temporal_reset = history.reset(title.render, output, frame, temporal_reset || invalid_time);
+             d.reset = u8::from(temporal_reset);
+             // SAFETY: the runtime's context, an open host list and live
+             // host resources.
+             let dispatched = unsafe { (api.dispatch)(&mut *context, &d.header) };
+-            history.record(title.render, title.upscale, frame, dispatched == ffx::OK);
++            history.record(title.render, output, frame, dispatched == ffx::OK);
+             result = Some(dispatched);
+         } else {
+             SKIPPED.fetch_add(1, Relaxed);
+@@ -510,8 +525,8 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+             if !SAID.swap(true, Relaxed) {
+                 tracing::warn!(
+                     missing = ?missing,
+-                    "upscaler (FidelityFX): a dispatch recorded nothing; a resource the title named (by its place: colour 0, depth 1, \
+-                     motion vectors 2, output 6) has no host copy, and the output keeps what it had (said once; counted)"
++                    resource_sizes_fit = fits,
++                    "upscaler (FidelityFX): missing or incorrectly sized resources; output unchanged (said once; counted)"
+                 );
+             }
+         }
+@@ -544,7 +559,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+                 depth: named[1],
+                 vectors: named[2],
+                 render: title.render,
+-                upscale: title.upscale,
++                upscale: if title.upscale == [0, 0] { runtime.max_upscale } else { title.upscale },
+                 vectors_scale: title.vectors_scale,
+                 jitter: title.jitter,
+                 reset: temporal_reset,
+diff --git a/crates/larp-gpu/src/fsr/history.rs b/crates/larp-gpu/src/fsr/history.rs
+index c096df1..79be831 100644
+--- a/crates/larp-gpu/src/fsr/history.rs
++++ b/crates/larp-gpu/src/fsr/history.rs
+@@ -1,4 +1,4 @@
+-pub(super) fn valid_dispatch(
++pub(crate) fn valid_dispatch(
+     render: [u32; 2], upscale: [u32; 2], max_render: [u32; 2], max_upscale: [u32; 2],
+     jitter: [f32; 2], scale: [f32; 2],
+ ) -> bool {
+@@ -9,13 +9,29 @@ pub(super) fn valid_dispatch(
+         && jitter.into_iter().chain(scale).all(f32::is_finite)
+ }
+ 
++pub(crate) fn frame_time(ms: f32) -> (f32, bool) {
++    if !ms.is_finite() || ms <= 0.0 {
++        (33.333, true)
++    } else {
++        (ms.min(250.0), ms > 250.0)
++    }
++}
++
+ #[derive(Default)]
+-pub(super) struct History {
++pub(crate) struct History {
+     last: Option<([u32; 2], [u32; 2], u64)>,
++    epoch: Option<u64>,
+ }
+ 
+ impl History {
+-    pub(super) fn reset(&self, render: [u32; 2], upscale: [u32; 2], frame: u64, requested: bool) -> bool {
++    pub(crate) fn begin_epoch(&mut self, epoch: u64) {
++        if self.epoch != Some(epoch) {
++            self.invalidate();
++            self.epoch = Some(epoch);
++        }
++    }
++
++    pub(crate) fn reset(&self, render: [u32; 2], upscale: [u32; 2], frame: u64, requested: bool) -> bool {
+         requested || self.last.is_none_or(|(old_render, old_upscale, old_frame)| {
+             let gap = frame != 0 && old_frame != 0 && (frame < old_frame || frame - old_frame > 1);
+             gap || old_upscale != upscale || old_render.into_iter().zip(render).any(|(old, new)| {
+@@ -24,18 +40,18 @@ impl History {
+         })
+     }
+ 
+-    pub(super) fn record(&mut self, render: [u32; 2], upscale: [u32; 2], frame: u64, succeeded: bool) {
++    pub(crate) fn record(&mut self, render: [u32; 2], upscale: [u32; 2], frame: u64, succeeded: bool) {
+         self.last = succeeded.then_some((render, upscale, frame));
+     }
+ 
+-    pub(super) fn invalidate(&mut self) {
++    pub(crate) fn invalidate(&mut self) {
+         self.last = None;
+     }
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{History, valid_dispatch};
++    use super::{History, frame_time, valid_dispatch};
+ 
+     #[test]
+     fn invalid_upscale_dispatch_never_reaches_runtime() {
+@@ -52,6 +68,23 @@ mod tests {
+         assert!(!check(render, output, [0.0; 2], [1.0, f32::INFINITY]));
+     }
+ 
++    #[test]
++    fn frame_reset_epoch_and_invalid_frame_times_restart_history() {
++        let mut h = History::default();
++        let a = [960, 540];
++        let b = [1920, 1080];
++        h.begin_epoch(1);
++        h.record(a, b, 10, true);
++        h.begin_epoch(1);
++        assert!(!h.reset(a, b, 11, false));
++        h.begin_epoch(2);
++        assert!(h.reset(a, b, 11, false));
++        assert_eq!(frame_time(60.0), (60.0, false));
++        assert_eq!(frame_time(500.0), (250.0, true));
++        assert_eq!(frame_time(f32::NAN), (33.333, true));
++        assert_eq!(frame_time(0.0), (33.333, true));
++    }
++
+     #[test]
+     fn temporal_history_resets_after_gaps_or_resolution_changes() {
+         let mut h = History::default();
+diff --git a/crates/larp-gpu/src/hudless.rs b/crates/larp-gpu/src/hudless.rs
+index 38e1308..4e308b3 100644
+--- a/crates/larp-gpu/src/hudless.rs
++++ b/crates/larp-gpu/src/hudless.rs
+@@ -66,6 +66,7 @@ static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
+ /// A copy of a presented texture taken in front of the interface composite.
+ struct Copied {
+     id: u64,
++    epoch: u64,
+     /// The host texture copied (its address).
+     target: usize,
+     texture: ID3D12Resource,
+@@ -154,6 +155,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
+         HUD_COUNTS[HUD_AGAIN].fetch_add(1, Ordering::Relaxed);
+         return;
+     }
++    let epoch = crate::dlss::temporal_epoch();
+     let id = HUD_NEXT_ID.fetch_add(1, Ordering::Relaxed) + 1;
+     // The target's host copy and the layout it is in at this point of the
+     // list's recording: the copy's barriers bracket from and back to it.
+@@ -184,8 +186,7 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
+     // list has run.
+     list.hold(Box::new(host_texture));
+     let mut pending = lock(&HUD_PENDING);
+-    pending.retain(|c| id.saturating_sub(c.id) < 16);
+-    pending.push(Copied { id, target: shown, texture: copy });
++    pending.push(Copied { id, epoch, target: shown, texture: copy });
+     drop(pending);
+     list.mark_hudless(id);
+     HUD_COUNTS[HUD_COPIES].fetch_add(1, Ordering::Relaxed);
+@@ -265,6 +266,12 @@ fn hudless_texture(target: &ID3D12Resource, id: u64) -> Option<ID3D12Resource> {
+ 
+ /// A host list that recorded copy `id` of the colour without the interface
+ /// is submitted (in submission order, before the present that follows it).
++pub(crate) fn discard(id: u64) {
++    if id != 0 {
++        lock(&HUD_PENDING).retain(|c| c.id != id);
++    }
++}
++
+ pub(crate) fn submitted(id: u64) {
+     if id == 0 {
+         return;
+@@ -288,14 +295,28 @@ pub(crate) fn submitted(id: u64) {
+ /// if any, is the frame's colour without the interface. Called for every
+ /// present, frame generation or not: a copy is never left for a later
+ /// frame's present to take.
++fn take_presented<T>(submitted: &mut Vec<T>, matches: impl Fn(&T) -> bool) -> Option<T> {
++    let first = submitted.iter().position(matches).map(|i| submitted.remove(i));
++    submitted.clear();
++    first
++}
++
++#[test]
++fn presented_consumes_only_current_epoch_and_never_reuses_old_copies() {
++    let mut copies = vec![(42, 1), (99, 2), (42, 2), (42, 2)];
++    assert_eq!(take_presented(&mut copies, |c| *c == (42, 2)), Some((42, 2)));
++    assert!(copies.is_empty());
++    assert_eq!(take_presented(&mut copies, |_| true), None);
++}
++
+ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
+     let shown_addr = shown.as_raw() as usize;
+     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
+         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
+     }
+     let mut submitted = lock(&HUD_SUBMITTED);
+-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
+-    submitted.retain(|c| c.target != shown_addr);
++    let epoch = crate::dlss::temporal_epoch();
++    let first = take_presented(&mut submitted, |c| c.target == shown_addr && c.epoch == epoch);
+     if first.is_some() {
+         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
+     } else if wanted() {
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 9db792b..16a4004 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -151,8 +151,20 @@ impl OpenEvents {
+     }
+ }
+ 
++impl List {
++    fn discard_hudless(&self) {
++        for part in &self.earlier {
++            crate::hudless::discard(part.host.take_hudless());
++        }
++        if let Some(host) = &self.host {
++            crate::hudless::discard(host.take_hudless());
++        }
++    }
++}
++
+ impl Drop for List {
+     fn drop(&mut self) {
++        self.discard_hudless();
+         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+     }
+ }
+@@ -1006,6 +1018,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
+         // SAFETY: the title passes one of our lists, and neither records
+         // into it nor submits it during its reset.
+         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
++        list.discard_hudless();
+         list.earlier.clear();
+         list.gate.clear();
+         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
+index f92c610..cbc8667 100644
+--- a/crates/larp-gpu/src/slfg.rs
++++ b/crates/larp-gpu/src/slfg.rs
+@@ -828,6 +828,8 @@ struct State {
+     kept: Vec<Box<dyn std::any::Any + Send>>,
+     /// Render, motion-vector and output sizes of the last usable present.
+     previous_sizes: Option<[[u32; 2]; 3]>,
++    last_present: Option<std::time::Instant>,
++    epoch: u64,
+ }
+ 
+ static STATE: Mutex<Option<State>> = Mutex::new(None);
+@@ -886,7 +888,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+     let wanted = crate::dlssfg::asked_count();
+     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+     let state = state.get_or_insert_with(State::default);
+-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
++    let now = std::time::Instant::now();
++    let cadence = state.last_present.replace(now).is_none_or(|last| crate::dlssfg::frame_generation_cadence_ok(now.duration_since(last)));
++    let epoch = crate::dlss::temporal_epoch();
++    if state.epoch != epoch {
++        state.epoch = epoch;
++        state.previous_sizes = None;
++        crate::dlssfg::forget_streamline_history();
++    }
++    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && cadence);
+     let previous_sizes = state.previous_sizes.take();
+     if frame == 0 {
+         // Reflex is not active: no frame number, no markers, no generation.
+@@ -898,6 +908,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+     }
+     let Some(token) = frame_token(sl, index(frame)) else {
+         once!(warn, frame, "Streamline: no frame token");
++        crate::dlssfg::forget_streamline_history();
+         switch(functions, state, false, wanted, size);
+         return;
+     };
+@@ -950,16 +961,23 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
+     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
+     if let Some(f) = inputs {
+         state.kept.push(f.keep);
+-        if state.kept.len() > 4 {
+-            state.kept.remove(0);
++        while state.kept.len() > kept_limit(buffers()) {
++            crate::host::retire(state.kept.remove(0));
+         }
+     }
++    if !tagged {
++        crate::dlssfg::forget_streamline_history();
++    }
+     switch(functions, state, tagged, wanted, size);
+     if tagged && state.on {
+         state.previous_sizes = sizes;
+     }
+ }
+ 
++pub(crate) fn kept_limit(buffers: u32) -> usize {
++    (buffers.clamp(2, 8) + 2) as usize
++}
++
+ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+     let Some(set_options) = functions.dlssg_set_options else { return };
+     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+@@ -1114,6 +1132,8 @@ pub(crate) fn resizing() {
+         s.on = false;
+         s.generated = 0;
+         s.previous_sizes = None;
++        s.last_present = None;
++        crate::dlssfg::forget_streamline_history();
+         FG_PER.store(1, Relaxed);
+         QUIET.store(0, Relaxed);
+     }

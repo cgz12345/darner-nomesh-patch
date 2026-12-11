@@ -828,6 +828,8 @@ struct State {
     kept: Vec<Box<dyn std::any::Any + Send>>,
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
+    last_present: Option<std::time::Instant>,
+    epoch: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -886,7 +888,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let wanted = crate::dlssfg::asked_count();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
-    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0);
+    let now = std::time::Instant::now();
+    let cadence = state.last_present.replace(now).is_none_or(|last| crate::dlssfg::frame_generation_cadence_ok(now.duration_since(last)));
+    let epoch = crate::dlss::temporal_epoch();
+    if state.epoch != epoch {
+        state.epoch = epoch;
+        state.previous_sizes = None;
+        crate::dlssfg::forget_streamline_history();
+    }
+    let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && cadence);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
         // Reflex is not active: no frame number, no markers, no generation.
@@ -898,6 +908,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        crate::dlssfg::forget_streamline_history();
         switch(functions, state, false, wanted, size);
         return;
     };
@@ -950,14 +961,21 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     if let Some(f) = inputs {
         state.kept.push(f.keep);
-        if state.kept.len() > 4 {
-            state.kept.remove(0);
+        while state.kept.len() > kept_limit(buffers()) {
+            crate::host::retire(state.kept.remove(0));
         }
+    }
+    if !tagged {
+        crate::dlssfg::forget_streamline_history();
     }
     switch(functions, state, tagged, wanted, size);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
+}
+
+pub(crate) fn kept_limit(buffers: u32) -> usize {
+    (buffers.clamp(2, 8) + 2) as usize
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -1114,6 +1132,8 @@ pub(crate) fn resizing() {
         s.on = false;
         s.generated = 0;
         s.previous_sizes = None;
+        s.last_present = None;
+        crate::dlssfg::forget_streamline_history();
         FG_PER.store(1, Relaxed);
         QUIET.store(0, Relaxed);
     }

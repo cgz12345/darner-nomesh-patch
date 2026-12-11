@@ -294,9 +294,16 @@ pub(crate) fn on() -> bool {
     upscaler() != OWN
 }
 
+static TEMPORAL_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn temporal_epoch() -> u64 {
+    TEMPORAL_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    TEMPORAL_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     crate::slotfree::frame_reset();
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
@@ -1078,6 +1085,7 @@ struct Feature {
     handle: usize,
     params: usize,
     history: History,
+    temporal: Mutex<crate::fsr::history::History>,
     /// Render and output size it was made for.
     render: [u32; 2],
     output: [u32; 2],
@@ -1514,6 +1522,7 @@ fn make_feature(
         handle: handle as usize,
         params: params as usize,
         history: History::default(),
+        temporal: Mutex::new(crate::fsr::history::History::default()),
         render,
         output,
         auto_exposure,
@@ -1549,11 +1558,6 @@ pub(crate) fn input_resource<'a>(list: &crate::host::HostList, resource: This) -
 
 /// The output's host copy: the title hands its upscaler an output in the
 /// unordered access layout.
-fn output(list: &crate::host::HostList, resource: This) -> Option<*mut c_void> {
-    output_resource(list, resource).map(ID3D12Resource::as_raw)
-}
-
-/// As [`output`], the host copy itself (for [`crate::fsr`]).
 pub(crate) fn output_resource<'a>(list: &crate::host::HostList, resource: This) -> Option<&'a ID3D12Resource> {
     const UNORDERED_ACCESS: u32 = 0x8;
     if resource.is_null() {
@@ -1591,7 +1595,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let resource = |offset: usize| read::<usize>(desc, offset) as This;
     let (color, depth, vectors, exposure, out) =
         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
-    let mut jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    let title_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+    let mut jitter = title_jitter;
     if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
         jitter = [-jitter[0], -jitter[1]];
     }
@@ -1647,14 +1652,23 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     if let Some(fsr) = &ctx.fsr {
         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
     }
-    let Some(ngx) = NGX.get() else { return FFX_ERROR };
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+    let Some(ngx) = NGX.get() else {
+        crate::dlssfg::missing(title_list);
+        return FFX_ERROR;
+    };
+    if upscale.contains(&0) || !crate::fsr::history::valid_dispatch(render, upscale, [u32::MAX; 2], [u32::MAX; 2], jitter, scale) {
+        crate::dlssfg::missing(title_list);
+        SKIPPED.fetch_add(1, Relaxed);
+        return FFX_ERROR;
+    }
+    let (frame_ms, invalid_time) = crate::fsr::history::frame_time(frame_ms);
     let mut code = FFX_ERROR;
     let mut ran = false;
     let (title_depth, title_vectors) = (depth, vectors);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
-        let found = (input(list, color), input(list, depth), input(list, vectors), output(list, out));
+        let found = (input_resource(list, color), input_resource(list, depth), input_resource(list, vectors), output_resource(list, out));
         let (Some(color), Some(depth), Some(vectors), Some(out)) = found else {
             SKIPPED.fetch_add(1, Relaxed);
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -1670,6 +1684,18 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             }
             return;
         };
+        let motion = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 { upscale } else { render };
+        if ![(color, render), (depth, render), (vectors, motion), (out, upscale)].into_iter()
+            .all(|(texture, size)| crate::fsr::resource_fits(texture, size))
+        {
+            SKIPPED.fetch_add(1, Relaxed);
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) {
+                tracing::warn!(?render, ?upscale, "DLSS: input or output texture dimensions do not fit the dispatch");
+            }
+            return;
+        }
+        let (color, depth, vectors, out) = (color.as_raw(), depth.as_raw(), vectors.as_raw(), out.as_raw());
         let exposure = input(list, exposure);
         if exposure.is_none() {
             NO_EXPOSURE.fetch_add(1, Relaxed);
@@ -1735,7 +1761,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     );
                 }
             }
-            let reset = feature.history.needs_reset(dispatch, reset);
+            let mut temporal = feature.temporal.lock().unwrap_or_else(|e| e.into_inner());
+            temporal.begin_epoch(temporal_epoch());
+            let frame = crate::frame::current();
+            let reset = temporal.reset(render, upscale, frame, feature.history.needs_reset(dispatch, reset) || invalid_time);
             map.set_resource(c"Color", color);
             map.set_resource(c"Output", out);
             map.set_resource(c"Depth", depth);
@@ -1755,6 +1784,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             // SAFETY: an open host list, a live feature and its map.
             let result = unsafe { (ngx.evaluate)(raw, feature.handle as *const c_void, map.params, std::ptr::null()) };
             feature.history.evaluated(dispatch, result);
+            temporal.record(render, upscale, frame, succeeded(result));
             (result, reset)
         };
         // NGX left the list in a state of its own.
@@ -1777,7 +1807,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     render,
                     upscale,
                     vectors_scale: scale,
-                    jitter,
+                    jitter: title_jitter,
                     reset,
                     planes: [read(desc, 0x19C), read(desc, 0x1A0)],
                     fov: read(desc, 0x1A4),
@@ -1801,6 +1831,9 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                  what it had (said once; counted)"
             );
         }
+    }
+    if code != FFX_OK {
+        crate::dlssfg::missing(title_list);
     }
     code
 }
