@@ -134,10 +134,8 @@ pub(crate) struct Buffers {
     pub(crate) prep_pso: ID3D12PipelineState,
     pub(crate) prep_fast_root: ID3D12RootSignature,
     pub(crate) prep_fast_pso: ID3D12PipelineState,
-    pub(crate) prep_compact_root: ID3D12RootSignature,
-    pub(crate) prep_compact_pso: ID3D12PipelineState,
-    pub(crate) compact_root: ID3D12RootSignature,
-    pub(crate) compact_pso: ID3D12PipelineState,
+    prep_compact: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+    compact: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     pub(crate) ordered_index: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// Permanent zeroed upload-heap (`GENERIC_READ`) buffer bound as the unused
     /// `slot_map` SRV during direct dispatches and `single_fast` indirect draws
@@ -591,7 +589,7 @@ pub(crate) fn flush_batch(
         compact_fits(bufs.compact_bytes, groups, item.max_primitives)
     };
     let ordered = |item: &PendingMeshDraw| bufs.ordered_index.is_some() && item.indexed_pso.is_some() && fits(item);
-    let legacy_compact = compact_enabled() && items.iter().all(fits);
+    let legacy_compact = bufs.prep_compact.is_some() && bufs.compact.is_some() && items.iter().all(fits);
     let indexed_draw = |item: &PendingMeshDraw| ordered(item) || legacy_compact;
     let use_compact = items.iter().any(indexed_draw);
     let needs_prep = |item: &PendingMeshDraw| item.direct_groups == 0 || (indexed_draw(item) && !ordered(item));
@@ -646,8 +644,9 @@ pub(crate) fn flush_batch(
         // Phase 1: Initialize `compact` header (and `indirect` for indirect draws) in ONE PSO bind.
         if has_compact_prep {
             unsafe {
-                l.SetComputeRootSignature(&bufs.prep_compact_root);
-                l.SetPipelineState(&bufs.prep_compact_pso);
+                let (root, pso) = bufs.prep_compact.as_ref().unwrap();
+                l.SetComputeRootSignature(root);
+                l.SetPipelineState(pso);
                 for item in items.iter().filter(|item| needs_compact_prep(item)) {
                     let slot = bufs.slot(item.slot_index);
                     let consts: [u32; 4] = [
@@ -903,7 +902,10 @@ pub(crate) fn flush_batch(
                     let (root, pso) = if is_ordered {
                         let (root, pso) = bufs.ordered_index.as_ref().unwrap();
                         (root, pso)
-                    } else { (&bufs.compact_root, &bufs.compact_pso) };
+                    } else {
+                        let (root, pso) = bufs.compact.as_ref().unwrap();
+                        (root, pso)
+                    };
                     l.SetComputeRootSignature(root);
                     l.SetPipelineState(pso);
                     previous_ordered = Some(is_ordered);
@@ -1501,6 +1503,10 @@ fn mesh_ring_size(memory: u64) -> usize {
     if memory != 0 && memory <= 8 << 30 { 32 } else { RING }
 }
 
+fn mesh_ring_candidates(preferred: usize) -> impl Iterator<Item = usize> {
+    [RING, 32, 16, 8].into_iter().filter(move |&count| count <= preferred)
+}
+
 fn mesh_pool_bytes(size: u64, compact_size: u64, slots: usize) -> u64 {
     (size.next_multiple_of(64 << 10) + compact_size.next_multiple_of(64 << 10) + (128 << 10))
         .saturating_mul(slots as u64)
@@ -1536,7 +1542,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         } else {
             COMPACT_FALLBACK_SIZES[2]
         };
-        for count in [preferred_ring, 32].into_iter().take(if preferred_ring == 32 { 1 } else { 2 }) {
+        for count in mesh_ring_candidates(preferred_ring) {
             if !mesh_pool_allowed(size, compact_size, count, memory) {
                 tracing::warn!(output_mb = size >> 20, ring = count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
                 continue;
@@ -1585,9 +1591,6 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                 chosen = Some((size, made));
                 break 'sizes;
             }
-            if preferred_ring == 32 {
-                break;
-            }
         }
     }
 
@@ -1598,8 +1601,18 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
 
     let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
     let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
-    let (prep_compact_root, prep_compact_pso) = create_prep_compact_pipeline(&h.device)?;
-    let (compact_root, compact_pso) = create_compact_pipeline(&h.device, COMPACT_SOURCE, 4)?;
+    let (prep_compact, compact) = if compact_enabled() {
+        let prep = create_prep_compact_pipeline(&h.device);
+        let compact = create_compact_pipeline(&h.device, COMPACT_SOURCE, 4);
+        if prep.is_none() || compact.is_none() {
+            tracing::warn!("compact mesh pipelines unavailable; using baseline");
+            (None, None)
+        } else {
+            (prep, compact)
+        }
+    } else {
+        (None, None)
+    };
     let ordered_index = if indexed_unpack_enabled() {
         let pipeline = create_compact_pipeline(&h.device, ORDERED_INDEX_SOURCE, 7);
         if pipeline.is_none() {
@@ -1642,10 +1655,8 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         prep_pso,
         prep_fast_root,
         prep_fast_pso,
-        prep_compact_root,
-        prep_compact_pso,
-        compact_root,
-        compact_pso,
+        prep_compact,
+        compact,
         ordered_index,
         dummy_srv,
         dummy_srv_va,
@@ -2218,6 +2229,10 @@ mod tests {
         assert_eq!(mesh_ring_size(mesh_memory_limit(8 << 30, 6810 << 20)), 32);
         assert_eq!(mesh_ring_size(mesh_memory_limit(16 << 30, 14 << 30)), 64);
         assert_eq!(mesh_ring_size(0), 64);
+        assert_eq!(mesh_ring_candidates(64).collect::<Vec<_>>(), [64, 32, 16, 8]);
+        assert_eq!(mesh_ring_candidates(32).collect::<Vec<_>>(), [32, 16, 8]);
+        assert!(mesh_pool_allowed(8 << 20, 64 << 10, 8, 512 << 20));
+        assert!(!mesh_pool_allowed(8 << 20, 64 << 10, 32, 512 << 20));
         assert_eq!(mesh_memory_limit(0, 6 << 30), 6 << 30);
         assert_eq!(mesh_memory_limit(8 << 30, 0), 8 << 30);
         assert!(mesh_pool_allowed(8 << 20, 64 << 10, 32, 6 << 30));
@@ -2301,7 +2316,7 @@ mod tests {
             return;
         };
         let bufs = buffers().expect("mesh_emu buffers");
-        assert!((32..=RING).contains(&bufs.slot_count()));
+        assert!((8..=RING).contains(&bufs.slot_count()));
 
         let emu = larp_shader::emit::MeshEmu {
             threads: 128,
@@ -2478,6 +2493,11 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
             std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), output_data, output_bytes as usize);
         }
         let compact = compact_enabled() || indexed;
+        let test_prep = if indexed && bufs.prep_compact.is_none() {
+            create_prep_compact_pipeline(&h.device)
+        } else {
+            None
+        };
         let read_stride = if indexed { COMPACT_IB_OFFSET + 5 * 64 * 3 * 4 }
             else if compact { COMPACT_IB_OFFSET + 5 * 2 * 3 * 4 } else { 56 };
         let readback = h.read_back_buffer(Pool::ReadBack, 128 * read_stride).expect("readback");
@@ -2534,8 +2554,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
                     transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     let prep = [5u32, emu.max_primitives, 0, if direct { groups } else { 0 }];
                     unsafe {
-                        list.SetComputeRootSignature(&bufs.prep_compact_root);
-                        list.SetPipelineState(&bufs.prep_compact_pso);
+                        let (root, pso) = bufs.prep_compact.as_ref().or(test_prep.as_ref()).expect("compact prep pipeline");
+                        list.SetComputeRootSignature(root);
+                        list.SetPipelineState(pso);
                         list.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
                         list.SetComputeRootShaderResourceView(1, args_va);
                         list.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
@@ -2566,7 +2587,10 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
                     let (root, pso) = if indexed {
                         let (root, pso) = bufs.ordered_index.as_ref().expect("ordered index pipeline");
                         (root, pso)
-                    } else { (&bufs.compact_root, &bufs.compact_pso) };
+                    } else {
+                        let (root, pso) = bufs.compact.as_ref().expect("compact pipeline");
+                        (root, pso)
+                    };
                     list.SetComputeRootSignature(root);
                     list.SetPipelineState(pso);
                     list.SetComputeRoot32BitConstants(0, if indexed { 7 } else { 4 }, c.as_ptr().cast(), 0);

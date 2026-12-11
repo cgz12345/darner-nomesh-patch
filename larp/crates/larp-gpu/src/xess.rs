@@ -359,7 +359,7 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
 }
 
 mod policy;
-use policy::{fits_range, select_preset};
+use policy::{FailureStreak, fits_range, select_preset};
 
 /// A context of the runtime's, destroyed when the last list that recorded
 /// with it has run (each holds a share).
@@ -399,10 +399,23 @@ impl Drop for Runtime {
 /// refused it.
 pub(crate) struct Context {
     runtime: Option<Arc<Runtime>>,
+    failures: Mutex<FailureStreak>,
     /// The title's create flags, largest render size and output size.
     flags: u32,
     max_render: [u32; 2],
     output: [u32; 2],
+}
+
+impl Context {
+    pub(crate) fn dispatch_result(&self, succeeded: bool, reason: &'static str) {
+        if succeeded || !DISABLED.load(Relaxed) {
+            let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+            if failures.record(crate::frame::current(), succeeded) {
+                tracing::error!(reason, "XeSS: repeated dispatch refusals; switching to the existing upscaler fallback at frame reset");
+                disable(reason);
+            }
+        }
+    }
 }
 
 /// The init flags for the title's create flags, with or without the
@@ -442,6 +455,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let output = [read(0x1C), read(0x20)];
     let mut ctx = Context {
         runtime: None,
+        failures: Mutex::new(FailureStreak::default()),
         flags,
         max_render,
         output,
@@ -515,15 +529,15 @@ pub(crate) fn dispatch(
     list: &crate::host::HostList,
     state: &mut crate::draw::State,
     d: &Dispatch,
-) -> Result<bool, ()> {
+) -> Result<bool, &'static str> {
     let _zone = larp_tracy::zone!("upscaler: XeSS execute");
     let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
         SKIPPED.fetch_add(1, Relaxed);
-        return Err(());
+        return Err("XeSS runtime or context unavailable");
     };
     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
     if s.failed || DISABLED.load(Relaxed) {
-        return Err(());
+        return Err("XeSS context disabled");
     }
     if d.upscale != ctx.output
         || !crate::fsr::history::valid_dispatch(
@@ -550,7 +564,7 @@ pub(crate) fn dispatch(
                 "XeSS: a dispatch asks sizes the context was not made for; nothing recorded (said once; counted)"
             );
         }
-        return Err(());
+        return Err("XeSS dispatch dimensions or jitter invalid");
     }
     let found = (
         crate::dlss::input_resource(list, d.color),
@@ -572,7 +586,7 @@ pub(crate) fn dispatch(
             );
         }
         s.history.invalidate();
-        return Err(());
+        return Err("XeSS dispatch missing host resources");
     };
     let motion = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 {
         d.upscale
@@ -590,7 +604,7 @@ pub(crate) fn dispatch(
     {
         s.history.invalidate();
         SKIPPED.fetch_add(1, Relaxed);
-        return Err(());
+        return Err("XeSS dispatch resources are too small or incompatible");
     }
     let exposure = crate::dlss::input_resource(list, d.exposure).filter(|r| {
         let desc = unsafe { r.GetDesc() };
@@ -616,14 +630,14 @@ pub(crate) fn dispatch(
             }) else {
                 s.failed = true;
                 disable("XeSS: no SDK quality preset supports the render dimensions");
-                return Err(());
+                return Err("XeSS has no matching input-resolution preset");
             };
             let built = unsafe { (api.build)(runtime.handle, std::ptr::null_mut(), true, flags) };
             if built < SUCCESS {
                 s.failed = true;
                 once_failed("building pipelines", built);
                 disable("XeSS pipeline creation failed");
-                return Err(());
+                return Err("XeSS pipeline creation failed");
             }
             let params = InitParams {
                 output: ctx.output,
@@ -651,7 +665,7 @@ pub(crate) fn dispatch(
                 s.failed = true;
                 once_failed("initialising", result);
                 disable("XeSS initialization failed");
-                return Err(());
+                return Err("XeSS initialization failed");
             }
             tracing::info!(
                 init_flags = format_args!("{flags:#x}"),
@@ -671,7 +685,7 @@ pub(crate) fn dispatch(
     {
         s.history.invalidate();
         SKIPPED.fetch_add(1, Relaxed);
-        return Err(());
+        return Err("XeSS render size outside the selected preset range");
     }
     let scale = [
         if d.vectors_scale[0] == 0.0 {
@@ -691,7 +705,7 @@ pub(crate) fn dispatch(
         if result < SUCCESS {
             s.history.invalidate();
             once_failed("setting velocity scale", result);
-            return Err(());
+            return Err("XeSS velocity scale rejected");
         }
         s.velocity_scale = scale;
     }
@@ -707,7 +721,7 @@ pub(crate) fn dispatch(
         if result < SUCCESS {
             s.history.invalidate();
             once_failed("setting exposure multiplier", result);
-            return Err(());
+            return Err("XeSS exposure multiplier rejected");
         }
         s.exposure_multiplier = multiplier;
     }
@@ -725,7 +739,7 @@ pub(crate) fn dispatch(
                     );
                 }
                 s.history.invalidate();
-                return Err(());
+                return Err("XeSS required exposure texture unavailable");
             }
         }
     } else {
@@ -760,6 +774,10 @@ pub(crate) fn dispatch(
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
     s.history
         .record(d.render, d.upscale, frame, result >= SUCCESS);
+    if result < SUCCESS && matches!(result, -1 | -2 | -3 | -5 | -6 | -8 | -10 | -11 | -12 | -1000) {
+        s.failed = true;
+        disable("XeSS runtime execution failed");
+    }
     drop(s);
     // The runtime set its own heaps, root signature and pipeline.
     state.after_foreign(list);
@@ -775,19 +793,8 @@ pub(crate) fn dispatch(
         list.hold(Box::new(exposure.clone()));
     }
     if result < SUCCESS {
-        if matches!(
-            result,
-            -1 | -2 | -3 | -5 | -6 | -8 | -10 | -11 | -12 | -1000
-        ) {
-            runtime
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .failed = true;
-            disable("XeSS runtime execution failed");
-        }
         once_failed("executing", result);
-        return Err(());
+        return Err("XeSS SDK execution failed");
     }
     EVALUATED.fetch_add(1, Relaxed);
     Ok(reset)

@@ -66,3 +66,4 @@ larp-nomesh-v071-crash-fixes.patch
 larp-nomesh-v071-xess.patch
 larp-nomesh-v071-upstream-visual.patch
 larp-nomesh-v071-architecture-audit.patch
+larp-nomesh-v071-audit-followup.patch

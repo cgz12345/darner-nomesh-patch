@@ -3494,6 +3494,7 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
 /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    let selected = std::env::var("LARP_ADAPTER").ok().filter(|v| !v.trim().is_empty());
     let mut last_err: Option<windows::core::Error> = None;
     let mut legacy_candidate: Option<ID3D12Device> = None;
     let requested = std::env::var("LARP_LEGACY_BARRIERS").ok();
@@ -3518,6 +3519,12 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                     String::from_utf16_lossy(&d.Description[..end])
                 })
                 .unwrap_or_else(|| format!("adapter #{idx}"));
+            if selected.as_ref().is_some_and(|s| {
+                let s = s.trim();
+                s.parse::<u32>().map_or_else(|_| !name.to_lowercase().contains(&s.to_lowercase()), |n| n != idx - 1)
+            }) {
+                continue;
+            }
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
             let mut candidate: Option<ID3D12Device> = None;
@@ -3579,6 +3586,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     if let Some(device) = legacy_candidate {
         select_legacy(&device)?;
         return Ok(device);
+    }
+    if let Some(selected) = selected {
+        return Err(last_err.unwrap_or_else(|| windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, format!("requested adapter not available: {selected}"))));
     }
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;

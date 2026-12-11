@@ -1689,7 +1689,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             };
             let result = crate::xess::dispatch(xess, list, state, &asked);
             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
-            let Ok(temporal_reset) = result else { return };
+            let temporal_reset = match result {
+                Ok(reset) => {
+                    xess.dispatch_result(true, "");
+                    reset
+                }
+                Err(reason) => {
+                    xess.dispatch_result(false, reason);
+                    return;
+                }
+            };
             code = FFX_OK;
             crate::dlssfg::dispatched(
                 list,
@@ -1711,6 +1720,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
             );
         });
         if !ran {
+            xess.dispatch_result(false, "XeSS dispatch missing host command list");
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
                 tracing::warn!(

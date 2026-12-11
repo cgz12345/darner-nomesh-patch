@@ -21,9 +21,55 @@ pub(crate) fn select_preset(
         .map(|(quality, min, max, _)| (quality, min, max))
 }
 
+#[derive(Default)]
+pub(crate) struct FailureStreak {
+    last: Option<u64>,
+    count: u8,
+}
+
+impl FailureStreak {
+    pub(crate) fn record(&mut self, frame: u64, succeeded: bool) -> bool {
+        if succeeded {
+            *self = Self::default();
+            return false;
+        }
+        if frame == 0 || self.last != Some(frame) {
+            self.count = if frame != 0 && self.last.is_some_and(|last| last.checked_add(1) != Some(frame)) {
+                1
+            } else {
+                self.count.saturating_add(1)
+            };
+            self.last = Some(frame);
+        }
+        self.count >= 3
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persistent_refusal_not_duplicate_dispatch_triggers_recovery() {
+        let mut failures = FailureStreak::default();
+        assert!(!failures.record(10, false));
+        assert!(!failures.record(10, false));
+        assert!(!failures.record(11, false));
+        assert!(failures.record(12, false));
+        assert!(!failures.record(12, true));
+        assert!(!failures.record(13, false));
+        assert!(!failures.record(20, false));
+        assert!(!failures.record(21, false));
+        assert!(failures.record(22, false));
+    }
+
+    #[test]
+    fn recovery_without_frame_clock_is_bounded() {
+        let mut failures = FailureStreak::default();
+        assert!(!failures.record(0, false));
+        assert!(!failures.record(0, false));
+        assert!(failures.record(0, false));
+    }
 
     #[test]
     fn presets_use_driver_ranges() {

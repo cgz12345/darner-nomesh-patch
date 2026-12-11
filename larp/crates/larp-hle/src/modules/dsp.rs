@@ -12,7 +12,7 @@
 //! Mono 1024-sample convolution streams are computed on the CPU using
 //! partitioned frequency-domain convolution ([`convolution`]) with a 1024-point
 //! real-to-complex and complex-to-real FFT ([`fft`]). Unsupported stream kinds,
-//! channel counts, or block sizes output silence.
+//! channel counts output silence; unimplemented mono convolution uses a dry fallback.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -62,10 +62,28 @@ fn reverb_enabled() -> bool {
 }
 
 /// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
-fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-    for i in 0..BLOCK_SIZE {
-        output[i] = input[i] * (gains[0] + gain_step * i as f32);
+fn apply_dry_gain(output: &mut [f32], gains: [f32; 2]) {
+    let gain_step = (gains[1] - gains[0]) / output.len() as f32;
+    for (i, sample) in output.iter_mut().enumerate() {
+        *sample *= gains[0] + gain_step * i as f32;
+    }
+}
+
+enum Processing {
+    Convolution(ConvolutionState),
+    Dry,
+    Silence,
+}
+
+impl Processing {
+    fn for_desc(desc: &StreamDesc, reverb: bool) -> Self {
+        if desc.kind != CONVOLUTION || desc.channels != 1 {
+            return Self::Silence;
+        }
+        if !reverb || desc.frames != BLOCK_SIZE as u32 {
+            return Self::Dry;
+        }
+        ConvolutionState::from_desc(desc).map_or(Self::Silence, Self::Convolution)
     }
 }
 
@@ -99,7 +117,7 @@ pub struct Stream {
     frames: u32,
     channels: u32,
     status: Box<Status>,
-    convolution: Option<ConvolutionState>,
+    processing: Processing,
 }
 
 /// One block of work.
@@ -202,6 +220,12 @@ pub extern "system" fn XDspActivate(
         }
         *active += 1;
     }
+    let processing = Processing::for_desc(desc, reverb_enabled());
+    if matches!(&processing, Processing::Dry) && reverb_enabled() {
+        tracing::debug!(frames, channels, "audio DSP: using dry fallback for unsupported mono convolution block");
+    } else if matches!(&processing, Processing::Silence) && kind == CONVOLUTION {
+        tracing::debug!(frames, channels, options, "audio DSP: unsupported convolution layout or missing IR; output is silent");
+    }
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
@@ -212,7 +236,7 @@ pub extern "system" fn XDspActivate(
             reserved: 0,
             result: S_OK,
         }),
-        convolution: ConvolutionState::from_desc(desc),
+        processing,
     });
     // SAFETY: checked non-null.
     unsafe {
@@ -235,7 +259,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
 }
 
 /// Processes one block and publishes completion: mono 1024-sample convolution
-/// runs on the CPU; unsupported modes write silence.
+/// runs on the CPU, with a dry fallback for other mono convolution sizes.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -247,26 +271,29 @@ pub extern "system" fn XDspSubmitCommand(
     // SAFETY: a stream from `XDspActivate`, the title's command.
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
-        if let Some(conv) = stream.convolution.as_mut()
-            && !command.input.is_null()
-        {
-            // SAFETY: mono 1024-sample convolution stream; title provides one
-            // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
-            let (input, output) = unsafe {
-                (
-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
-                )
-            };
-            if reverb_enabled() {
-                conv.process(input, output, command.gains);
-            } else {
-                dry_passthrough(input, output, command.gains);
+        let samples = (stream.frames * stream.channels) as usize;
+        match &mut stream.processing {
+            Processing::Convolution(conv) if !command.input.is_null() => {
+                let bytes = BLOCK_SIZE * std::mem::size_of::<f32>();
+                let overlap = (command.input as usize).abs_diff(command.output as usize) < bytes;
+                unsafe {
+                    if overlap {
+                        let mut saved = [0.0; BLOCK_SIZE];
+                        std::ptr::copy_nonoverlapping(command.input, saved.as_mut_ptr(), BLOCK_SIZE);
+                        let output = std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE);
+                        conv.process(&saved, output, command.gains);
+                    } else {
+                        let input = std::slice::from_raw_parts(command.input, BLOCK_SIZE);
+                        let output = std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE);
+                        conv.process(input, output, command.gains);
+                    }
+                }
             }
-        } else {
-            let samples = (stream.frames * stream.channels) as usize;
-            // SAFETY: the title's output buffer holds one block of the stream.
-            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+            Processing::Dry if !command.input.is_null() => unsafe {
+                std::ptr::copy(command.input, command.output, samples);
+                apply_dry_gain(std::slice::from_raw_parts_mut(command.output, samples), command.gains);
+            },
+            _ => unsafe { std::ptr::write_bytes(command.output, 0, samples) },
         }
     }
     let status = &mut *stream.status;
@@ -333,15 +360,14 @@ mod tests {
 
     #[test]
     fn dry_bypass_preserves_input_and_gain_ramp() {
-        let input = vec![1.0f32; BLOCK_SIZE];
-        let mut output = vec![0.0f32; BLOCK_SIZE];
-        dry_passthrough(&input, &mut output, [0.25, 0.75]);
+        let mut output = vec![1.0f32; BLOCK_SIZE];
+        apply_dry_gain(&mut output, [0.25, 0.75]);
         assert!((output[0] - 0.25).abs() < 1e-6);
         assert!((output[BLOCK_SIZE - 1] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
     }
 
     #[test]
-    fn unsupported_modes_output_silence_and_publish_completion() {
+    fn unsupported_modes_fallback_safely_and_publish_completion() {
         let mut dsp_mem = vec![0u8; 0x1_0000];
         let mut dsp = std::ptr::null_mut();
         let hr = XDspConnectWithMaximumStreamLimit(
@@ -380,7 +406,8 @@ mod tests {
             let mut ticket = 0u32;
             assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
             assert_eq!(ticket, 1);
-            assert!(output[..samples].iter().all(|&s| s == 0.0));
+            let expected = if kind == CONVOLUTION && channels == 1 { 1.0 } else { 0.0 };
+            assert!(output[..samples].iter().all(|&s| s == expected));
             assert!(output[samples..].iter().all(|&s| s == 1.0));
 
             // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
@@ -393,6 +420,31 @@ mod tests {
         }
 
         assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    #[test]
+    fn dry_processing_does_not_parse_ir_and_handles_overlapping_buffers() {
+        let desc = test_desc(CONVOLUTION, 512, 1, &[]);
+        assert!(matches!(Processing::for_desc(&desc, false), Processing::Dry));
+        assert!(matches!(Processing::for_desc(&desc, true), Processing::Dry));
+        let mut stream = Stream {
+            dsp: std::ptr::null_mut(),
+            frames: 512,
+            channels: 1,
+            status: Box::new(Status { submitted: 0, completed: 0, reserved: 0, result: S_OK }),
+            processing: Processing::Dry,
+        };
+        let mut samples: Vec<f32> = (0..513).map(|i| i as f32).collect();
+        let cmd = Command {
+            gains: [0.5, 0.5],
+            input: samples.as_ptr(),
+            output: unsafe { samples.as_mut_ptr().add(1) },
+            reserved: 0,
+        };
+        assert_eq!(XDspSubmitCommand(&mut stream, &cmd, std::ptr::null_mut()), S_OK);
+        assert_eq!(samples[0], 0.0);
+        assert!(samples[1..].iter().enumerate().all(|(i, &v)| v == i as f32 * 0.5));
+        assert_eq!(stream.status.completed, 1);
     }
 
     #[test]

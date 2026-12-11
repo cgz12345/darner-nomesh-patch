@@ -1,0 +1,679 @@
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 4455034..88f013e 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -1689,7 +1689,16 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+             };
+             let result = crate::xess::dispatch(xess, list, state, &asked);
+             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
+-            let Ok(temporal_reset) = result else { return };
++            let temporal_reset = match result {
++                Ok(reset) => {
++                    xess.dispatch_result(true, "");
++                    reset
++                }
++                Err(reason) => {
++                    xess.dispatch_result(false, reason);
++                    return;
++                }
++            };
+             code = FFX_OK;
+             crate::dlssfg::dispatched(
+                 list,
+@@ -1711,6 +1720,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+             );
+         });
+         if !ran {
++            xess.dispatch_result(false, "XeSS dispatch missing host command list");
+             static SAID: AtomicBool = AtomicBool::new(false);
+             if !SAID.swap(true, Relaxed) {
+                 tracing::warn!(
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 37ee40a..39481f0 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3494,6 +3494,7 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
+ /// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
+ /// default adapter if `IDXGIFactory6` enumeration yields none.
+ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
++    let selected = std::env::var("LARP_ADAPTER").ok().filter(|v| !v.trim().is_empty());
+     let mut last_err: Option<windows::core::Error> = None;
+     let mut legacy_candidate: Option<ID3D12Device> = None;
+     let requested = std::env::var("LARP_LEGACY_BARRIERS").ok();
+@@ -3518,6 +3519,12 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+                     String::from_utf16_lossy(&d.Description[..end])
+                 })
+                 .unwrap_or_else(|| format!("adapter #{idx}"));
++            if selected.as_ref().is_some_and(|s| {
++                let s = s.trim();
++                s.parse::<u32>().map_or_else(|_| !name.to_lowercase().contains(&s.to_lowercase()), |n| n != idx - 1)
++            }) {
++                continue;
++            }
+             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
+             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
+             let mut candidate: Option<ID3D12Device> = None;
+@@ -3580,6 +3587,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+         select_legacy(&device)?;
+         return Ok(device);
+     }
++    if let Some(selected) = selected {
++        return Err(last_err.unwrap_or_else(|| windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, format!("requested adapter not available: {selected}"))));
++    }
+     let mut device: Option<ID3D12Device> = None;
+     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
+     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index ff9039c..e328455 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -134,10 +134,8 @@ pub(crate) struct Buffers {
+     pub(crate) prep_pso: ID3D12PipelineState,
+     pub(crate) prep_fast_root: ID3D12RootSignature,
+     pub(crate) prep_fast_pso: ID3D12PipelineState,
+-    pub(crate) prep_compact_root: ID3D12RootSignature,
+-    pub(crate) prep_compact_pso: ID3D12PipelineState,
+-    pub(crate) compact_root: ID3D12RootSignature,
+-    pub(crate) compact_pso: ID3D12PipelineState,
++    prep_compact: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
++    compact: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+     pub(crate) ordered_index: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
+     /// Permanent zeroed upload-heap (`GENERIC_READ`) buffer bound as the unused
+     /// `slot_map` SRV during direct dispatches and `single_fast` indirect draws
+@@ -591,7 +589,7 @@ pub(crate) fn flush_batch(
+         compact_fits(bufs.compact_bytes, groups, item.max_primitives)
+     };
+     let ordered = |item: &PendingMeshDraw| bufs.ordered_index.is_some() && item.indexed_pso.is_some() && fits(item);
+-    let legacy_compact = compact_enabled() && items.iter().all(fits);
++    let legacy_compact = bufs.prep_compact.is_some() && bufs.compact.is_some() && items.iter().all(fits);
+     let indexed_draw = |item: &PendingMeshDraw| ordered(item) || legacy_compact;
+     let use_compact = items.iter().any(indexed_draw);
+     let needs_prep = |item: &PendingMeshDraw| item.direct_groups == 0 || (indexed_draw(item) && !ordered(item));
+@@ -646,8 +644,9 @@ pub(crate) fn flush_batch(
+         // Phase 1: Initialize `compact` header (and `indirect` for indirect draws) in ONE PSO bind.
+         if has_compact_prep {
+             unsafe {
+-                l.SetComputeRootSignature(&bufs.prep_compact_root);
+-                l.SetPipelineState(&bufs.prep_compact_pso);
++                let (root, pso) = bufs.prep_compact.as_ref().unwrap();
++                l.SetComputeRootSignature(root);
++                l.SetPipelineState(pso);
+                 for item in items.iter().filter(|item| needs_compact_prep(item)) {
+                     let slot = bufs.slot(item.slot_index);
+                     let consts: [u32; 4] = [
+@@ -903,7 +902,10 @@ pub(crate) fn flush_batch(
+                     let (root, pso) = if is_ordered {
+                         let (root, pso) = bufs.ordered_index.as_ref().unwrap();
+                         (root, pso)
+-                    } else { (&bufs.compact_root, &bufs.compact_pso) };
++                    } else {
++                        let (root, pso) = bufs.compact.as_ref().unwrap();
++                        (root, pso)
++                    };
+                     l.SetComputeRootSignature(root);
+                     l.SetPipelineState(pso);
+                     previous_ordered = Some(is_ordered);
+@@ -1501,6 +1503,10 @@ fn mesh_ring_size(memory: u64) -> usize {
+     if memory != 0 && memory <= 8 << 30 { 32 } else { RING }
+ }
+ 
++fn mesh_ring_candidates(preferred: usize) -> impl Iterator<Item = usize> {
++    [RING, 32, 16, 8].into_iter().filter(move |&count| count <= preferred)
++}
++
+ fn mesh_pool_bytes(size: u64, compact_size: u64, slots: usize) -> u64 {
+     (size.next_multiple_of(64 << 10) + compact_size.next_multiple_of(64 << 10) + (128 << 10))
+         .saturating_mul(slots as u64)
+@@ -1536,7 +1542,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+         } else {
+             COMPACT_FALLBACK_SIZES[2]
+         };
+-        for count in [preferred_ring, 32].into_iter().take(if preferred_ring == 32 { 1 } else { 2 }) {
++        for count in mesh_ring_candidates(preferred_ring) {
+             if !mesh_pool_allowed(size, compact_size, count, memory) {
+                 tracing::warn!(output_mb = size >> 20, ring = count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
+                 continue;
+@@ -1585,9 +1591,6 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+                 chosen = Some((size, made));
+                 break 'sizes;
+             }
+-            if preferred_ring == 32 {
+-                break;
+-            }
+         }
+     }
+ 
+@@ -1598,8 +1601,18 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+ 
+     let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
+     let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
+-    let (prep_compact_root, prep_compact_pso) = create_prep_compact_pipeline(&h.device)?;
+-    let (compact_root, compact_pso) = create_compact_pipeline(&h.device, COMPACT_SOURCE, 4)?;
++    let (prep_compact, compact) = if compact_enabled() {
++        let prep = create_prep_compact_pipeline(&h.device);
++        let compact = create_compact_pipeline(&h.device, COMPACT_SOURCE, 4);
++        if prep.is_none() || compact.is_none() {
++            tracing::warn!("compact mesh pipelines unavailable; using baseline");
++            (None, None)
++        } else {
++            (prep, compact)
++        }
++    } else {
++        (None, None)
++    };
+     let ordered_index = if indexed_unpack_enabled() {
+         let pipeline = create_compact_pipeline(&h.device, ORDERED_INDEX_SOURCE, 7);
+         if pipeline.is_none() {
+@@ -1642,10 +1655,8 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
+         prep_pso,
+         prep_fast_root,
+         prep_fast_pso,
+-        prep_compact_root,
+-        prep_compact_pso,
+-        compact_root,
+-        compact_pso,
++        prep_compact,
++        compact,
+         ordered_index,
+         dummy_srv,
+         dummy_srv_va,
+@@ -2218,6 +2229,10 @@ mod tests {
+         assert_eq!(mesh_ring_size(mesh_memory_limit(8 << 30, 6810 << 20)), 32);
+         assert_eq!(mesh_ring_size(mesh_memory_limit(16 << 30, 14 << 30)), 64);
+         assert_eq!(mesh_ring_size(0), 64);
++        assert_eq!(mesh_ring_candidates(64).collect::<Vec<_>>(), [64, 32, 16, 8]);
++        assert_eq!(mesh_ring_candidates(32).collect::<Vec<_>>(), [32, 16, 8]);
++        assert!(mesh_pool_allowed(8 << 20, 64 << 10, 8, 512 << 20));
++        assert!(!mesh_pool_allowed(8 << 20, 64 << 10, 32, 512 << 20));
+         assert_eq!(mesh_memory_limit(0, 6 << 30), 6 << 30);
+         assert_eq!(mesh_memory_limit(8 << 30, 0), 8 << 30);
+         assert!(mesh_pool_allowed(8 << 20, 64 << 10, 32, 6 << 30));
+@@ -2301,7 +2316,7 @@ mod tests {
+             return;
+         };
+         let bufs = buffers().expect("mesh_emu buffers");
+-        assert!((32..=RING).contains(&bufs.slot_count()));
++        assert!((8..=RING).contains(&bufs.slot_count()));
+ 
+         let emu = larp_shader::emit::MeshEmu {
+             threads: 128,
+@@ -2478,6 +2493,11 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+             std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), output_data, output_bytes as usize);
+         }
+         let compact = compact_enabled() || indexed;
++        let test_prep = if indexed && bufs.prep_compact.is_none() {
++            create_prep_compact_pipeline(&h.device)
++        } else {
++            None
++        };
+         let read_stride = if indexed { COMPACT_IB_OFFSET + 5 * 64 * 3 * 4 }
+             else if compact { COMPACT_IB_OFFSET + 5 * 2 * 3 * 4 } else { 56 };
+         let readback = h.read_back_buffer(Pool::ReadBack, 128 * read_stride).expect("readback");
+@@ -2534,8 +2554,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+                     transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                     let prep = [5u32, emu.max_primitives, 0, if direct { groups } else { 0 }];
+                     unsafe {
+-                        list.SetComputeRootSignature(&bufs.prep_compact_root);
+-                        list.SetPipelineState(&bufs.prep_compact_pso);
++                        let (root, pso) = bufs.prep_compact.as_ref().or(test_prep.as_ref()).expect("compact prep pipeline");
++                        list.SetComputeRootSignature(root);
++                        list.SetPipelineState(pso);
+                         list.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
+                         list.SetComputeRootShaderResourceView(1, args_va);
+                         list.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+@@ -2566,7 +2587,10 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+                     let (root, pso) = if indexed {
+                         let (root, pso) = bufs.ordered_index.as_ref().expect("ordered index pipeline");
+                         (root, pso)
+-                    } else { (&bufs.compact_root, &bufs.compact_pso) };
++                    } else {
++                        let (root, pso) = bufs.compact.as_ref().expect("compact pipeline");
++                        (root, pso)
++                    };
+                     list.SetComputeRootSignature(root);
+                     list.SetPipelineState(pso);
+                     list.SetComputeRoot32BitConstants(0, if indexed { 7 } else { 4 }, c.as_ptr().cast(), 0);
+diff --git a/crates/larp-gpu/src/xess.rs b/crates/larp-gpu/src/xess.rs
+index edac798..5fd61a2 100644
+--- a/crates/larp-gpu/src/xess.rs
++++ b/crates/larp-gpu/src/xess.rs
+@@ -359,7 +359,7 @@ unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
+ }
+ 
+ mod policy;
+-use policy::{fits_range, select_preset};
++use policy::{FailureStreak, fits_range, select_preset};
+ 
+ /// A context of the runtime's, destroyed when the last list that recorded
+ /// with it has run (each holds a share).
+@@ -399,12 +399,25 @@ impl Drop for Runtime {
+ /// refused it.
+ pub(crate) struct Context {
+     runtime: Option<Arc<Runtime>>,
++    failures: Mutex<FailureStreak>,
+     /// The title's create flags, largest render size and output size.
+     flags: u32,
+     max_render: [u32; 2],
+     output: [u32; 2],
+ }
+ 
++impl Context {
++    pub(crate) fn dispatch_result(&self, succeeded: bool, reason: &'static str) {
++        if succeeded || !DISABLED.load(Relaxed) {
++            let mut failures = self.failures.lock().unwrap_or_else(|e| e.into_inner());
++            if failures.record(crate::frame::current(), succeeded) {
++                tracing::error!(reason, "XeSS: repeated dispatch refusals; switching to the existing upscaler fallback at frame reset");
++                disable(reason);
++            }
++        }
++    }
++}
++
+ /// The init flags for the title's create flags, with or without the
+ /// title's exposure texture.
+ fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
+@@ -442,6 +455,7 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
+     let output = [read(0x1C), read(0x20)];
+     let mut ctx = Context {
+         runtime: None,
++        failures: Mutex::new(FailureStreak::default()),
+         flags,
+         max_render,
+         output,
+@@ -515,15 +529,15 @@ pub(crate) fn dispatch(
+     list: &crate::host::HostList,
+     state: &mut crate::draw::State,
+     d: &Dispatch,
+-) -> Result<bool, ()> {
++) -> Result<bool, &'static str> {
+     let _zone = larp_tracy::zone!("upscaler: XeSS execute");
+     let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
+         SKIPPED.fetch_add(1, Relaxed);
+-        return Err(());
++        return Err("XeSS runtime or context unavailable");
+     };
+     let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
+     if s.failed || DISABLED.load(Relaxed) {
+-        return Err(());
++        return Err("XeSS context disabled");
+     }
+     if d.upscale != ctx.output
+         || !crate::fsr::history::valid_dispatch(
+@@ -550,7 +564,7 @@ pub(crate) fn dispatch(
+                 "XeSS: a dispatch asks sizes the context was not made for; nothing recorded (said once; counted)"
+             );
+         }
+-        return Err(());
++        return Err("XeSS dispatch dimensions or jitter invalid");
+     }
+     let found = (
+         crate::dlss::input_resource(list, d.color),
+@@ -572,7 +586,7 @@ pub(crate) fn dispatch(
+             );
+         }
+         s.history.invalidate();
+-        return Err(());
++        return Err("XeSS dispatch missing host resources");
+     };
+     let motion = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 {
+         d.upscale
+@@ -590,7 +604,7 @@ pub(crate) fn dispatch(
+     {
+         s.history.invalidate();
+         SKIPPED.fetch_add(1, Relaxed);
+-        return Err(());
++        return Err("XeSS dispatch resources are too small or incompatible");
+     }
+     let exposure = crate::dlss::input_resource(list, d.exposure).filter(|r| {
+         let desc = unsafe { r.GetDesc() };
+@@ -616,14 +630,14 @@ pub(crate) fn dispatch(
+             }) else {
+                 s.failed = true;
+                 disable("XeSS: no SDK quality preset supports the render dimensions");
+-                return Err(());
++                return Err("XeSS has no matching input-resolution preset");
+             };
+             let built = unsafe { (api.build)(runtime.handle, std::ptr::null_mut(), true, flags) };
+             if built < SUCCESS {
+                 s.failed = true;
+                 once_failed("building pipelines", built);
+                 disable("XeSS pipeline creation failed");
+-                return Err(());
++                return Err("XeSS pipeline creation failed");
+             }
+             let params = InitParams {
+                 output: ctx.output,
+@@ -651,7 +665,7 @@ pub(crate) fn dispatch(
+                 s.failed = true;
+                 once_failed("initialising", result);
+                 disable("XeSS initialization failed");
+-                return Err(());
++                return Err("XeSS initialization failed");
+             }
+             tracing::info!(
+                 init_flags = format_args!("{flags:#x}"),
+@@ -671,7 +685,7 @@ pub(crate) fn dispatch(
+     {
+         s.history.invalidate();
+         SKIPPED.fetch_add(1, Relaxed);
+-        return Err(());
++        return Err("XeSS render size outside the selected preset range");
+     }
+     let scale = [
+         if d.vectors_scale[0] == 0.0 {
+@@ -691,7 +705,7 @@ pub(crate) fn dispatch(
+         if result < SUCCESS {
+             s.history.invalidate();
+             once_failed("setting velocity scale", result);
+-            return Err(());
++            return Err("XeSS velocity scale rejected");
+         }
+         s.velocity_scale = scale;
+     }
+@@ -707,7 +721,7 @@ pub(crate) fn dispatch(
+         if result < SUCCESS {
+             s.history.invalidate();
+             once_failed("setting exposure multiplier", result);
+-            return Err(());
++            return Err("XeSS exposure multiplier rejected");
+         }
+         s.exposure_multiplier = multiplier;
+     }
+@@ -725,7 +739,7 @@ pub(crate) fn dispatch(
+                     );
+                 }
+                 s.history.invalidate();
+-                return Err(());
++                return Err("XeSS required exposure texture unavailable");
+             }
+         }
+     } else {
+@@ -760,6 +774,10 @@ pub(crate) fn dispatch(
+     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
+     s.history
+         .record(d.render, d.upscale, frame, result >= SUCCESS);
++    if result < SUCCESS && matches!(result, -1 | -2 | -3 | -5 | -6 | -8 | -10 | -11 | -12 | -1000) {
++        s.failed = true;
++        disable("XeSS runtime execution failed");
++    }
+     drop(s);
+     // The runtime set its own heaps, root signature and pipeline.
+     state.after_foreign(list);
+@@ -775,19 +793,8 @@ pub(crate) fn dispatch(
+         list.hold(Box::new(exposure.clone()));
+     }
+     if result < SUCCESS {
+-        if matches!(
+-            result,
+-            -1 | -2 | -3 | -5 | -6 | -8 | -10 | -11 | -12 | -1000
+-        ) {
+-            runtime
+-                .state
+-                .lock()
+-                .unwrap_or_else(|e| e.into_inner())
+-                .failed = true;
+-            disable("XeSS runtime execution failed");
+-        }
+         once_failed("executing", result);
+-        return Err(());
++        return Err("XeSS SDK execution failed");
+     }
+     EVALUATED.fetch_add(1, Relaxed);
+     Ok(reset)
+diff --git a/crates/larp-gpu/src/xess/policy.rs b/crates/larp-gpu/src/xess/policy.rs
+index 803fea1..4b8da27 100644
+--- a/crates/larp-gpu/src/xess/policy.rs
++++ b/crates/larp-gpu/src/xess/policy.rs
+@@ -21,10 +21,56 @@ pub(crate) fn select_preset(
+         .map(|(quality, min, max, _)| (quality, min, max))
+ }
+ 
++#[derive(Default)]
++pub(crate) struct FailureStreak {
++    last: Option<u64>,
++    count: u8,
++}
++
++impl FailureStreak {
++    pub(crate) fn record(&mut self, frame: u64, succeeded: bool) -> bool {
++        if succeeded {
++            *self = Self::default();
++            return false;
++        }
++        if frame == 0 || self.last != Some(frame) {
++            self.count = if frame != 0 && self.last.is_some_and(|last| last.checked_add(1) != Some(frame)) {
++                1
++            } else {
++                self.count.saturating_add(1)
++            };
++            self.last = Some(frame);
++        }
++        self.count >= 3
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn persistent_refusal_not_duplicate_dispatch_triggers_recovery() {
++        let mut failures = FailureStreak::default();
++        assert!(!failures.record(10, false));
++        assert!(!failures.record(10, false));
++        assert!(!failures.record(11, false));
++        assert!(failures.record(12, false));
++        assert!(!failures.record(12, true));
++        assert!(!failures.record(13, false));
++        assert!(!failures.record(20, false));
++        assert!(!failures.record(21, false));
++        assert!(failures.record(22, false));
++    }
++
++    #[test]
++    fn recovery_without_frame_clock_is_bounded() {
++        let mut failures = FailureStreak::default();
++        assert!(!failures.record(0, false));
++        assert!(!failures.record(0, false));
++        assert!(failures.record(0, false));
++    }
++
+     #[test]
+     fn presets_use_driver_ranges() {
+         let driver = |q| match q {
+diff --git a/crates/larp-hle/src/modules/dsp.rs b/crates/larp-hle/src/modules/dsp.rs
+index a92113a..7203635 100644
+--- a/crates/larp-hle/src/modules/dsp.rs
++++ b/crates/larp-hle/src/modules/dsp.rs
+@@ -12,7 +12,7 @@
+ //! Mono 1024-sample convolution streams are computed on the CPU using
+ //! partitioned frequency-domain convolution ([`convolution`]) with a 1024-point
+ //! real-to-complex and complex-to-real FFT ([`fft`]). Unsupported stream kinds,
+-//! channel counts, or block sizes output silence.
++//! channel counts output silence; unimplemented mono convolution uses a dry fallback.
+ #![allow(non_snake_case)]
+ #![allow(clippy::not_unsafe_ptr_arg_deref)]
+ 
+@@ -62,10 +62,28 @@ fn reverb_enabled() -> bool {
+ }
+ 
+ /// Dry bypass for a convolution stream, preserving the DSP command's gain ramp.
+-fn dry_passthrough(input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+-    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+-    for i in 0..BLOCK_SIZE {
+-        output[i] = input[i] * (gains[0] + gain_step * i as f32);
++fn apply_dry_gain(output: &mut [f32], gains: [f32; 2]) {
++    let gain_step = (gains[1] - gains[0]) / output.len() as f32;
++    for (i, sample) in output.iter_mut().enumerate() {
++        *sample *= gains[0] + gain_step * i as f32;
++    }
++}
++
++enum Processing {
++    Convolution(ConvolutionState),
++    Dry,
++    Silence,
++}
++
++impl Processing {
++    fn for_desc(desc: &StreamDesc, reverb: bool) -> Self {
++        if desc.kind != CONVOLUTION || desc.channels != 1 {
++            return Self::Silence;
++        }
++        if !reverb || desc.frames != BLOCK_SIZE as u32 {
++            return Self::Dry;
++        }
++        ConvolutionState::from_desc(desc).map_or(Self::Silence, Self::Convolution)
+     }
+ }
+ 
+@@ -99,7 +117,7 @@ pub struct Stream {
+     frames: u32,
+     channels: u32,
+     status: Box<Status>,
+-    convolution: Option<ConvolutionState>,
++    processing: Processing,
+ }
+ 
+ /// One block of work.
+@@ -202,6 +220,12 @@ pub extern "system" fn XDspActivate(
+         }
+         *active += 1;
+     }
++    let processing = Processing::for_desc(desc, reverb_enabled());
++    if matches!(&processing, Processing::Dry) && reverb_enabled() {
++        tracing::debug!(frames, channels, "audio DSP: using dry fallback for unsupported mono convolution block");
++    } else if matches!(&processing, Processing::Silence) && kind == CONVOLUTION {
++        tracing::debug!(frames, channels, options, "audio DSP: unsupported convolution layout or missing IR; output is silent");
++    }
+     let new = Box::new(Stream {
+         dsp,
+         frames: desc.frames,
+@@ -212,7 +236,7 @@ pub extern "system" fn XDspActivate(
+             reserved: 0,
+             result: S_OK,
+         }),
+-        convolution: ConvolutionState::from_desc(desc),
++        processing,
+     });
+     // SAFETY: checked non-null.
+     unsafe {
+@@ -235,7 +259,7 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
+ }
+ 
+ /// Processes one block and publishes completion: mono 1024-sample convolution
+-/// runs on the CPU; unsupported modes write silence.
++/// runs on the CPU, with a dry fallback for other mono convolution sizes.
+ pub extern "system" fn XDspSubmitCommand(
+     stream: *mut Stream,
+     command: *const Command,
+@@ -247,26 +271,29 @@ pub extern "system" fn XDspSubmitCommand(
+     // SAFETY: a stream from `XDspActivate`, the title's command.
+     let (stream, command) = unsafe { (&mut *stream, &*command) };
+     if !command.output.is_null() {
+-        if let Some(conv) = stream.convolution.as_mut()
+-            && !command.input.is_null()
+-        {
+-            // SAFETY: mono 1024-sample convolution stream; title provides one
+-            // `BLOCK_SIZE` input block and one `BLOCK_SIZE` output block.
+-            let (input, output) = unsafe {
+-                (
+-                    std::slice::from_raw_parts(command.input, BLOCK_SIZE),
+-                    std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE),
+-                )
+-            };
+-            if reverb_enabled() {
+-                conv.process(input, output, command.gains);
+-            } else {
+-                dry_passthrough(input, output, command.gains);
++        let samples = (stream.frames * stream.channels) as usize;
++        match &mut stream.processing {
++            Processing::Convolution(conv) if !command.input.is_null() => {
++                let bytes = BLOCK_SIZE * std::mem::size_of::<f32>();
++                let overlap = (command.input as usize).abs_diff(command.output as usize) < bytes;
++                unsafe {
++                    if overlap {
++                        let mut saved = [0.0; BLOCK_SIZE];
++                        std::ptr::copy_nonoverlapping(command.input, saved.as_mut_ptr(), BLOCK_SIZE);
++                        let output = std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE);
++                        conv.process(&saved, output, command.gains);
++                    } else {
++                        let input = std::slice::from_raw_parts(command.input, BLOCK_SIZE);
++                        let output = std::slice::from_raw_parts_mut(command.output, BLOCK_SIZE);
++                        conv.process(input, output, command.gains);
++                    }
++                }
+             }
+-        } else {
+-            let samples = (stream.frames * stream.channels) as usize;
+-            // SAFETY: the title's output buffer holds one block of the stream.
+-            unsafe { std::ptr::write_bytes(command.output, 0, samples) };
++            Processing::Dry if !command.input.is_null() => unsafe {
++                std::ptr::copy(command.input, command.output, samples);
++                apply_dry_gain(std::slice::from_raw_parts_mut(command.output, samples), command.gains);
++            },
++            _ => unsafe { std::ptr::write_bytes(command.output, 0, samples) },
+         }
+     }
+     let status = &mut *stream.status;
+@@ -333,15 +360,14 @@ mod tests {
+ 
+     #[test]
+     fn dry_bypass_preserves_input_and_gain_ramp() {
+-        let input = vec![1.0f32; BLOCK_SIZE];
+-        let mut output = vec![0.0f32; BLOCK_SIZE];
+-        dry_passthrough(&input, &mut output, [0.25, 0.75]);
++        let mut output = vec![1.0f32; BLOCK_SIZE];
++        apply_dry_gain(&mut output, [0.25, 0.75]);
+         assert!((output[0] - 0.25).abs() < 1e-6);
+         assert!((output[BLOCK_SIZE - 1] - (0.25 + 0.5 * 1023.0 / 1024.0)).abs() < 1e-6);
+     }
+ 
+     #[test]
+-    fn unsupported_modes_output_silence_and_publish_completion() {
++    fn unsupported_modes_fallback_safely_and_publish_completion() {
+         let mut dsp_mem = vec![0u8; 0x1_0000];
+         let mut dsp = std::ptr::null_mut();
+         let hr = XDspConnectWithMaximumStreamLimit(
+@@ -380,7 +406,8 @@ mod tests {
+             let mut ticket = 0u32;
+             assert_eq!(XDspSubmitCommand(stream, &cmd, &mut ticket), S_OK);
+             assert_eq!(ticket, 1);
+-            assert!(output[..samples].iter().all(|&s| s == 0.0));
++            let expected = if kind == CONVOLUTION && channels == 1 { 1.0 } else { 0.0 };
++            assert!(output[..samples].iter().all(|&s| s == expected));
+             assert!(output[samples..].iter().all(|&s| s == 1.0));
+ 
+             // SAFETY: `status_ptr` points to the stream's live status block until deactivation.
+@@ -395,6 +422,31 @@ mod tests {
+         assert_eq!(XDspDisconnect(dsp), S_OK);
+     }
+ 
++    #[test]
++    fn dry_processing_does_not_parse_ir_and_handles_overlapping_buffers() {
++        let desc = test_desc(CONVOLUTION, 512, 1, &[]);
++        assert!(matches!(Processing::for_desc(&desc, false), Processing::Dry));
++        assert!(matches!(Processing::for_desc(&desc, true), Processing::Dry));
++        let mut stream = Stream {
++            dsp: std::ptr::null_mut(),
++            frames: 512,
++            channels: 1,
++            status: Box::new(Status { submitted: 0, completed: 0, reserved: 0, result: S_OK }),
++            processing: Processing::Dry,
++        };
++        let mut samples: Vec<f32> = (0..513).map(|i| i as f32).collect();
++        let cmd = Command {
++            gains: [0.5, 0.5],
++            input: samples.as_ptr(),
++            output: unsafe { samples.as_mut_ptr().add(1) },
++            reserved: 0,
++        };
++        assert_eq!(XDspSubmitCommand(&mut stream, &cmd, std::ptr::null_mut()), S_OK);
++        assert_eq!(samples[0], 0.0);
++        assert!(samples[1..].iter().enumerate().all(|(i, &v)| v == i as f32 * 0.5));
++        assert_eq!(stream.status.completed, 1);
++    }
++
+     #[test]
+     fn active_mono_convolution_runs_through_submit_command() {
+         let mut dsp_mem = vec![0u8; 0x1_0000];
