@@ -20,3 +20,4 @@ larp-nomesh-contributor-optimizer.patch
 larp-nomesh-temporal-descriptor-followup.patch
 larp-nomesh-unpack-coalescing.patch
 larp-nomesh-ci-concurrency.patch
+larp-nomesh-contributor-cache.patch

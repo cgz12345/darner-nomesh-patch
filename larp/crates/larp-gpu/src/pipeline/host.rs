@@ -1088,9 +1088,9 @@ impl HostPipeline {
                     return None;
                 }
                 use larp_shader::emit::{self, validator::Validator};
-                let (mut vs, indexed) = match emit::translate_mesh_vertex_indexed(&ms_shader.container, &emu_meta, ps_dxil) {
+                let (mut vs, indexed) = match crate::shader_cache::mesh_vertex_shader(&ms_shader.container, &emu_meta, ps_dxil, true) {
                     Ok(vs) => (vs, true),
-                    Err(_) => (emit::translate_mesh_vertex(&ms_shader.container, &emu_meta, ps_dxil).ok()?, false),
+                    Err(_) => (crate::shader_cache::mesh_vertex_shader(&ms_shader.container, &emu_meta, ps_dxil, false).ok()?, false),
                 };
                 if !mesh_fast_interface_matches(&ms_translated.host, &vs) {
                     return None;
@@ -1101,7 +1101,7 @@ impl HostPipeline {
                         && cs.mesh_emu.as_ref() == Some(&emu_meta)
                 };
                 let minimal = if indexed {
-                    emit::translate_mesh_indices_indexed(&ms_shader.container).ok()
+                    crate::shader_cache::mesh_indices_shader(&ms_shader.container, true).ok()
                         .filter(compatible)
                         .and_then(|mut cs| {
                             validator.validate(&mut cs.dxil).ok()?;
@@ -1112,7 +1112,7 @@ impl HostPipeline {
                 let cs = match minimal {
                     Some(cs) => cs,
                     None => {
-                        let mut cs = emit::translate_mesh_index_only(&ms_shader.container).ok()?;
+                        let mut cs = crate::shader_cache::mesh_indices_shader(&ms_shader.container, false).ok()?;
                         if !compatible(&cs) { return None; }
                         validator.validate(&mut cs.dxil).ok()?;
                         cs

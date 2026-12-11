@@ -233,6 +233,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'shadow::difference_bounds_match_scalar'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib mesh_vertex_form_cache_keys_distinguish_layout_and_pixel_shader
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib scoped_rules_invalidation_preserves_unaffected_cache_entries
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'pipeline::manifest::tests'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:LARP_D3D12_DEBUG = '1'

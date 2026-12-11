@@ -131,9 +131,62 @@ pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, St
     translation(container, "shader-quad-mask.dxil", translate)
 }
 
+fn mesh_vertex_scope(rules: &[u8; 32], emu: &MeshEmu, ps: Option<&[u8]>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"mesh-vertex-scope-v1");
+    hash.update(rules);
+    let layout = format!("{emu:?}");
+    hash.update(&(layout.len() as u64).to_le_bytes());
+    hash.update(layout.as_bytes());
+    match ps {
+        None => { hash.update(&[0]); }
+        Some(bytes) => {
+            hash.update(&[1]);
+            hash.update(blake3::hash(bytes).as_bytes());
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
+pub(crate) fn mesh_vertex_shader(container: &[u8], emu: &MeshEmu, ps: Option<&[u8]>, indexed: bool) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        (if indexed {
+            larp_shader::emit::translate_mesh_vertex_indexed(c, emu, ps)
+        } else {
+            larp_shader::emit::translate_mesh_vertex(c, emu, ps)
+        }).map_err(|e| e.to_string())
+    };
+    if CACHE.get().is_none() { return translate(container); }
+    let id = if indexed { "mesh-vertex-indexed.dxil" } else { "mesh-vertex-corner.dxil" };
+    let scope = mesh_vertex_scope(&larp_shader::emit::rules_for(container), emu, ps);
+    translation_scoped(container, id, &scope, translate)
+}
+
+pub(crate) fn mesh_indices_shader(container: &[u8], indexed: bool) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| {
+        (if indexed {
+            larp_shader::emit::translate_mesh_indices_indexed(c)
+        } else {
+            larp_shader::emit::translate_mesh_index_only(c)
+        }).map_err(|e| e.to_string())
+    };
+    let id = if indexed { "mesh-indices-indexed.dxil" } else { "mesh-indices-corner.dxil" };
+    translation(container, id, translate)
+}
+
 fn translation(
     container: &[u8],
     id: &'static str,
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    if CACHE.get().is_none() { return translate(container); }
+    translation_scoped(container, id, &larp_shader::emit::rules_for(container), translate)
+}
+
+fn translation_scoped(
+    container: &[u8],
+    id: &'static str,
+    scope: &[u8; 32],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
     match CACHE.get() {
@@ -143,7 +196,7 @@ fn translation(
             build(),
             larp_shader::emit::host_uses_wave32(),
             larp_shader::emit::differs_by_diagnostics(container),
-            &larp_shader::emit::rules_for(container),
+            scope,
             container,
             translate,
         ),
@@ -581,6 +634,24 @@ fn page_boundary_shader_cache_replays_dispatch() {
 
 #[cfg(test)]
 #[test]
+fn mesh_vertex_form_cache_keys_distinguish_layout_and_pixel_shader() {
+    let mut emu = MeshEmu {
+        threads: 32, max_vertices: 3, max_primitives: 1, vertex_dwords: 4,
+        prim_dwords: 0, reads_group_id: false, vertex_outputs: vec![], prim_outputs: vec![],
+    };
+    let rules = [0; 32];
+    let base = mesh_vertex_scope(&rules, &emu, None);
+    assert_eq!(base, mesh_vertex_scope(&rules, &emu, None));
+    assert_ne!(base, mesh_vertex_scope(&rules, &emu, Some(b"")));
+    let pixel = mesh_vertex_scope(&rules, &emu, Some(b"pixel-a"));
+    assert_ne!(pixel, mesh_vertex_scope(&rules, &emu, Some(b"pixel-b")));
+    assert_ne!(pixel, mesh_vertex_scope(&[1; 32], &emu, Some(b"pixel-a")));
+    emu.max_vertices += 1;
+    assert_ne!(pixel, mesh_vertex_scope(&rules, &emu, Some(b"pixel-a")));
+}
+
+#[cfg(test)]
+#[test]
 fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
     use std::sync::atomic::AtomicUsize;
 
@@ -633,6 +704,15 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
         }
         misses.load(Ordering::Relaxed)
     };
+
+    let scope = [0x55; 32];
+    for (id, tag) in [("mesh-vertex-indexed.dxil", 6), ("mesh-vertex-corner.dxil", 7),
+                      ("mesh-indices-indexed.dxil", 8), ("mesh-indices-corner.dxil", 9)] {
+        let shader = cached(&cache, id, &build_digest, true, false, &scope, containers[0], |_| Ok(stub(tag))).unwrap();
+        assert_eq!(shader.dxil.last(), Some(&tag));
+        let warm = cached(&cache, id, &build_digest, true, false, &scope, containers[0], |_| panic!("mesh form did not hit disk")).unwrap();
+        assert_eq!(warm.dxil.last(), Some(&tag));
+    }
 
     // Cold pass: all 4 entries miss.
     assert_eq!(run_pass(&base_rules), 4);
