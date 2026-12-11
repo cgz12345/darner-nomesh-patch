@@ -29,7 +29,7 @@ Please download the latest release zip from GitHub Releases, extract it cleanly,
 ## Release Channels
 
 - **Stable: v0.6.0** — recommended for normal players.
-- **Preview: v0.6.1** — upstream update, stability fixes and optional performance experiments. Use the full matching ZIP from [Releases](https://github.com/cgz12345/larp-nomesh-patch/releases) when available; no experimental switches are required. Keep a working v0.6.0 installation and your saves as a fallback.
+- **Preview: v0.6.2** — streaming and long-session memory pressure safeguards, Wave64 compatibility, temporal and lighting corrections, and optional performance experiments. Use the full matching ZIP from [Releases](https://github.com/cgz12345/larp-nomesh-patch/releases); no experimental switches are required. Keep a working v0.6.0 installation and your saves as a fallback. [Release details](docs/releases/v0.6.2.md).
 
 ## Current Limitations & Realistic Expectations
 
@@ -40,6 +40,7 @@ Please download the latest release zip from GitHub Releases, extract it cleanly,
   - **FSR 3.1 upscaling & frame generation artifacts at low native FPS**: At ~15–20 base FPS, FSR 3.1 can produce noticeable character-edge shimmering and rectangular ghosting trails behind moving vehicles (upstream LARP + FSR 3.1 limitation; disabling FSR for native TAA or pairing native TAA with external Lossless Scaling looks cleaner).
   - **Non-RT lighting & reflections** still differ from hardware DXR in some scenes (the revised diffuse path uses depth-validated reprojected screen rays with a fallback), and **AMD RDNA 1** long-session stability is still under active investigation.
 - **Other reported issues:** Autosave, missing pause menu and incomplete outdoor streaming on RX 5600 XT ([#11](https://github.com/cgz12345/larp-nomesh-patch/issues/11)); worsening latency after repeated F10 quality changes and FG trails ([#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14)); vehicle-collision exits ([#12](https://github.com/cgz12345/larp-nomesh-patch/issues/12)) and GTX 1080 Ti device removal after 39 minutes ([#29](https://github.com/cgz12345/larp-nomesh-patch/issues/29)). The preview contains targeted streaming, save, ownership and temporal fixes; these specific symptoms still need physical GPU retesting.
+- **v0.6.2 follow-up:** [#34](https://github.com/cgz12345/larp-nomesh-patch/issues/34) mission prestream and [#35](https://github.com/cgz12345/larp-nomesh-patch/issues/35) long-session pressure have new bounded reserve and resource reclamation safeguards. [#31](https://github.com/cgz12345/larp-nomesh-patch/issues/31) has cached pipeline error handling and in-play compiler concurrency limits. [#12](https://github.com/cgz12345/larp-nomesh-patch/issues/12) and [#18](https://github.com/cgz12345/larp-nomesh-patch/issues/18) have depthless reflection smoothing and temporal guards; phone brightness and hard-collision crashes remain unverified.
 - Experimental source changes and maintainer-only diagnostics are described in [the stability audit testing guide](docs/rdna1-audit-testing.md). Normal players should use the default settings.
 - **Hardware Performance Ceiling**:
   - Older GPUs lacking hardware Mesh Shaders and DXR must pay extra compute-emulation and `wave64 → wave32` translation overhead. Typical native performance on Volta / Pascal / RDNA 1 is around **15–25 FPS**, so both visual fidelity and smoothness are inherently limited compared to modern RTX / RDNA 2+ cards.
@@ -74,7 +75,7 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
    - For a source build or updated executable, copy the entire matching `target/shader-replace/` tree, including `no-ray/`, `heap-2097152/` and other sidecars.
    - Persistent `data\`, `cache\`, and `logs\` folders are created automatically beside `larp.exe`.
 
-### DittoSR (v0.6.1 full package)
+### DittoSR (v0.6.1 and later full packages)
 
 The full package contains the dedicated `dittosr/` runtime, separate from AMD's `fidelityfx/` folder. Press F10 and choose **Upscaler: dittosr**; if desired choose **Frame generator: ditto** and **Frame generation: 2x**. Frame generation remains off by default. Restart if you changed `dittosr/dittosr.ini`. Do not replace the AMD runtime or put an `.orig.dll` in the DittoSR folder. The bundled configuration enables DittoSR's own frame generator and disables its competing hotkeys/overlay. If a custom runtime is used, set `LARP_DITTOSR_PATH` to its folder (containing the DLL and INI). For diagnostics, check `play.log` and `dittosr/dittosr.log`. GPU compatibility and image quality remain experimental.
 
@@ -147,11 +148,11 @@ Extract the full matching release package into a clean folder and use its launch
 | **AMD RDNA 1 (`gfx1010`)** | RX 5600 XT / 5700 / 5700 XT | **Community-tested (v0.6.0)**: RX 5700 XT 8 GB reported 40 minutes without crashes, 15–20 FPS outdoors / 20–25 FPS indoors with FG off ([#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14)); another report reached ~1 hour ([#13](https://github.com/cgz12345/larp-nomesh-patch/issues/13)). RX 5600 XT 6 GB reported 20–30 FPS without FG, but progression issues remain on that setup ([#11](https://github.com/cgz12345/larp-nomesh-patch/issues/11)); a separate v0.6.0 test reported four runs with zero GPU crashes, including 80 continuous minutes in the open world at 720p FSR Performance + 2x FG, 17.2 base FPS median, and a manual 2400 MB streaming budget ([#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6#issuecomment-7595279486)). Frequent stutters and VRAM pressure remain. |
 | **NVIDIA Maxwell** | GTX 960 4 GB | **Community-reported v0.6.1 gameplay**, 9–14 FPS ([#30](https://github.com/cgz12345/larp-nomesh-patch/issues/30)); not independently verified. |
 | **AMD Polaris (GCN 4)** | RX 580 8 GB | **Unverified** ([#24](https://github.com/cgz12345/larp-nomesh-patch/issues/24)); the author clarified that this was a compatibility question, not a successful test. |
-| **AMD Vega (GCN 5)** | Radeon VII, Vega 56/64 | **Compatibility under test**: Radeon VII reported v0.6.0 loading-screen crash ([#36](https://github.com/cgz12345/larp-nomesh-patch/issues/36)). The development branch detects fixed Wave64 hardware and translates logical Wave32 compute/mesh-emulation operations into independent 32-lane partitions; gameplay is not yet verified. |
+| **AMD Vega (GCN 5)** | Radeon VII, Vega 56/64 | **Compatibility under test**: Radeon VII reported v0.6.0 loading-screen crash ([#36](https://github.com/cgz12345/larp-nomesh-patch/issues/36)). v0.6.2 detects fixed Wave64 hardware and translates logical Wave32 compute/mesh-emulation operations into independent 32-lane partitions; gameplay is not yet verified. |
 
 ### AMD RDNA 1 (and Other Untested GPUs): Fix Locally & PRs Welcome
 
-I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. Community successes are encouraging, but do not establish broad compatibility or v0.6.1 gameplay stability. Earlier releases hit `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) view-heap page faults on Windows AMD RDNA 1 (RX 5600 XT / RX 5700 XT — [#2](https://github.com/cgz12345/larp-nomesh-patch/issues/2), [#3](https://github.com/cgz12345/larp-nomesh-patch/issues/3), [#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)).
+I only have an NVIDIA Tesla V100 locally and do not own an AMD GPU. Community successes are encouraging, but do not establish broad compatibility or v0.6.2 gameplay stability. Earlier releases hit `0x887A0006` (`DXGI_ERROR_DEVICE_HUNG`) view-heap page faults on Windows AMD RDNA 1 (RX 5600 XT / RX 5700 XT — [#2](https://github.com/cgz12345/larp-nomesh-patch/issues/2), [#3](https://github.com/cgz12345/larp-nomesh-patch/issues/3), [#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)).
 
 - **`v0.3.1+` includes two Windows-AMD pixel-shader crash fixes** ported from upstream `v1.3.0-amd-rc.2` (active by default on Windows AMD only; zero effect on NVIDIA):
   1. **`LARP_HEAP_FIRST_LANE=1`**: scalarizes uniform pixel-shader descriptor heap indices via `WaveReadLaneFirst` before view/sampler heap clamping (`amdxc64.dll` view-heap page fault fix).
@@ -189,7 +190,7 @@ larp-nomesh-patch/
 
 ## Build From Source (For Developers / AI Agents)
 
-The v0.6.1 prerelease candidate tracks upstream v1.3.1-rc.3 plus the test1 input fix; see [development patch sequence](docs/rdna1-test.md). v0.6.0 remains the stable release until hardware testing supports promotion. See [NoMesh performance and correctness benchmark](docs/nomesh-benchmark.md) for repeatable A/B testing before performance changes.
+The v0.6.2 preview retains the v0.6.1 upstream v1.3.1-rc.3 base plus the test1 input fix; see [development patch sequence](docs/rdna1-test.md). v0.6.0 remains the stable release until hardware testing supports promotion. See [NoMesh performance and correctness benchmark](docs/nomesh-benchmark.md) for repeatable A/B testing before performance changes.
 
 This repository now includes the **full patched LARP source tree** under [`larp/`](larp/) (based on upstream `f2d29fea48a920b608c2e750d25ebfe06e0288c2`), so you can clone, edit, build, and open PRs directly without fetching from a separate remote:
 
