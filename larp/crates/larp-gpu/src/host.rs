@@ -6351,9 +6351,10 @@ impl ReadSettle {
             (line.written.clone(), line.by_copy.clone())
         };
         let (mut before, mut total) = (None, 0u64);
+        let mut other_writes = crate::write_ranges::OtherWrites::new(&by_copy);
         for list in runs {
             for step in &list.deferred().copies {
-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
+                if before.is_none() && blocked_by_steps(&written, &mut other_writes, std::iter::once(step)).is_some() {
                     before = Some(total);
                     read_first(step, &written, &by_copy);
                 }
@@ -6642,6 +6643,7 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
 /// [`refresh_late`]); and, with [`fill_late`], counts its fills that meet
 /// a flight's writes now.
 fn plan_card_order(runs: &[&HostList]) {
+    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Plan);
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().clear());
@@ -6656,21 +6658,20 @@ fn plan_card_order(runs: &[&HostList]) {
         if line.written.is_empty() {
             return;
         }
-        let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
+        let mut owners: FastMap<usize, Arc<crate::shadow::Shadow>> = FastMap::default();
         for item in &line.line {
             if let Late::Run(flight) = item {
                 // (Closed ranges count as the copy's they came from.)
                 for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
                     let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
-                        owners.push((key, shadow.clone()));
-                    }
+                    owners.entry(key).or_insert_with(|| shadow.clone());
                 }
             }
         }
         (line.written.clone(), line.by_copy.clone(), owners)
     };
     let any_written = |from: usize, to: usize| touches(&written, from, to);
+    let mut other_writes = crate::write_ranges::OtherWrites::new(&by_copy);
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
@@ -6731,11 +6732,7 @@ fn plan_card_order(runs: &[&HostList]) {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
     }
-    let one_owner = |from: usize, to: usize| -> Option<usize> {
-        let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
-        let first = owners.next()?;
-        owners.all(|o| o == first).then_some(first)
-    };
+
     // (Not the fed heap: the layer puts no copy of its own into it.)
     let usable = |c: &crate::shadow::Shadow, from: usize, len: usize| {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
@@ -6762,7 +6759,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 if !any_written(src, src + len) {
                     continue;
                 }
-                if let Some(owner) = one_owner(src, src + len)
+                if let Some(owner) = other_writes.unique_owner(src, src + len)
                     && let Some(shadow) = crate::shadow::find(src as u64, len as u64)
                     && key(&shadow) == owner
                     && usable(&shadow, src, len)
@@ -6792,7 +6789,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
                         return Err("the fed heap's copy, too short, or the same copy");
                     }
-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
+                    if other_writes.overlaps(key(&source), src, src + len) {
                         return Err("another copy's shaders write its source");
                     }
                     // The other steps over the destination's bytes. One before
@@ -6874,7 +6871,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(&written, &by_copy, mine, from, to) {
+                if !any_written(from, to) || !other_writes.overlaps(mine, from, to) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -6894,10 +6891,10 @@ fn plan_card_order(runs: &[&HostList]) {
                         if o == 0 {
                             return Err("a read-back writes those bytes");
                         }
-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
+                        if other_writes.overlaps(o, a, b) {
                             return Err("two copies' shaders write the same bytes");
                         }
-                        let source = owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()).ok_or("the writing flight is being landed")?;
+                        let source = owners.get(&o).cloned().ok_or("the writing flight is being landed")?;
                         if !usable(&source, a, b - a) || !usable(&copy, a, b - a) {
                             return Err("the fed heap's copy, or too short");
                         }
@@ -7050,21 +7047,6 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
-/// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
-/// another host copy or to a read-back (`owner == 0`).
-fn touches_other(
-    written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
-    copy: usize,
-    from: usize,
-    to: usize,
-) -> bool {
-    touches(written, from, to)
-        && by_copy
-            .iter()
-            .any(|&(owner, a, b)| owner != copy && a < to && b > from)
-}
-
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
@@ -7129,6 +7111,7 @@ fn flying() -> bool {
 /// another host copy over the same bytes) and runs steps of ours that may
 /// read or write it anywhere; what the flights write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Blocked);
     let _zone = larp_tracy::zone!("late_blocked");
     let (written, by_copy) = {
         let line = line();
@@ -7147,7 +7130,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 /// (`Step::HostRead`, run-first ordering).
 fn blocked_by_steps<'a>(
     written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
+    other_writes: &mut crate::write_ranges::OtherWrites<'_>,
     steps: impl IntoIterator<Item = &'a Step>,
 ) -> Option<(usize, Option<usize>)> {
     if written.is_empty() {
@@ -7181,7 +7164,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() && !planned(step) {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if any_written(from, to) && other_writes.overlaps(copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -7191,7 +7174,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if any_written(from, to) && other_writes.overlaps(copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -7216,9 +7199,10 @@ fn blocked_by(
         return None;
     }
     let mut read_stat: Option<Option<usize>> = None;
+    let mut other_writes = crate::write_ranges::OtherWrites::new(by_copy);
     for list in runs {
         let deferred = list.deferred();
-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
+        if let Some((why, stat)) = blocked_by_steps(written, &mut other_writes, &deferred.copies) {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
             }
@@ -11291,6 +11275,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
+        let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Submission);
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).

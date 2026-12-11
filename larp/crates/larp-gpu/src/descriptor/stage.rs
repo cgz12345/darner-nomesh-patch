@@ -2215,6 +2215,7 @@ fn sweep_table_incremental(
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
+    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::DescriptorSweep);
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);

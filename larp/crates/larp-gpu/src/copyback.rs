@@ -230,6 +230,7 @@ pub(crate) fn behind(
     number: u64,
     moved: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
+    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Copyback);
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
@@ -245,8 +246,14 @@ pub(crate) fn behind(
     // copy reads it, where those do not hold that, and back.
     let mut to = Vec::new();
     let mut from = Vec::new();
+    let mut seen = (kept.len() > 32).then(|| crate::host::FastSet::with_capacity_and_hasher(kept.len(), Default::default()));
     for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+        let first = if let Some(seen) = &mut seen {
+            seen.insert(Arc::as_ptr(copy) as usize)
+        } else {
+            first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize)
+        };
+        if !first {
             continue;
         }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);

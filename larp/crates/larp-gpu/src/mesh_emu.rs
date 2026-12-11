@@ -398,8 +398,9 @@ fn indexed_unpack_enabled_for(value: Option<&str>, batch: bool, compact: bool, w
 }
 
 pub(crate) fn indexed_unpack_enabled() -> bool {
-    indexed_unpack_enabled_for(std::env::var("LARP_MESH_EMU_INDEXED").ok().as_deref(),
-        batch_enabled(), compact_enabled(), crate::host::on_wine())
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| indexed_unpack_enabled_for(std::env::var("LARP_MESH_EMU_INDEXED").ok().as_deref(),
+        batch_enabled(), compact_enabled(), crate::host::on_wine()))
 }
 
 fn root_delta_enabled() -> bool {
@@ -439,11 +440,12 @@ fn fast_enabled_for(value: Option<&str>, wine: bool, clear: bool) -> bool {
 }
 
 pub(crate) fn fast_enabled() -> bool {
-    fast_enabled_for(
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fast_enabled_for(
         std::env::var("LARP_MESH_FAST").ok().as_deref(),
         crate::host::on_wine(),
         std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1"),
-    )
+    ))
 }
 
 fn mesh_output_size_for(value: Option<&str>) -> Option<u64> {
@@ -502,6 +504,7 @@ pub(crate) fn flush_batch(
     items: &[PendingMeshDraw],
     tail_om: &[OmChange],
 ) {
+    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Mesh);
     if items.is_empty() {
         apply_om(list, tail_om);
         return;

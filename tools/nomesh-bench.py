@@ -224,7 +224,7 @@ def record(args):
     manifest = {"scenario": scenario, "build": args.build, "mode": args.mode, "fast": args.fast, "profile": args.profile, "duration_s": args.duration, "command": command}
     write_json(directory / "manifest.json", manifest)
     env = os.environ.copy()
-    env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0"})
+    env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0", "LARP_BENCH_CPU": "1" if args.profile else "0"})
     for key in ("LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD", "LARP_DUMP_TARGETS"):
         env.pop(key, None)
     print(f"Recording {directory}. When in the warmed-up scene, run mark from another terminal. Exit the game normally after the measurement.", flush=True)
@@ -365,6 +365,32 @@ def summarize_phases(path, start_s, duration_s):
     return {"reported_frames": total, "report_intervals": samples, "ms_per_frame": {name: value / total for name, value in sorted(weighted.items())}}
 
 
+def summarize_cpu(path, start_s, duration_s):
+    start, end = start_s * 1e6, (start_s + duration_s) * 1e6
+    reports = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as file:
+        for row in csv.DictReader(file):
+            stamp, ns, calls = int(row["elapsed_us"]), int(row["total_ns"]), int(row["total_calls"])
+            group = reports.setdefault(stamp, {})
+            if min(stamp, ns, calls) < 0 or row["phase"] in group:
+                raise ValueError("invalid CPU phase sample")
+            group[row["phase"]] = (ns, calls)
+    chosen = [(t, g) for t, g in sorted(reports.items()) if start <= t <= end]
+    if len(chosen) < 3:
+        raise ValueError("at least three complete CPU samples inside measurement required")
+    first_t, first = chosen[0]
+    last_t, last = chosen[-1]
+    for (_, a), (_, b) in zip(chosen, chosen[1:]):
+        if a.keys() != b.keys() or any(b[k][i] < a[k][i] for k in a for i in (0, 1)):
+            raise ValueError("CPU counters reset or phase samples incomplete")
+    seconds = (last_t - first_t) / 1e6
+    return {"sample_seconds": seconds, "phases": {
+        k: {"inclusive_ms_per_second": (last[k][0] - first[k][0]) / 1e6 / seconds,
+            "calls_per_second": (last[k][1] - first[k][1]) / seconds,
+            "mean_ms_per_call": (last[k][0] - first[k][0]) / 1e6 / (last[k][1] - first[k][1]) if last[k][1] > first[k][1] else None}
+        for k in sorted(first)}}
+
+
 def profile(args):
     results = []
     for path in args.run:
@@ -372,6 +398,8 @@ def profile(args):
         if not manifest["profile"]:
             raise ValueError(f"{path}: run must be recorded with --profile")
         metric = summarize_phases(directory / "frames.phases.csv", manifest["start_s"], manifest["duration_s"])
+        if (directory / "frames.cpu.csv").is_file():
+            metric["cpu"] = summarize_cpu(directory / "frames.cpu.csv", manifest["start_s"], manifest["duration_s"])
         if manifest["fast"] and not frame["fast_draws"]:
             raise ValueError(f"{path}: no fast-path execution in measured interval")
         if log["failure_markers"]:

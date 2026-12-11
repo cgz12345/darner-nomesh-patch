@@ -32,6 +32,7 @@ fn main() {
     assert!(!path.exists());
     let start = Instant::now();
     benchmark::record(42, start, Duration::from_millis(20));
+    { let _cpu = benchmark::cpu_zone(benchmark::CpuPhase::Plan); std::thread::sleep(Duration::from_millis(1)); }
     benchmark::fast_draw();
     benchmark::dropped_draw();
     benchmark::record(42, start + Duration::from_millis(20), Duration::from_millis(20));
@@ -45,5 +46,9 @@ fn main() {
     assert!(lines[3].ends_with(",42,1080000,1000,2000,500,1,1"));
     let phases = std::fs::read_to_string(path.with_extension("phases.csv")).unwrap();
     assert!(phases.contains(",10,\"quoted \"\"phase\"\"\",1.250000,2.000000,0.750000"));
+    if std::env::var_os("LARP_BENCH_CPU").is_some_and(|v| v == "1") {
+        let cpu = std::fs::read_to_string(path.with_extension("cpu.csv")).unwrap();
+        assert!(cpu.lines().any(|l| l.contains(",plan_card_order,") && l.ends_with(",1")));
+    } else { assert!(!path.with_extension("cpu.csv").exists()); }
     println!("benchmark capture: PASS");
 }

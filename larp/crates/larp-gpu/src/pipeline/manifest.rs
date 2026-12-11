@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 28] = [
+const RUNTIME_ONLY: [&str; 29] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -65,6 +65,7 @@ const RUNTIME_ONLY: [&str; 28] = [
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
     "LARP_BENCH_CSV",
+    "LARP_BENCH_CPU",
     "LARP_SESSION_WATCH",
     "LARP_STALL_S",
     "LARP_STACKS",
@@ -663,7 +664,7 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1"), ("LARP_AMBIENT_COHERENT_GATHER", "1"), ("LARP_AMBIENT_WORLD_CACHE", "1"), ("LARP_AMBIENT_PROBE_GRID", "48"), ("LARP_AMBIENT_FAST_RESOLVE", "1"), ("LARP_AMBIENT_AO_TAPS", "8")] {
+        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_BENCH_CPU", "1"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1"), ("LARP_AMBIENT_COHERENT_GATHER", "1"), ("LARP_AMBIENT_WORLD_CACHE", "1"), ("LARP_AMBIENT_PROBE_GRID", "48"), ("LARP_AMBIENT_FAST_RESOLVE", "1"), ("LARP_AMBIENT_AO_TAPS", "8")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())

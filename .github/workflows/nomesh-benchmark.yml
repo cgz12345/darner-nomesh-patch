@@ -24,6 +24,9 @@ jobs:
       - run: |
           rustc --edition 2024 --test larp/crates/larp-gpu/src/fgcadence.rs -o /tmp/fgcadence-tests
           /tmp/fgcadence-tests
+      - run: |
+          rustc --edition 2024 -O --test larp/crates/larp-gpu/src/write_ranges.rs -o /tmp/write-ranges-tests
+          /tmp/write-ranges-tests --nocapture
       - run: python tools/test-memory-lifecycle.py
       - run: python tools/bench-nomesh-diff.py --reps 30
       - run: |
@@ -31,3 +34,5 @@ jobs:
           /tmp/benchmark-capture disabled
           d=$(mktemp -d)
           LARP_BENCH_CSV="$d/frames.csv" /tmp/benchmark-capture enabled
+          d=$(mktemp -d)
+          LARP_BENCH_CPU=1 LARP_BENCH_CSV="$d/frames.csv" /tmp/benchmark-capture enabled

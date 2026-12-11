@@ -104,6 +104,14 @@ class BenchTests(unittest.TestCase):
         self.assertEqual(result["reported_frames"], 150)
         self.assertEqual(result["ms_per_frame"]["phaseA"], 4.0)
 
+    def test_cpu_phase_profile(self):
+        path = self.root / "cpu.csv"
+        path.write_text("elapsed_us,phase,total_ns,total_calls\n1000000,plan,5,1\n3000000,plan,10000000,2\n5000000,plan,30000000,4\n7000000,plan,50000000,6\n")
+        result = bench.summarize_cpu(path, 2, 6)
+        self.assertEqual(result["sample_seconds"], 4)
+        self.assertEqual(result["phases"]["plan"]["inclusive_ms_per_second"], 10)
+        self.assertEqual(result["phases"]["plan"]["mean_ms_per_call"], 10)
+
 
 if __name__ == "__main__":
     unittest.main()

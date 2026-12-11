@@ -91,6 +91,7 @@ pub mod hdr;
 pub mod hwinfo;
 pub(crate) mod hudless;
 mod host;
+mod write_ranges;
 pub mod nvapi;
 mod indirect;
 pub mod list;

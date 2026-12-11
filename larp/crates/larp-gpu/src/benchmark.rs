@@ -12,11 +12,64 @@ struct Capture {
     failed: bool,
     phases: Option<BufWriter<std::fs::File>>,
     phases_failed: bool,
+    cpu_path: std::path::PathBuf,
+    cpu: Option<BufWriter<std::fs::File>>,
+    cpu_failed: bool,
 }
 
 static CAPTURE: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
 static FAST: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+const CPU_NAMES: [&str; 7] = ["submission", "plan_card_order", "late_blocked", "copyback_record", "mesh_batch_record", "heap_upload_send", "descriptor_sweep"];
+static CPU_NS: [AtomicU64; CPU_NAMES.len()] = [const { AtomicU64::new(0) }; CPU_NAMES.len()];
+static CPU_CALLS: [AtomicU64; CPU_NAMES.len()] = [const { AtomicU64::new(0) }; CPU_NAMES.len()];
+
+fn cpu_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_BENCH_CPU").is_some_and(|v| v == "1") && std::env::var_os("LARP_BENCH_CSV").is_some())
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CpuPhase { Submission, Plan, Blocked, Copyback, Mesh, Upload, DescriptorSweep }
+
+pub(crate) struct CpuZone {
+    phase: usize,
+    started: Option<Instant>,
+}
+
+pub(crate) fn cpu_zone(phase: CpuPhase) -> CpuZone {
+    CpuZone { phase: phase as usize, started: cpu_enabled().then(Instant::now) }
+}
+
+impl Drop for CpuZone {
+    fn drop(&mut self) {
+        if let Some(start) = self.started {
+            CPU_NS[self.phase].fetch_add(start.elapsed().as_nanos().min(u64::MAX as u128) as u64, Relaxed);
+            CPU_CALLS[self.phase].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+fn cpu_sample(c: &mut Capture, elapsed: u128) {
+    if !cpu_enabled() || c.cpu_failed { return; }
+    let result = (|| -> std::io::Result<()> {
+        if c.cpu.is_none() {
+            let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&c.cpu_path)?);
+            writeln!(file, "elapsed_us,phase,total_ns,total_calls")?;
+            c.cpu = Some(file);
+        }
+        let file = c.cpu.as_mut().unwrap();
+        for (i, name) in CPU_NAMES.iter().enumerate() {
+            writeln!(file, "{elapsed},{name},{},{}", CPU_NS[i].load(Relaxed), CPU_CALLS[i].load(Relaxed))?;
+        }
+        file.flush()
+    })();
+    if let Err(error) = result {
+        c.cpu_failed = true;
+        tracing::warn!(%error, "benchmark CPU phase capture failed");
+    }
+}
+
 
 pub(crate) fn fast_draw() {
     FAST.fetch_add(1, Relaxed);
@@ -40,7 +93,7 @@ fn capture() -> Option<&'static Mutex<Capture>> {
             tracing::warn!(?path, "benchmark CSV header could not be written");
             return None;
         }
-        Some(Mutex::new(Capture { file, phase_path: std::path::PathBuf::from(path).with_extension("phases.csv"), start: Instant::now(), sampled: None, failed: false, phases: None, phases_failed: false }))
+        Some(Mutex::new(Capture { file, phase_path: std::path::PathBuf::from(&path).with_extension("phases.csv"), start: Instant::now(), sampled: None, failed: false, phases: None, phases_failed: false, cpu_path: std::path::PathBuf::from(path).with_extension("cpu.csv"), cpu: None, cpu_failed: false }))
     }).as_ref()
 }
 
@@ -55,6 +108,7 @@ pub(crate) fn record(window: usize, now: Instant, interval: Duration) {
         c.sampled = Some(now);
         crate::host::host_if_initialized().and_then(|h| h.video_memory_groups())
     } else { None };
+    if sample { cpu_sample(&mut c, elapsed); }
     let fast = FAST.load(Relaxed);
     let dropped = DROPPED.load(Relaxed);
     let written = match memory {
