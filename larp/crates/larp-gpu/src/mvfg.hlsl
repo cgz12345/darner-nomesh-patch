@@ -383,6 +383,13 @@ bool near_edge(bool inA_, int2 q, float zP)
     }
     const float dA0 = rzA(int2(float2(p) / scA));
     bool visB = visB0;
+    if (visB)
+    {
+        const int2 rb = clamp(int2(qB / sc), int2(0, 0), int2(rsz) - 1);
+        const float zB = meters(rzB(rb)), zP = meters(v.z);
+        const float err = length(mB(rb) - v.xy);
+        visB = abs(zB - zP) <= max(0.1, 0.08 * zP) && err <= max(3.0, 0.35 * length(v.xy));
+    }
     // the character's outline as a hairline in the sky on both sides on camera turns: one sample lands right beside
     // the character in its frame and carries the soft edge; the other frame has a clean sample: use that one alone
     if (visA && visB && (flags & F_NOFRINGE) == 0u)
@@ -401,9 +408,12 @@ bool near_edge(bool inA_, int2 q, float zP)
     const float fB = saturate(min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y)) / few);
     const float shA = visA ? (1.0 - t) * softA * max(fA, 0.02) : 0.0;
     const float shB = visB ? t * max(fB, 0.02) : 0.0;
-    // neither usable: if only one of the two samples is inside the frame, take that one
-    const float wNone = inA != inB ? (inA ? 1.0 : 0.0) : 1.0 - t;
-    const float wA = (shA + shB) > 0.0 ? shA / (shA + shB) : wNone;
+    if (shA + shB <= 0.0)
+    {
+        outImg[p] = frameB.Load(int3(p, 0));
+        return;
+    }
+    const float wA = shA / (shA + shB);
     float4 o = cA * wA + cB * (1.0 - wA);
     const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
     const float3 dd = abs(a0.rgb - b0.rgb);

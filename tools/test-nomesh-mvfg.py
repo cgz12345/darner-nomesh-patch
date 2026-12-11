@@ -28,6 +28,14 @@ class MotionGridTests(unittest.TestCase):
             self.assertLessEqual(offset % 4 + width, 4)
             offset += width
 
+    def test_invalid_warp_uses_native_pixel(self):
+        source = (ROOT / "mvfg.hlsl").read_text()
+        self.assertIn("if (shA + shB <= 0.0)", source)
+        self.assertIn("outImg[p] = frameB.Load(int3(p, 0));", source)
+        self.assertNotIn("wNone =", source)
+        self.assertIn("abs(zB - zP)", source)
+        self.assertIn("length(mB(rb) - v.xy)", source)
+
     def test_reference_grid_coordinates(self):
         def coord(q, r, v):
             p = min(max(q, 0), r - 1)

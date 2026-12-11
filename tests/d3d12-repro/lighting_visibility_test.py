@@ -35,8 +35,8 @@ class Visibility(unittest.TestCase):
         np.testing.assert_allclose(sample([0.,0.]), fallback)
         root = Path(__file__).resolve().parents[2]
         source = (root / "larp/crates/larp-gpu/src/ambient.rs").read_text(encoding="utf-8")
-        self.assertEqual(source.count("local_probe((float2(at.xy) + 0.5)"), 2)
-        self.assertIn("min(cap_luma(room.rgb, dot(local, LUMA)), local)", source)
+        self.assertEqual(source.count("local_probe((float2(at.xy) + 0.5)"), 1)
+        self.assertIn("stable_miss(cells[CELLS], cells[MEAN_META + 2], level)", source)
         self.assertIn("sky = min(cap_luma(sky, dot(found, LUMA)), found)", source)
 
     def test_zero_strength_preserves_existing_gather(self):
@@ -164,8 +164,8 @@ class Visibility(unittest.TestCase):
         snapshot_depth = history+6
         history_depth = snapshot_depth+320*180
         trace = history_depth+320*180
-        count = trace+80*45+2
-        self.assertEqual(count,181023)
+        count = trace+80*45+3
+        self.assertEqual(count,181024)
         for text in ("RootConstants(num32BitConstants=40, b0)",
                      "const WORDS: usize = 40",
                      "#define HIST_META (SNAP_META + 6)",
@@ -173,11 +173,12 @@ class Visibility(unittest.TestCase):
                      "#define HIST_DEPTH (SNAP_DEPTH + HX * HY)",
                      "#define TRACE (HIST_DEPTH + HX * HY)",
                      "#define MEAN_META (TRACE + TX * TY)",
-                     "2 * 320 * 180 + 80 * 45 + 2",
-                     "hybrid != 0 && history_valid() ? uint2(TX, TY) : uint2(PX, PY)",
+                     "2 * 320 * 180 + 80 * 45 + 3",
+                     "no_ray != 0 || hybrid != 0 ? uint2(TX, TY) : uint2(PX, PY)",
                      "found = blend_trace(found, traced, level * open)",
                      "float compatible = 1.0 - smoothstep(0.03, 0.10, relative_depth)",
-                     "run(&pass.gather, 10, 12, 1)",
+                     "run(&pass.gather, 5, 6, 1)",
+                     "hybrid != 0 && history_valid() && all(grid == uint2(TX, TY))",
                      "run(&h.trace, 10, 6, 1)",
                      "run(&h.snapshot, 40, 23, 1)",
                      "run(&h.link, 40, 23, 1)"):

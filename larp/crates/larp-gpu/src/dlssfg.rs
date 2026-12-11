@@ -1266,6 +1266,17 @@ impl View {
         let row = |i: usize, sign: f64| [0, 1, 2].map(|j| (self.to_world[i][j] * sign) as f32);
         [row(0, 1.0), row(1, 1.0), row(2, -1.0), row(3, 1.0)]
     }
+    fn discontinuity_from(&self, earlier: &View) -> bool {
+        let a = self.axes();
+        let b = earlier.axes();
+        let angle = (self.fov.min(earlier.fov) * 0.35).clamp(0.15, 0.45);
+        let min_dot = angle.cos();
+        let turned = (0..3).any(|i| (0..3).map(|j| a[i][j] * b[i][j]).sum::<f32>() < min_dot);
+        let moved = (0..3).map(|j| (a[3][j] - b[3][j]).powi(2)).sum::<f32>() > 25.0;
+        let zoomed = (self.fov / earlier.fov - 1.0).abs() > 0.15;
+        turned || moved || zoomed
+    }
+
 }
 
 /// A list of ours and its allocator, our fence's value behind its last
@@ -2494,7 +2505,8 @@ pub(crate) fn present(
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let signature = inputs.signature();
     let reset = p.anew || inputs.reset || p.earlier.is_none() || feature.is_none()
-        || p.input_signature != Some(signature);
+        || p.input_signature != Some(signature)
+        || p.earlier.is_some_and(|earlier| view.discontinuity_from(&earlier));
     let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
     let mut made = None;
     // Why the generation failed, if it did.
@@ -2961,8 +2973,9 @@ fn streamline_without_camera() -> bool {
 /// history must start anew: the first frame, or a change between the title's
 /// camera and none.
 fn streamline_camera(previous: Option<Option<View>>, now: Option<View>) -> (Option<StreamlineCamera>, bool) {
-    let anew = previous.map(|earlier| earlier.is_some()) != Some(now.is_some());
-    (now.map(|view| StreamlineCamera { view, earlier: previous.flatten() }), anew)
+    let cut = previous.flatten().zip(now).is_some_and(|(earlier, view)| view.discontinuity_from(&earlier));
+    let anew = previous.map(|earlier| earlier.is_some()) != Some(now.is_some()) || cut;
+    (now.map(|view| StreamlineCamera { view, earlier: if cut { None } else { previous.flatten() } }), anew)
 }
 
 /// The camera part of Streamline's constants: the projection and its
@@ -3228,6 +3241,16 @@ mod streamline_camera_tests {
             aspect: 16.0 / 9.0,
         };
         View::of_dispatch(&camera, [FAR, NEAR], FOV_DEGREES.to_radians(), true).expect("a camera")
+    }
+
+    #[test]
+    fn abrupt_camera_changes_reset_frame_generation_history() {
+        let old = view([0.0, 0.0, 0.0], 0.0);
+        assert!(!view([0.1, 0.0, 0.0], 0.05).discontinuity_from(&old));
+        assert!(view([0.0, 0.0, 0.0], 0.6).discontinuity_from(&old));
+        assert!(view([6.0, 0.0, 0.0], 0.0).discontinuity_from(&old));
+        let (camera, reset) = streamline_camera(Some(Some(old)), Some(view([0.0; 3], 0.8)));
+        assert!(reset && camera.unwrap().earlier.is_none());
     }
 
     fn projection() -> StreamlineProjection {

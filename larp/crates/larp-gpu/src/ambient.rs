@@ -19,7 +19,7 @@
 //! cells, and every point gets the mean of the cells weighted by the share of
 //! its surroundings they cover, as a directional value (first-order harmonics
 //! at 160x90 points, taken between them by depth). Non-RT diffuse uses
-//! 80x45 probes with a depth-validated reprojected ray correction.
+//! 80x45 spatial probes; optional history tracing is experimental.
 //!
 //! What it assumes: what is not on screen sends out what is (with a slow
 //! mean of the last seconds, so that turning into a dark corner is not black
@@ -319,9 +319,9 @@ fn specular() -> Option<Specular> {
         }
         if !crate::rt::on() {
             tracing::info!(
-                "ambient specular fallback: enabled automatically at 0.75,0.12 (fill=1; set LARP_AMBIENT_SPECULAR=0 to disable)"
+                "ambient specular fallback: enabled automatically at 0.75,0.0 (stable depth-free fill=1; set LARP_AMBIENT_SPECULAR=0 to disable)"
             );
-            return Some(Specular { share: 0.75, sky: 0.12 });
+            return Some(Specular { share: 0.75, sky: 0.0 });
         }
         None
     })
@@ -537,7 +537,14 @@ bool history_valid() {
 }
 
 uint2 probe_grid() {
-    return hybrid != 0 && history_valid() ? uint2(TX, TY) : uint2(PX, PY);
+    return no_ray != 0 || hybrid != 0 ? uint2(TX, TY) : uint2(PX, PY);
+}
+
+float3 stable_miss(float4 room, float4 recent, float share) {
+    if (room.a <= 0.0 || recent.a <= 0.0 || !finite3(room.rgb) || !finite3(recent.rgb))
+        return 0.0;
+    float luma = min(dot(max(room.rgb, 0.0), LUMA), dot(max(recent.rgb, 0.0), LUMA));
+    return max(luma, 0.0) * max(share, 0.0);
 }
 
 float3 blend_trace(float3 found, float4 traced, float scale) {
@@ -722,6 +729,7 @@ void mean(uint tid : SV_GroupIndex) {
     if (tid == 0) {
         float4 was = cells[CELLS];
         float3 now = sh_mean[0] / CELLS;
+        cells[MEAN_META + 2] = float4(now, 1.0);
         float4 meta = cells[MEAN_META];
         uint old_lo = asuint(meta.x), old_hi = asuint(meta.y);
         bool same = frame_lo == old_lo && frame_hi == old_hi;
@@ -905,14 +913,12 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    float4 room = cells[CELLS];
-    if (room.a == 0.0) return;
-    float3 local = local_probe((float2(at.xy) + 0.5) / float2(w, h), room.rgb);
-    float3 nearby_room = min(cap_luma(room.rgb, dot(local, LUMA)), local);
-    float3 found = lerp(local, nearby_room, 0.2);
-    found *= level;
-    found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+    float3 found = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
+#ifdef BOUND_SKY
     reflected[at.xy] = mix_specular(found, reflected[at.xy], constant);
+#else
+    reflected[at.xy] = found;
+#endif
 }
 #endif
 
@@ -977,6 +983,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
     float4 traced = 0;
+    bool trace_valid = hybrid != 0 && history_valid() && all(grid == uint2(TX, TY));
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
@@ -987,7 +994,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
-        if (hybrid != 0 && all(grid == uint2(TX, TY))) {
+        if (trace_valid) {
             float relative_depth = abs(z - c.z) / max(c.z, 1e-6);
             float compatible = 1.0 - smoothstep(0.03, 0.10, relative_depth);
             float4 ray = cells[TRACE + q.y * TX + q.x];
@@ -1002,7 +1009,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
     float3 room_light = no_ray != 0 ? min(room, max(found, 0.0)) : room;
     found = lerp(found, room_light, MEAN_SHARE) * level * open;
-    if (hybrid != 0 && all(grid == uint2(TX, TY))) {
+    if (trace_valid) {
         traced /= max(sum, 1e-6);
         found = blend_trace(found, traced, level * open);
     }
@@ -1077,7 +1084,7 @@ const LEAST: usize = 13;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 2) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 3) * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
@@ -1125,7 +1132,7 @@ struct Pass {
     hybrid: Option<HybridPass>,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
-    reflect: ID3D12PipelineState,
+    reflect: Option<ID3D12PipelineState>,
     /// `None`: it did not compile (the others stand all the same).
     bound: Option<ID3D12PipelineState>,
     cells: ID3D12Resource,
@@ -1161,17 +1168,21 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
-    let hybrid = (|| -> windows::core::Result<HybridPass> {
+    let hybrid = if std::env::var_os("LARP_AMBIENT_HISTORY").is_some_and(|v| v == "1") { (|| -> windows::core::Result<HybridPass> {
         Ok(HybridPass {
             snapshot: pipeline("SNAPSHOT", s!("snapshot"))?,
             link: pipeline("LINK_HISTORY", s!("link_history"))?,
             trace: pipeline("TRACE_DIFFUSE", s!("trace_diffuse"))?,
         })
-    })().inspect_err(|e| tracing::warn!(error = %e, "no history-aware diffuse light; keeping the legacy estimate")).ok();
+    })().inspect_err(|e| tracing::warn!(error = %e, "no history-aware diffuse light; keeping the spatial estimate")).ok() } else { None };
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline(if air_room_asked() { "AIR\n#define AIR_ROOM" } else { "AIR" }, s!("clear_air"))?;
-    let reflect = pipeline("REFLECT", s!("reflect_light"))?;
-    let bound = pipeline("BOUND", s!("bound_light"))
+    let reflect = if fill_asked() { None } else { pipeline("REFLECT", s!("reflect_light")).ok() };
+    let bound = if specular().is_some_and(|s| s.sky > 0.0) {
+        pipeline("BOUND\n#define BOUND_SKY", s!("bound_light")).or_else(|_| pipeline("BOUND", s!("bound_light")))
+    } else {
+        pipeline("BOUND", s!("bound_light"))
+    }
         .inspect_err(|e| tracing::warn!(error = %e, "no stand-in for reflections without the scene's depth"))
         .ok();
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
@@ -1541,6 +1552,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
             "a stand-in for reflections without the scene's depth (LARP_AMBIENT_SPECULAR_BOUND=1)"
         );
     });
+    crate::cardzones::own(list, "layer: ambient reflection miss fill");
     list.ambient_used();
     list.keep(&pass.cells);
     list.keep(&pass.points);
@@ -1656,8 +1668,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[LEAST] = least.to_bits();
     words[38] = u32::from(!crate::rt::on());
     let hybrid = pass.hybrid.as_ref().filter(|_| !crate::rt::on());
-    if hybrid.is_some() && matches!(role, Role::Resolve | Role::Radiance) {
-        words[14] = u32::from(role == Role::Resolve && constant == 0.0);
+    if !crate::rt::on() && matches!(role, Role::Resolve | Role::Radiance) {
+        words[14] = u32::from(hybrid.is_some() && role == Role::Resolve && constant == 0.0);
         let camera = if role == Role::Radiance || views.history_depth {
             crate::dlssfg::current_camera()
         } else {
@@ -1666,11 +1678,18 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         camera_words(&mut words, views.depth_size, crate::frame::current(), camera);
         if role == Role::Resolve {
             static CAMERA_SAID: std::sync::Once = std::sync::Once::new();
-            if words[17] != 0 {
+            if words[14] != 0 && words[17] != 0 {
                 CAMERA_SAID.call_once(|| tracing::info!("non-RT diffuse: history-aware screen tracer has a usable viewport record"));
             }
         }
     }
+    if role == Role::Miss && pass.reflect.is_none() { return false; }
+    crate::cardzones::own(list, match role {
+        Role::Resolve => "layer: ambient diffuse",
+        Role::Radiance => "layer: ambient radiance",
+        Role::Air | Role::Alpha => "layer: ambient volume",
+        Role::Miss => "layer: ambient directional reflection",
+    });
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -1706,7 +1725,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 10, 12, 1);
+                    if words[38] != 0 { run(&pass.gather, 5, 6, 1); } else { run(&pass.gather, 10, 12, 1); }
                     if let Some(h) = hybrid.filter(|_| words[17] != 0) {
                         run(&h.trace, 10, 6, 1);
                     }
@@ -1724,8 +1743,8 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 10, 12, 1);
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if words[38] != 0 { run(&pass.gather, 5, 6, 1); } else { run(&pass.gather, 10, 12, 1); }
+                run(pass.reflect.as_ref().unwrap(), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
     }

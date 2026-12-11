@@ -196,7 +196,7 @@ static int compact_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
 static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     constexpr UINT cx = 64, cy = 36, hx = 320, hy = 180, tx = 80, ty = 45;
     constexpr UINT cs = cx * cy, snap = 2*cs+1+25*cs, hist = snap+6, sd = hist+6,
-                   hd = sd+hx*hy, traced = hd+hx*hy, count = traced+tx*ty+2, ready = 160*90*3;
+                   hd = sd+hx*hy, traced = hd+hx*hy, count = traced+tx*ty+3, ready = 160*90*3;
     constexpr UINT64 bytes = UINT64(count)*16, pbytes = UINT64(ready+1)*16;
     auto raw = read("ambient_source.hlsl");
     std::string body(raw.begin(), raw.end());
@@ -241,6 +241,9 @@ void trace_blend_test() {
     cells[TRACE + 9] = float4(limit_probe_light(float3(100,100,100), base, 4, 1), 1);
     cells[TRACE + 10] = float4(limit_probe_light(base, base, 4, 1), 1);
     cells[TRACE + 11] = float4(limit_probe_light(float3(0,0,100), base, 4, 0), 1);
+    cells[TRACE + 12] = float4(stable_miss(float4(4,4,4,1),float4(.1,.1,.1,1),.75),1);
+    cells[TRACE + 13] = float4(stable_miss(float4(1,1,100,1),float4(.1,.1,.1,1),.75),1);
+    cells[TRACE + 14] = float4(stable_miss(float4(4,4,4,1),0,.75),1);
 }
 #endif
 )";
@@ -251,7 +254,7 @@ void trace_blend_test() {
     auto input = make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(bytes+pbytes+16),D3D12_RESOURCE_STATE_GENERIC_READ);
     auto output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(2*bytes+2*pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
     auto mean_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(4*32),D3D12_RESOURCE_STATE_COPY_DEST);
-    auto blend_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(192),D3D12_RESOURCE_STATE_COPY_DEST);
+    auto blend_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(240),D3D12_RESOURCE_STATE_COPY_DEST);
     void* mapped = nullptr;
     check(input->Map(0,nullptr,&mapped),"ambient input");
     std::memset(mapped,0,size_t(bytes+pbytes));
@@ -375,7 +378,7 @@ void trace_blend_test() {
     mean_sample(3);
     dispatch(blend.Get(),1,1);
     transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyBufferRegion(blend_output.Get(),0,cells.Get(),UINT64(traced)*16,192);
+    list->CopyBufferRegion(blend_output.Get(),0,cells.Get(),UINT64(traced)*16,240);
     check(list->Close(),"ambient close");
     ID3D12CommandList* lists[]={list.Get()}; queue->ExecuteCommandLists(1,lists);
     ComPtr<ID3D12Fence> fence; check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"ambient fence");
@@ -401,11 +404,11 @@ void trace_blend_test() {
     const float* stale=data+(bytes+pbytes)/4;
     if (stale[hist*4+2]!=0.f) throw std::runtime_error("ambient stale link");
     const float* full=data+(2*bytes+pbytes)/4;
-    if (full[ready*4]!=1.f || full[ready*4+1]!=160.f || full[ready*4+2]!=90.f)
-        throw std::runtime_error("ambient invalid history must restore full grid");
-    for (UINT i=0;i<ready;++i)
+    if (full[ready*4]!=1.f || full[ready*4+1]!=80.f || full[ready*4+2]!=45.f)
+        throw std::runtime_error("ambient invalid history must retain spatial grid");
+    for (UINT i=0;i<tx*ty*3;++i)
         if (!std::isfinite(full[4*i+3]) || full[4*i+3]<=0.f)
-            throw std::runtime_error("ambient dense gather has missing probes");
+            throw std::runtime_error("ambient spatial gather has missing probes");
     for (UINT i=0;i<tx*ty*4;++i)
         if (stale[traced*4+i]!=0.f) throw std::runtime_error("ambient stale trace");
     output->Unmap(0,nullptr);
@@ -448,6 +451,9 @@ void trace_blend_test() {
     }
     if (std::abs(mixed[46]-base_luma*4.f/weights[2])>1e-4f)
         throw std::runtime_error("DXR diffuse band changed");
+    for (UINT c=0;c<3;++c)
+        if (std::abs(mixed[48+c]-.075f)>1e-5f || std::abs(mixed[52+c]-.075f)>1e-5f || mixed[56+c]!=0.f)
+            throw std::runtime_error("stable reflection must reject earlier bright/blue room and missing history");
     blend_output->Unmap(0,nullptr);
     check(light_readback->Map(0,nullptr,&mapped),"ambient light readback");
     for (UINT y=0;y<36;++y) for (UINT x=0;x<64;++x) {

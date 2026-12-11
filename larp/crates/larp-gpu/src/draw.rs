@@ -4772,6 +4772,10 @@ impl State {
             Role::Miss => MISS_LIGHT,
         };
         let Some((of, image)) = entry(ResourceType::Uav, at) else {
+            if role == Role::Miss {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| tracing::warn!(pipeline = %p.name, "ambient reflection miss output UAV was not found; original sky may remain"));
+            }
             return false;
         };
         if role == Role::Miss && crate::ambient::fill_asked() {
@@ -4786,25 +4790,35 @@ impl State {
         }
         let depth = match role {
             Role::Resolve => {
-                let usual = (!stencil_at(DEPTH)).then(|| entry(ResourceType::Srv, DEPTH)).flatten();
+                let appropriate = |d: &D3D12_RESOURCE_DESC| (depth_like(d) || d.Format == DXGI_FORMAT_R32_FLOAT)
+                    && (d.Width, d.Height) == (of.Width, of.Height)
+                    && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1
+                    && d.DepthOrArraySize == 1;
+                let usual = (!stencil_at(DEPTH)).then(|| entry(ResourceType::Srv, DEPTH)).flatten()
+                    .filter(|(d, _)| appropriate(d));
                 usual.or_else(|| {
                     t.used
                         .iter()
                         .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
                         .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
                         .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
-                        .find(|(d, _)| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height))
+                        .find(|(d, _)| appropriate(d))
                 })
             }
             Role::Miss => {
-                let usual = (!stencil_at(MISS_DEPTH)).then(|| entry(ResourceType::Srv, MISS_DEPTH)).flatten();
+                let appropriate = |d: &D3D12_RESOURCE_DESC| (depth_like(d) || d.Format == DXGI_FORMAT_R32_FLOAT)
+                    && (d.Width, d.Height) == (of.Width.saturating_mul(2), of.Height.saturating_mul(2))
+                    && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.SampleDesc.Count == 1
+                    && d.DepthOrArraySize == 1;
+                let usual = (!stencil_at(MISS_DEPTH)).then(|| entry(ResourceType::Srv, MISS_DEPTH)).flatten()
+                    .filter(|(d, _)| appropriate(d));
                 let found = usual.or_else(|| {
                     t.used
                         .iter()
                         .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
                         .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
                         .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
-                        .find(|(d, _)| depth_like(d) && (d.Width, d.Height) == (of.Width * 2, of.Height * 2))
+                        .find(|(d, _)| appropriate(d))
                 });
                 if found.is_none() {
                     return crate::ambient::without_depth(list, &Views {
