@@ -178,6 +178,14 @@ pub fn mesh_position_guard_enabled() -> bool {
 }
 
 pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    unpack_vertex_shader_mode(emu, ps_dxil, false)
+}
+
+pub fn unpack_vertex_shader_indexed(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    unpack_vertex_shader_mode(emu, ps_dxil, true)
+}
+
+fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: bool) -> Result<Vec<u8>, ShaderError> {
     if emu.max_vertices == 0 || emu.max_primitives == 0 {
         return Err(ShaderError::Unsupported {
             offset: 0,
@@ -186,6 +194,9 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
     }
 
     let plan = build_output_plan(emu, ps_dxil)?;
+    if indexed && (mesh_position_guard_enabled() || !indexed_unpack_plan(&plan)) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "indexed unpack requires vertex-only raster outputs without position guard" });
+    }
 
     let mut s = Shader::new(false);
     s.inputs = vec![SigElement {
@@ -223,56 +234,69 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         )
     };
 
-    let k3 = s.m.i32(3);
-    let tri = s.m.bin(e, Bin::UDiv, vid, k3);
-    let corner = s.m.bin(e, Bin::URem, vid, k3);
-    let (group_idx, prim_idx) = if emu.max_primitives == 1 {
-        (tri, s.m.i32(0))
-    } else {
-        let mp = s.m.i32(emu.max_primitives);
-        (
-            s.m.bin(e, Bin::UDiv, tri, mp),
-            s.m.bin(e, Bin::URem, tri, mp),
-        )
-    };
-
-    let group_stride = s.m.i32(emu.group_bytes());
-    let group_base = s.m.bin(e, Bin::Mul, group_idx, group_stride);
-    let k2 = s.m.i32(2);
-    let prim_byte = s.m.bin(e, Bin::Shl, prim_idx, k2);
-    let idx_off = s.m.bin(e, Bin::Add, group_base, prim_byte);
-
     let int_ret = s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
-    let idx_load = {
-        let mask1 = s.m.i8(1);
-        let align4 = s.m.i32(4);
-        s.op(
-            e,
-            "rawBufferLoad.i32",
-            Attr::ReadOnly,
-            int_ret,
-            139,
-            &[buf, idx_off, undef_i32, mask1, align4],
-        )
-    };
-    let packed = s.m.extract(e, idx_load, 0);
     let zero_i = s.m.i32(0);
-    let mut culled = s.m.cmp(e, pred::SLT, packed, zero_i);
-    let mask = s.m.i32(0x1ff);
-    let max_vertices = s.m.i32(emu.max_vertices);
-    let guard_pos = mesh_position_guard_enabled()
+    let (group_base, prim_idx, corner, packed, culled, indices, indexed_vertex) = if indexed {
+        let one = s.m.i32(1);
+        let adjusted = s.m.bin(e, Bin::Sub, vid, one);
+        let mv = s.m.i32(emu.max_vertices);
+        let group = s.m.bin(e, Bin::UDiv, adjusted, mv);
+        let local = s.m.bin(e, Bin::URem, adjusted, mv);
+        let stride = s.m.i32(emu.group_bytes());
+        let base = s.m.bin(e, Bin::Mul, group, stride);
+        let culled = s.m.cmp(e, pred::EQ, vid, zero_i);
+        (base, zero_i, zero_i, zero_i, culled, Vec::new(), Some(local))
+    } else {
+        let k3 = s.m.i32(3);
+        let tri = s.m.bin(e, Bin::UDiv, vid, k3);
+        let corner = s.m.bin(e, Bin::URem, vid, k3);
+        let (group_idx, prim_idx) = if emu.max_primitives == 1 {
+            (tri, s.m.i32(0))
+        } else {
+            let mp = s.m.i32(emu.max_primitives);
+            (
+                s.m.bin(e, Bin::UDiv, tri, mp),
+                s.m.bin(e, Bin::URem, tri, mp),
+            )
+        };
+
+        let group_stride = s.m.i32(emu.group_bytes());
+        let group_base = s.m.bin(e, Bin::Mul, group_idx, group_stride);
+        let k2 = s.m.i32(2);
+        let prim_byte = s.m.bin(e, Bin::Shl, prim_idx, k2);
+        let idx_off = s.m.bin(e, Bin::Add, group_base, prim_byte);
+
+        let idx_load = {
+            let mask1 = s.m.i8(1);
+            let align4 = s.m.i32(4);
+            s.op(
+                e,
+                "rawBufferLoad.i32",
+                Attr::ReadOnly,
+                int_ret,
+                139,
+                &[buf, idx_off, undef_i32, mask1, align4],
+            )
+        };
+        let packed = s.m.extract(e, idx_load, 0);
+        let mut culled = s.m.cmp(e, pred::SLT, packed, zero_i);
+        let mask = s.m.i32(0x1ff);
+        let max_vertices = s.m.i32(emu.max_vertices);
+        let mut indices = Vec::with_capacity(3);
+        for k in 0..3 {
+            let shift = s.m.i32(k * 10);
+            let bits = s.m.bin(e, Bin::LShr, packed, shift);
+            let idx = s.m.bin(e, Bin::And, bits, mask);
+            let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
+            culled = s.m.bin(e, Bin::Or, culled, past);
+            indices.push(idx);
+        }
+
+        (group_base, prim_idx, corner, packed, culled, indices, None)
+    };
+    let guard_pos = (!indexed && mesh_position_guard_enabled())
         .then(|| emu.vertex_outputs.iter().find(|o| o.kind == 3 && o.cols == 4))
         .flatten();
-    let mut indices = Vec::with_capacity(3);
-    for k in 0..3 {
-        let shift = s.m.i32(k * 10);
-        let bits = s.m.bin(e, Bin::LShr, packed, shift);
-        let idx = s.m.bin(e, Bin::And, bits, mask);
-        let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
-        culled = s.m.bin(e, Bin::Or, culled, past);
-        indices.push(idx);
-    }
-
     let guard_bb = guard_pos.map(|_| s.m.new_block());
     let cull_bb = s.m.new_block();
     let draw_bb = s.m.new_block();
@@ -345,12 +369,15 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         .any(|o| matches!(o.src, OutputSource::Prim { .. }));
 
     let v_base = if needs_vert {
-        let k10 = s.m.i32(10);
-        let shift = s.m.bin(draw_bb, Bin::Mul, corner, k10);
-        let shifted = s.m.bin(draw_bb, Bin::LShr, packed, shift);
-        // 9-bit vertex index per 10-bit corner field; bits 9, 19, 29 are console edge flags.
-        let mask = s.m.i32(0x1FF);
-        let v_idx = s.m.bin(draw_bb, Bin::And, shifted, mask);
+        let v_idx = if let Some(local) = indexed_vertex {
+            local
+        } else {
+            let k10 = s.m.i32(10);
+            let shift = s.m.bin(draw_bb, Bin::Mul, corner, k10);
+            let shifted = s.m.bin(draw_bb, Bin::LShr, packed, shift);
+            let mask = s.m.i32(0x1FF);
+            s.m.bin(draw_bb, Bin::And, shifted, mask)
+        };
         let v_stride = s.m.i32(emu.vertex_stride_bytes());
         let v_rel = s.m.bin(draw_bb, Bin::Mul, v_idx, v_stride);
         let v_off_base = s.m.i32(emu.vertex_offset_bytes());
@@ -449,6 +476,11 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
     }
     s.m.terminate(draw_bb, Term::Ret);
     Ok(s.finish())
+}
+
+fn indexed_unpack_plan(plan: &[UnpackOutput]) -> bool {
+    plan.iter().all(|o| matches!(o.sig.kind, 0 | 3)
+        && matches!(o.src, OutputSource::Vertex { .. } | OutputSource::Zero))
 }
 
 pub(super) fn vertex_plan(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<UnpackOutput>, ShaderError> {
@@ -881,6 +913,25 @@ mod tests {
         }
         assert_eq!(selected[9], None);
         assert_eq!(selected[10], None);
+    }
+
+    #[test]
+    fn indexed_plan_rejects_primitive_and_corner_dependencies() {
+        let emu = sample_emu();
+        let plan = build_output_plan(&emu, None).unwrap();
+        assert!(indexed_unpack_plan(&plan));
+        for src in [
+            OutputSource::Prim { dword_offset: 0, avail_cols: 1 },
+            OutputSource::Corner { k: 0, dword_offset: 0, avail_cols: 1 },
+            OutputSource::Weights,
+        ] {
+            let out = UnpackOutput { sig: plan[0].sig.clone(), src };
+            assert!(!indexed_unpack_plan(&[out]));
+        }
+        if !mesh_position_guard_enabled() {
+            let dxil = unpack_vertex_shader_indexed(&emu, None).unwrap();
+            assert!(Container::parse(&dxil).is_ok());
+        }
     }
 
     #[test]

@@ -595,6 +595,7 @@ pub(crate) struct EmulatedMeshPipeline {
     /// Root parameter index of `t0, space 3` (raw SRV output buffer) on `HostPipeline::root`.
     pub(crate) gfx_srv_param: u32,
     pub(crate) fast: Option<FastMeshPipeline>,
+    pub(crate) indexed_pso: Option<ID3D12PipelineState>,
 }
 
 pub(crate) struct HostPipeline {
@@ -1078,6 +1079,27 @@ impl HostPipeline {
                 }
             };
             crate::host::name(&gfx_pso, || format!("mesh-emu-gfx {shaders:?}"));
+            let indexed_pso = (|| -> Option<ID3D12PipelineState> {
+                if !crate::mesh_emu::indexed_unpack_enabled(host) || quad_stage.is_some() {
+                    return None;
+                }
+                let mut vs = larp_shader::emit::unpack_vertex_shader_indexed(&emu_meta, ps_dxil).ok()?;
+                let mut validator = larp_shader::emit::validator::Validator::load(
+                    larp_shader::emit::validator::Validator::default_path().as_deref()).ok()?;
+                validator.validate(&mut vs).ok()?;
+                gfx_desc.VS = D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: vs.as_ptr().cast(),
+                    BytecodeLength: vs.len(),
+                };
+                let name = super::blobs::name("mesh-emu-indexed-gfx", &gfx_root_blob, &[&vs, ps_dxil.unwrap_or(&[])], &state);
+                let pso = super::blobs::pipeline(&name, "mesh-emu-indexed-gfx", |cached| unsafe {
+                    host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
+                });
+                gfx_desc.VS = vs_code;
+                let pso = pso.ok()?;
+                tracing::info!(shader = %ms_shader.hash, "mesh indexed unpack accepted");
+                Some(pso)
+            })();
             let fast = (|| -> Option<FastMeshPipeline> {
                 if !crate::mesh_emu::fast_enabled(host)
                     || ms_translated.replaced || ms_translated.stores
@@ -1225,6 +1247,7 @@ impl HostPipeline {
                     cs_map_param,
                     gfx_srv_param,
                     fast,
+                    indexed_pso,
                 }),
             });
         }

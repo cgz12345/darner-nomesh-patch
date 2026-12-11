@@ -6038,6 +6038,9 @@ impl State {
                 list.keep(&emu.cs_root);
                 list.keep(&p.pso);
                 list.keep(&p.root);
+                if let Some(indexed_pso) = &emu.indexed_pso {
+                    list.keep(indexed_pso);
+                }
             }
             if total <= cap {
                 let slot = bufs.next_slot();
@@ -6057,6 +6060,8 @@ impl State {
                     cs_map_param: emu.cs_map_param,
                     cs_binding,
                     gfx_pso: p.pso.clone(),
+                    indexed_pso: emu.indexed_pso.clone(),
+                    max_vertices: emu.info.max_vertices,
                     gfx_root: p.root.clone(),
                     gfx_srv_param: emu.gfx_srv_param,
                     gfx_bindings,
@@ -6084,6 +6089,8 @@ impl State {
                         cs_map_param: emu.cs_map_param,
                         cs_binding: cs_binding.clone(),
                         gfx_pso: p.pso.clone(),
+                        indexed_pso: emu.indexed_pso.clone(),
+                        max_vertices: emu.info.max_vertices,
                         gfx_root: p.root.clone(),
                         gfx_srv_param: emu.gfx_srv_param,
                         gfx_bindings: gfx_bindings.clone(),
@@ -6488,6 +6495,9 @@ impl State {
                 list.keep(&emu.cs_root);
                 list.keep(&p.pso);
                 list.keep(&p.root);
+                if let Some(indexed_pso) = &emu.indexed_pso {
+                    list.keep(indexed_pso);
+                }
             }
             let slot = bufs.next_slot();
             list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
@@ -6506,6 +6516,8 @@ impl State {
                 cs_map_param: emu.cs_map_param,
                 cs_binding,
                 gfx_pso: p.pso.clone(),
+                indexed_pso: emu.indexed_pso.clone(),
+                max_vertices: emu.info.max_vertices,
                 gfx_root: p.root.clone(),
                 gfx_srv_param: emu.gfx_srv_param,
                 gfx_bindings,

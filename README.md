@@ -124,6 +124,7 @@ The full package contains the dedicated `dittosr/` runtime, separate from AMD's 
 
 | Switch | Purpose |
 | --- | --- |
+| `LARP_MESH_EMU_INDEXED=1` | Experimental full mesh emulation with ordered shared-vertex hardware indexing (Windows non-AMD, batched compatible shaders only). |
 | `LARP_MESH_FAST=1` | Optional index-only/recomputed-vertex path for validated compatible Windows non-AMD shaders. |
 | `LARP_MESH_ROOT_DELTA=1` | Optional per-root argument update optimization. |
 | `LARP_FOCUS_MASK_CLEAR=1` | Diagnostic for the green focus overlay, not a full rendering fix. |
@@ -233,6 +234,7 @@ cargo build --locked --release -p larp
 | `LARP_MESH_EMU_BATCH` | `1` | Enable 3-phase batched mesh emulation (`1` / `0`) |
 | `LARP_STREAM_PAUSE_RECOVER` | `0` | Development-only experiment: recover a paused streaming budget from new VRAM headroom with unchanged pool use. No overcommit; does not help when headroom remains zero. |
 | `LARP_CLOSE_TRACE` | `0` | Development-only bounded CPU trace (last 32 events per list); printed on command-list Close failure. Also enabled by DRED, works without the debug layer. |
+| `LARP_MESH_EMU_INDEXED` | `0` | Experimental ordered shared-vertex index stream; keeps the full mesh compute shader, preserves triangle order, and falls back for incompatible shaders or insufficient scratch capacity. Windows non-AMD, batching required. |
 | `LARP_MESH_EMU_COMPACT` | `0` | Opt-in GPU stream compaction → `DrawIndexedInstanced` (`1`); eligible single draws also work when batching is off |
 | `LARP_MESH_ROOT_DELTA` | `0` | Experimental per-root argument updates for batched meshes. Enable for controlled A/B testing; off preserves all-or-nothing rebinding. |
 | `LARP_FOCUS_MASK_CLEAR` | `0` | Experimental focus corruption diagnostic: zeroes discarded 1920x1080 RGBA8/RG8 masks before shader reads. It does not reconstruct focus highlights. |
