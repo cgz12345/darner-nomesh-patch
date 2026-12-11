@@ -61,7 +61,8 @@ Provenance for the exact backports and regression scope: [crash fixes](https://g
 
 ## Eighth integration checkpoint
 
-- Native Windows CI passed shader and diagnostic GPU test compilation and reported a missing DXC path module in the app build script. Restore the module declaration and its rebuild tracking. All eight path-resolution tests passed.
+- Native Windows CI passed shader and diagnostic GPU test compilation and reported a missing DXC path module in the app build script. Restore the module declaration and its rebuild tracking. All eight path-resolution tests passed; the application build script completed using real DXC.
+- Restored the independent layout and DirectStorage EOF regression tests. The portable test harness runs 17 production resource-layout, copy-bracket, lifetime, descriptor and XeSS-policy tests; all passed. The additional HLE test type-checks for Windows.
 
 ## Work remaining
 

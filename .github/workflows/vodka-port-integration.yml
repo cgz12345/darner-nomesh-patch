@@ -5,6 +5,7 @@ on:
     paths:
       - 'vodka-port/**'
       - 'tools/prepare-vodka-port.py'
+      - 'tools/test-vodka-crash.py'
       - 'larp/**'
       - 'patches/**'
       - '.github/workflows/vodka-port-integration.yml'
@@ -31,6 +32,8 @@ jobs:
           git -C vodka-base checkout --detach FETCH_HEAD
       - name: Materialize exact migration and audit
         run: python tools/prepare-vodka-port.py --vodka vodka-base --out vodka-integration --ledger migration.json
+      - name: Run portable crash regression tests
+        run: python tools/test-vodka-crash.py vodka-integration
       - uses: actions/upload-artifact@v4
         with:
           name: migration-ledger

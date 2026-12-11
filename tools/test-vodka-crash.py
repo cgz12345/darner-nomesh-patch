@@ -1,0 +1,53 @@
+import argparse
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("source", type=Path)
+root = parser.parse_args().source.resolve() / "crates/larp-gpu/src"
+
+def source(file):
+    return (root / file).read_text(encoding="utf-8-sig")
+
+def extract(file, name, kind="fn"):
+    code = source(file)
+    pattern = r"(?m)^([ \t]*(?:#\[[^\n]+\]\n[ \t]*)*)(?:pub(?:\(crate\))? )?(?:unsafe )?" + kind + r" " + name + r"\b"
+    match = re.search(pattern, code)
+    if not match:
+        raise ValueError(name)
+    start = match.start()
+    if kind in ("const", "static"):
+        level = 0
+        for token in re.finditer(r'"(?:\\.|[^"\\])*"|[(){}\[\];]', code[match.end():]):
+            value = token.group()
+            if value in ("(", "{", "["):
+                level += 1
+            elif value in (")", "}", "]"):
+                level -= 1
+            elif value == ";" and level == 0:
+                return code[start:match.end() + token.end()]
+        raise ValueError(f"unterminated {kind} {name}")
+    pos = code.index("{", match.end()) + 1
+    level = 1
+    while level:
+        level += (code[pos] == "{") - (code[pos] == "}")
+        pos += 1
+    return code[start:pos]
+
+
+parts = ["#![allow(dead_code)]", "use std::sync::Mutex;"]
+barrier_names = ("ACCESS_COPY_SOURCE", "ACCESS_COPY_DEST", "ACCESS_SHADER_RESOURCE", "LAYOUT_COMMON", "LAYOUT_COPY_SOURCE", "LAYOUT_COPY_DEST", "LAYOUT_UNORDERED_ACCESS", "ALL_SUBRESOURCES", "WHOLE")
+parts.extend(["mod barriers {", *(extract("barriers.rs", name, "const") for name in barrier_names), *(extract("barriers.rs", name) for name in ["holds", "subresource_in_range", "resolve_subresource_layout"]), "}"])
+parts.extend([extract("resource.rs", "Layouts", "struct"), extract("resource.rs", "Layouts", "impl"), extract("resource.rs", "layout_tests", "mod")])
+parts.extend([extract("host.rs", "twin_copy_indices"), extract("host.rs", "twin_copy_indices_tests", "mod")])
+parts.extend([extract("descriptor/host.rs", "word_mask"), extract("descriptor/host.rs", "DynamicSlots", "struct"), extract("descriptor/host.rs", "DynamicSlots", "impl"), extract("descriptor/host.rs", "free_run_tests", "mod")])
+parts.extend(["type This = *const std::ffi::c_void;", extract("list.rs", "Barrier", "struct"), extract("list.rs", "LegacyBarrierHost", "enum"), extract("list.rs", "resolve_legacy_barrier"), extract("list.rs", "legacy_barrier_tests", "mod"), extract("list.rs", "CopyBracket", "enum"), extract("list.rs", "copy_bracket"), extract("list.rs", "copy_bracket_tests", "mod")])
+parts.extend(["mod xess_policy {", source("xess/policy.rs"), "}"])
+with tempfile.TemporaryDirectory(prefix="vodka-crash-") as tmp:
+    harness = Path(tmp) / "tests.rs"
+    binary = Path(tmp) / "tests"
+    harness.write_text("\n".join(parts), encoding="utf-8")
+    subprocess.run(["rustc", "--edition=2024", "--test", str(harness), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
