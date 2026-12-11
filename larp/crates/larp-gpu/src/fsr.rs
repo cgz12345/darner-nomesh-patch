@@ -37,7 +37,7 @@ use crate::ffx::{self, Header};
 use crate::object::This;
 
 mod history;
-use history::History;
+use history::{History, valid_dispatch};
 
 /// `ffxCreateContextDescUpscale`.
 #[repr(C)]
@@ -188,6 +188,8 @@ struct Runtime {
     /// One caller at a time (`crate::ffx::Api`).
     context: Mutex<ffx::Context>,
     history: Mutex<History>,
+    max_render: [u32; 2],
+    max_upscale: [u32; 2],
 }
 
 // SAFETY: the runtime's handle, used under its lock.
@@ -332,7 +334,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context), history: Mutex::new(History::default()) })) }, ffx::OK)
+    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context), history: Mutex::new(History::default()), max_render: title.max_render, max_upscale: title.max_upscale })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -408,10 +410,26 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
     let Some(runtime) = ctx.runtime.clone() else {
+        crate::dlssfg::missing(title_list);
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
+    let Some(api) = ffx::api(runtime.library) else {
+        runtime.history.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+        crate::dlssfg::missing(title_list);
+        SKIPPED.fetch_add(1, Relaxed);
+        return ffx::ERROR;
+    };
+    if !valid_dispatch(title.render, title.upscale, runtime.max_render, runtime.max_upscale, title.jitter, title.vectors_scale) {
+        runtime.history.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
+        crate::dlssfg::missing(title_list);
+        SKIPPED.fetch_add(1, Relaxed);
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!(render = ?title.render, upscale = ?title.upscale, "upscaler: rejected invalid dimensions or non-finite motion parameters");
+        }
+        return ffx::ERROR;
+    }
     let mut code = ffx::ERROR;
     let mut ran = false;
     let mut temporal_reset = title.reset != 0;

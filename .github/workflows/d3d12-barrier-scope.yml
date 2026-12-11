@@ -241,6 +241,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib scoped_rules_invalidation_preserves_unaffected_cache_entries
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib fatal_cached_pipeline_errors_do_not_recompile_or_replace_the_blob
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'pipeline::manifest::tests'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:LARP_D3D12_DEBUG = '1'

@@ -2046,6 +2046,8 @@ fn worker_count() -> (usize, usize) {
     if asked.is_none() && crate::host::host().is_some_and(|h| h.is_amd()) {
         workers = workers.min(8);
         while_held = while_held.min(8);
+    } else if asked.is_none() && larp_shader::emit::host_nvidia() && larp_shader::emit::mesh_emulation() {
+        workers = workers.min(8);
     }
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)

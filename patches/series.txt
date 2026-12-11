@@ -26,3 +26,4 @@ larp-nomesh-cross-vendor-mesh-experiments.patch
 larp-nomesh-prestream-pressure-fg-lifetime.patch
 larp-nomesh-memory-lifecycle.patch
 larp-nomesh-wave64-only.patch
+larp-nomesh-runtime-stability-lighting.patch

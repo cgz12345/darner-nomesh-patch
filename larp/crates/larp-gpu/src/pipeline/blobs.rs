@@ -686,6 +686,10 @@ pub(crate) fn pipeline(
     pipeline_in(store(), name, kind, create, cached_blob)
 }
 
+fn fatal_cached_pipeline_error(code: windows::core::HRESULT) -> bool {
+    matches!(code.0 as u32, 0x887A0005 | 0x887A0006 | 0x887A0007 | 0x887A0020 | 0x8007000E | 0x80004004)
+}
+
 fn pipeline_in<T>(
     store: Option<&Store>,
     name: &str,
@@ -723,6 +727,7 @@ fn pipeline_in<T>(
                     });
                     return Ok(pso);
                 }
+                Err(e) if fatal_cached_pipeline_error(e.code()) => return Err(e),
                 Err(e) => {
                     let first = {
                         let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());

@@ -519,3 +519,26 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+#[test]
+fn fatal_cached_pipeline_errors_do_not_recompile_or_replace_the_blob() {
+    let scratch = Scratch::new();
+    let store = Store::new(&scratch.0, Scope::NativeWindows(None), CAP);
+    let driver = Driver::default();
+    driver.request(&store, BLOB_A, false);
+    driver.assert_calls(&[Call::Compiled]);
+    for code in [0x887A0005u32, 0x887A0006, 0x887A0007, 0x887A0020, 0x8007000E, 0x80004004] {
+        let error = windows::core::HRESULT(code as i32);
+        let result = pipeline_in::<Arc<[u8]>>(
+            Some(&store), PSO, "graphics",
+            |cached| {
+                assert_eq!(cached, Some(BLOB_A));
+                Err(error.into())
+            },
+            |_| panic!("failed pipelines must not replace the cache"),
+        );
+        assert_eq!(result.unwrap_err().code(), error);
+    }
+    driver.request(&store, BLOB_A, false);
+    driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+}

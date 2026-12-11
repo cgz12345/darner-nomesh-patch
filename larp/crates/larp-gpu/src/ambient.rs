@@ -467,18 +467,38 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #endif
 static const float MEAN_SHARE = HOLD > 0.0 ? HOLD : 0.2;
 
+bool finite1(float v) { return (asuint(v) & 0x7f800000u) != 0x7f800000u; }
+bool finite3(float3 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
+bool finite4(float4 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
+
+float3 smooth_probe(float2 uv, float3 fallback) {
+    if (!(points[POINTS_READY].x > 0.0)) return fallback;
+    uint2 grid = ready_grid();
+    float2 p = uv * float2(grid) - 0.5;
+    int2 lo = int2(floor(p));
+    float2 f = frac(p);
+    float3 value = 0.0;
+    [unroll] for (uint k = 0; k < 4; ++k) {
+        int2 offset = int2(k & 1, k >> 1);
+        int2 q = clamp(lo + offset, int2(0, 0), int2(grid) - 1);
+        uint i = (uint(q.y) * grid.x + uint(q.x)) * 3;
+        float3 probe = float3(points[i].w, points[i + 1].w, points[i + 2].w);
+        if (!finite3(probe)) probe = fallback;
+        float weight = (offset.x != 0 ? f.x : 1.0 - f.x) * (offset.y != 0 ? f.y : 1.0 - f.y);
+        value += max(probe, 0.0) * weight;
+    }
+    return value;
+}
+
 // The point seen at a texel, in metres from the eye (x right, y up, z away).
 float3 seen(int2 p, float2 size) {
     float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+    if (!finite1(d) || d < 0.0 || d > 1.0) d = 0.0;
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
 
-
-bool finite1(float v) { return (asuint(v) & 0x7f800000u) != 0x7f800000u; }
-bool finite3(float3 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
-bool finite4(float4 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
 
 float camera_z(float d, float n, float f) {
     return min(n * f / max(n + saturate(d) * (f - n), 1e-6), 1000.0);
@@ -781,13 +801,7 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h || at.z >= d) return;
     float4 room = cells[CELLS];
     if (room.a == 0.0) return;
-    uint2 grid = ready_grid();
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(grid)), grid - 1);
-    uint at0 = (q.y * grid.x + q.x) * 3;
-    float3 seen_there = room.rgb;
-    if (points[POINTS_READY].x > 0.0) {
-        seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    }
+    float3 seen_there = smooth_probe((float2(at.xy) + 0.5) / float2(w, h), room.rgb);
     float far = float(at.z) / float(d);
 #ifdef AIR_ROOM
     float seen_luma = max(dot(seen_there, LUMA), 0.0);
@@ -875,14 +889,7 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     float4 room = cells[CELLS];
     if (room.a == 0.0) return;
-    float3 found = room.rgb;
-    if (points[POINTS_READY].x > 0.0) {
-        uint2 grid = ready_grid();
-        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(grid)), grid - 1);
-        uint at0 = (q.y * grid.x + q.x) * 3;
-        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-        found = lerp(seen_there, found, 0.2);
-    }
+    float3 found = lerp(smooth_probe((float2(at.xy) + 0.5) / float2(w, h), room.rgb), room.rgb, 0.2);
     found *= level;
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];

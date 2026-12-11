@@ -10,6 +10,35 @@ spec.loader.exec_module(v)
 
 
 class Visibility(unittest.TestCase):
+    def test_depthless_probe_fallback_is_continuous_and_finite(self):
+        probes = np.array([[[1., .5, 0.], [0., .5, 1.]], [[1., .5, 0.], [0., .5, 1.]]])
+        fallback = np.array([.25, .25, .25])
+
+        def sample(uv):
+            p = np.asarray(uv) * np.array(probes.shape[1::-1]) - .5
+            lo = np.floor(p).astype(int)
+            f = p - lo
+            value = np.zeros(3)
+            for dx, dy in ((0, 0), (1, 0), (0, 1), (1, 1)):
+                x, y = np.clip(lo + [dx, dy], 0, np.array(probes.shape[1::-1]) - 1)
+                probe = probes[y, x]
+                if not np.isfinite(probe).all():
+                    probe = fallback
+                weight = (f[0] if dx else 1-f[0]) * (f[1] if dy else 1-f[1])
+                value += np.maximum(probe, 0) * weight
+            return value
+
+        np.testing.assert_allclose(sample([0., .5]), probes[0, 0])
+        np.testing.assert_allclose(sample([1., .5]), probes[0, 1])
+        np.testing.assert_allclose(sample([.5, .5]), [.5, .5, .5])
+        self.assertLess(np.max(np.abs(sample([.4999, .5]) - sample([.5001, .5]))), .001)
+        probes[0, 0, 0] = np.nan
+        np.testing.assert_allclose(sample([0., 0.]), fallback)
+        self.assertTrue(np.isfinite(sample([.5, .5])).all())
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "larp/crates/larp-gpu/src/ambient.rs").read_text(encoding="utf-8")
+        self.assertEqual(source.count("smooth_probe((float2(at.xy) + 0.5)"), 2)
+
     def test_zero_strength_preserves_existing_gather(self):
         data = v.physics.primary("hidden", 0, (32, 18))
         g = (16, 9, 20, 12)

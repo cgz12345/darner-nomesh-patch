@@ -1,3 +1,14 @@
+pub(super) fn valid_dispatch(
+    render: [u32; 2], upscale: [u32; 2], max_render: [u32; 2], max_upscale: [u32; 2],
+    jitter: [f32; 2], scale: [f32; 2],
+) -> bool {
+    let fits = |size: [u32; 2], limit: [u32; 2]| {
+        !size.contains(&0) && size.into_iter().zip(limit).all(|(n, max)| n <= max)
+    };
+    fits(render, max_render) && (upscale == [0, 0] || fits(upscale, max_upscale))
+        && jitter.into_iter().chain(scale).all(f32::is_finite)
+}
+
 #[derive(Default)]
 pub(super) struct History {
     last: Option<([u32; 2], [u32; 2], u64)>,
@@ -24,7 +35,22 @@ impl History {
 
 #[cfg(test)]
 mod tests {
-    use super::History;
+    use super::{History, valid_dispatch};
+
+    #[test]
+    fn invalid_upscale_dispatch_never_reaches_runtime() {
+        let render = [960, 540];
+        let output = [1920, 1080];
+        let check = |r, o, j, v| valid_dispatch(r, o, [1280, 720], output, j, v);
+        assert!(check(render, output, [0.0; 2], [960.0, 540.0]));
+        assert!(check(render, [0, 0], [0.0; 2], [1.0; 2]));
+        assert!(!check([0, 540], output, [0.0; 2], [1.0; 2]));
+        assert!(!check([1281, 720], output, [0.0; 2], [1.0; 2]));
+        assert!(!check(render, [1920, 1081], [0.0; 2], [1.0; 2]));
+        assert!(!check(render, [0, 1080], [0.0; 2], [1.0; 2]));
+        assert!(!check(render, output, [f32::NAN, 0.0], [1.0; 2]));
+        assert!(!check(render, output, [0.0; 2], [1.0, f32::INFINITY]));
+    }
 
     #[test]
     fn temporal_history_resets_after_gaps_or_resolution_changes() {
