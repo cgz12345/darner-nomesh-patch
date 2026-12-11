@@ -100,6 +100,7 @@ struct Heap {
     heap: ID3D12Heap,
     size: u64,
     free: Free,
+    empty_since: Option<u64>,
 }
 
 impl Heap {
@@ -226,6 +227,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -274,6 +276,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         heap: heap.clone(),
         size,
         free: Free::first_taken(size, len),
+        empty_since: None,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -305,6 +308,9 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        if h.empty() {
+            h.empty_since = Some(crate::host::now_ms());
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
             pool.heaps[heap].take()
@@ -318,6 +324,49 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         crate::hostmem::heap_of_pieces_gone(place, h.size);
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
+    }
+}
+
+fn reclaim_idle_heap(empty: bool, since: Option<u64>, now: u64, pressured: bool) -> bool {
+    pressured && empty && since.is_some_and(|at| now.saturating_sub(at) >= 10_000)
+}
+
+#[test]
+fn empty_spares_are_reclaimed_only_after_idle_time_and_pressure() {
+    assert!(!reclaim_idle_heap(false, Some(0), 60_000, true));
+    assert!(!reclaim_idle_heap(true, None, 60_000, true));
+    assert!(!reclaim_idle_heap(true, Some(100), 10_099, true));
+    assert!(reclaim_idle_heap(true, Some(100), 10_100, true));
+    assert!(!reclaim_idle_heap(true, Some(100), 60_000, false));
+}
+
+pub(crate) fn trim_idle(card_pressure: bool, commit_pressure: bool, now: u64) {
+    let mut released = Vec::new();
+    {
+        let mut pools = pools();
+        for (kind, pool) in pools.iter_mut().enumerate() {
+            let card = kind == Kind::Card as usize;
+            let pressured = if card { card_pressure } else { commit_pressure };
+            for slot in &mut pool.heaps {
+                if slot.as_ref().is_some_and(|h| reclaim_idle_heap(h.empty(), h.empty_since, now, pressured)) {
+                    if let Some(heap) = slot.take() {
+                        released.push((card, heap));
+                    }
+                }
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    let count = released.len();
+    for (card, heap) in released {
+        let place = if card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
+        bytes += heap.size;
+        crate::hostmem::heap_of_pieces_gone(place, heap.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(heap);
+    }
+    if count != 0 {
+        tracing::info!(heaps = count, released_mb = bytes >> 20, "memory maintenance: released idle spare buffer heaps");
     }
 }
 

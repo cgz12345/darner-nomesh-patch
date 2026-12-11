@@ -304,7 +304,7 @@ impl Pending {
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
-    /// the shared container (never freed), and the low bit for a quad mask
+    /// the shared container, and the low bit for a quad mask
     /// variant's pixel stage, which is a program of its own.
     fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
         let quad = self.base.is_some();
@@ -1277,6 +1277,34 @@ fn quad_key(key: &str) -> String {
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+
+pub(super) fn cache_trim_allowed() -> bool {
+    !HOLD.load(Ordering::Relaxed) && LISTED_QUEUED.load(Ordering::Relaxed)
+        && !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
+}
+
+pub(super) fn trim_inactive(limit: usize) -> usize {
+    if !cache_trim_allowed() {
+        return 0;
+    }
+    let removed = {
+        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shared.as_mut() else { return 0 };
+        super::take_cache_only(map, limit)
+    };
+    let count = removed.len();
+    if count != 0 {
+        crate::host::reap_now(0, removed);
+    }
+    count
+}
+
+pub(super) fn cache_counts() -> (u64, u64) {
+    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    shared.as_ref().map_or((0, 0), |map| {
+        (map.len() as u64, map.values().filter(|p| Arc::strong_count(p) == 1).count() as u64)
+    })
+}
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {

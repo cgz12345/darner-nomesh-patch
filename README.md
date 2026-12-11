@@ -226,6 +226,13 @@ cargo build --locked --release -p larp
 
 ### Development stability follow-up (v0.6.2)
 
+Long-session memory maintenance:
+- Retire obsolete alias-layout ownership immediately when a new placement replaces it, and after the last registered resource of a layout is gone. Actual D3D12 resources still hold the heap until their GPU-safe lifetime ends.
+- Every five seconds, under known local VRAM pressure or system commit pressure, release entirely free buffer heaps that have been idle for at least ten seconds. When system commit headroom falls below 6 GiB, also remove at most 256 cache-only pipeline entries and 256 shader entries per pass. Live title objects, pending worker references and command-list GPU object holds remain valid.
+- Session logs distinguish current alias-layout bytes from older still-live heap bytes, cache-only pipelines, shader cache bytes, pending retirement counts and available system commit. Existing disk shader/pipeline caches are preserved.
+- Replay comparable gameplay for at least 60 minutes and revisit the initial scene or alternate the same resolution/upscaler settings. Run `python tools/memory-lifecycle.py <log>` to compare post-warmup early and late ten-minute median memory and FPS. A growing metric is diagnostic evidence, not proof of an unreleased resource. The Python test covers a synthetic 120-minute session; real GPU endurance remains required.
+
+
 - Prestream: preserve a bounded, commit-aware reserve within the configured stream budget even if reported local VRAM headroom reaches zero (#34). This is not an increase of the configured budget.
 - Adaptive streamed detail: sample at 250 ms intervals; sustained pool pressure alone cannot reach the two most aggressive levels. Recover those levels when actual card pressure clears (#6).
 - Frame generation: retire completed resources even on skipped frames; release the old feature and pictures after the fence before changing resolution/backend. FSR and Ditto fall back to actual title frames when base frame intervals exceed 45 ms, with history reset when generation resumes (#6, #18).

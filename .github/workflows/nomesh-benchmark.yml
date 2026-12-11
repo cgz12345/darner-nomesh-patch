@@ -15,6 +15,7 @@ jobs:
       - run: python tools/test-nomesh-bench.py
       - run: python tools/test-nomesh-mvfg.py
       - run: python tools/test-package-dittosr.py
+      - run: python tools/test-memory-lifecycle.py
       - run: python tools/bench-nomesh-diff.py --reps 30
       - run: |
           rustc --edition 2024 tests/benchmark-capture.rs -o /tmp/benchmark-capture

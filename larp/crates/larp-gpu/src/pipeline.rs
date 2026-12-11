@@ -79,7 +79,7 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table keeps in memory: containers and their bytes,
@@ -93,6 +93,69 @@ pub(crate) fn kept() -> [u64; 4] {
         KEPT[2].load(Relaxed),
         KEPT[3].load(Relaxed),
     ]
+}
+
+pub(crate) fn take_cache_only<K: Eq + std::hash::Hash, V>(
+    map: &mut HashMap<K, Arc<V>>, limit: usize,
+) -> Vec<Arc<V>> {
+    map.extract_if(|_, value| Arc::strong_count(value) == 1)
+        .take(limit)
+        .map(|(_, value)| value)
+        .collect()
+}
+
+#[test]
+fn cache_reclaim_is_bounded_and_preserves_live_references() {
+    let active = Arc::new(9);
+    let mut map = HashMap::from([(0, active.clone())]);
+    for i in 1..=1024 {
+        map.insert(i, Arc::new(i));
+    }
+    let removed = take_cache_only(&mut map, 128);
+    assert_eq!(removed.len(), 128);
+    assert_eq!(map.len(), 897);
+    assert!(Arc::ptr_eq(map.get(&0).unwrap(), &active));
+    for _ in 0..16 {
+        drop(take_cache_only(&mut map, 128));
+    }
+    assert_eq!(map.len(), 1);
+    drop(active);
+    assert_eq!(take_cache_only(&mut map, 128).len(), 1);
+    assert!(map.is_empty());
+}
+
+fn trim_shaders(limit: usize) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let removed = {
+        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = shaders.as_mut() else { return 0 };
+        let removed = take_cache_only(map, limit);
+        for shader in &removed {
+            KEPT[0].fetch_sub(1, Relaxed);
+            KEPT[1].fetch_sub(shader.container.len() as u64, Relaxed);
+            if let Some(Some(t)) = shader.translated.get() {
+                KEPT[2].fetch_sub(1, Relaxed);
+                KEPT[3].fetch_sub(t.host.dxil.len() as u64, Relaxed);
+            }
+        }
+        removed
+    };
+    removed.len()
+}
+
+pub(crate) fn trim_inactive_caches(limit: usize) {
+    if !make::cache_trim_allowed() {
+        return;
+    }
+    let pipelines = make::trim_inactive(limit);
+    let shaders = trim_shaders(limit);
+    if pipelines != 0 || shaders != 0 {
+        tracing::info!(pipelines, shaders, "memory maintenance: released cache-only pipeline and shader entries");
+    }
+}
+
+pub(crate) fn cache_counts() -> (u64, u64) {
+    make::cache_counts()
 }
 
 /// The shared container for `bytes`.

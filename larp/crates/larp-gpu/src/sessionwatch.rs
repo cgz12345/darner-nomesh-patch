@@ -422,11 +422,26 @@ fn figures() -> Vec<Figure> {
     let [.., heaps, released] = crate::heaps::counts();
     out.push(Figure::count("heaps of placed buffers held", heaps));
     out.push(Figure::count("heaps of placed buffers released", released));
+    let (layouts, members, layout_bytes) = crate::poolheap::live_counts();
+    out.push(Figure::count("alias layouts held", layouts));
+    out.push(Figure::count("alias members held", members));
+    out.push(Figure::bytes("alias current layout memory", layout_bytes));
+    let alias_total = a.pools[crate::hostmem::Pool::AliasPool as usize][Place::Card as usize];
+    out.push(Figure::bytes("alias memory outside current layouts", alias_total.saturating_sub(layout_bytes)));
+    let (pipelines, unused) = crate::pipeline::cache_counts();
+    out.push(Figure::count("pipeline cache entries", pipelines));
+    out.push(Figure::count("cache-only pipelines", unused));
+    let [shaders, shader_bytes, _, translation_bytes] = crate::pipeline::kept();
+    out.push(Figure::count("shader cache entries", shaders));
+    out.push(Figure::bytes("shader cache containers", shader_bytes));
+    out.push(Figure::bytes("shader cache translations", translation_bytes));
+    out.push(Figure::count("retirement queue objects", crate::host::retired_waiting() as u64));
     // Last, so the figures before keep their places: the process's commit
     // (its private bytes), then the system's, to tell the two apart.
     out.push(Figure::bytes("the process's commit", crate::host::private_bytes()));
-    if let Some((used, _)) = crate::host::system_commit() {
+    if let Some((used, limit)) = crate::host::system_commit() {
         out.push(Figure::bytes("the system's commit", used));
+        out.push(Figure::bytes("system commit headroom", limit.saturating_sub(used)));
     }
     out
 }
@@ -473,9 +488,43 @@ fn settings_sample(secs: f64, fps: f64, gpu_ms: f64) {
     }
 }
 
+fn maintenance_pressure(card: Option<(u64, u64)>, commit: Option<(u64, u64)>) -> (bool, bool) {
+    (
+        card.is_some_and(|(used, target)| used >= target),
+        commit.is_some_and(|(used, limit)| limit.saturating_sub(used) < (6 << 30)),
+    )
+}
+
+#[test]
+fn memory_maintenance_uses_independent_known_pressure() {
+    let g = 1 << 30;
+    assert_eq!(maintenance_pressure(None, None), (false, false));
+    assert_eq!(maintenance_pressure(Some((6*g, 5*g)), Some((3*g, 16*g))), (true, false));
+    assert_eq!(maintenance_pressure(Some((4*g, 5*g)), Some((12*g, 16*g))), (false, true));
+    assert_eq!(maintenance_pressure(Some((5*g, 5*g)), Some((16*g, 16*g))), (true, true));
+}
+
+fn memory_maintenance() {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST.load(Relaxed);
+    if now.saturating_sub(last) < 5_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
+        return;
+    }
+    let card = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    let commit = crate::host::system_commit();
+    let (card_pressure, commit_pressure) = maintenance_pressure(card, commit);
+    crate::heaps::trim_idle(card_pressure, commit_pressure, now);
+    if commit_pressure {
+        crate::pipeline::trim_inactive_caches(256);
+    }
+}
+
 /// Once a second, from the frame line: the second's frame rate, wait for
 /// the card of a frame and draws a frame.
 pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
+    memory_maintenance();
     if !enabled() {
         return;
     }

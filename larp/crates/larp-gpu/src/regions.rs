@@ -939,6 +939,13 @@ pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
     OWNED.pool_ranges()
 }
 
+pub(crate) fn pool_snapshot() -> (u64, Vec<(usize, usize)>) {
+    let owned = owned_map();
+    let ranges = owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool)
+        .map(|(&base, v)| (base, v.0)).collect();
+    (POOL_PLACEMENTS.load(Relaxed), ranges)
+}
+
 /// The alias pool's reservations the title has made ([`own`]): one for each
 /// time it places the pool, the first and at every frame reset.
 static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
@@ -1231,6 +1238,10 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
     if changed {
         owned.recompute_bounds();
         OWNED.fast.publish(&owned);
+    }
+    drop(owned);
+    if changed || (kind, flags, protect) == POOL {
+        crate::poolheap::prune_layouts();
     }
 }
 

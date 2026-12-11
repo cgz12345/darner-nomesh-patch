@@ -34,7 +34,7 @@ def extract(file, name, kind="fn"):
         pos += 1
     return code[start:pos]
 
-parts = ["#![allow(dead_code)]", "use std::{collections::BTreeMap, time::Duration};"]
+parts = ["#![allow(dead_code)]", "use std::{collections::{BTreeMap, HashMap}, sync::Arc, time::Duration};"]
 for name in ["RING", "MAX_GROUP_CAP", "COMPACT_IB_OFFSET"]:
     parts.append(extract("mesh_emu.rs", name, "const"))
 parts.extend([extract("pager.rs", "REFUSALS_EVERY", "const"), extract("pager.rs", "Refused", "struct")])
@@ -68,7 +68,10 @@ files = {
                  "a_budget_lent_steps_back_with_the_use_and_never_under_it"],
     "cardmem.rs": ["publish_room", "read_room", "a_look_is_read_with_its_own_room", "room_of",
                    "a_reader_never_pairs_one_looks_count_with_anothers_room"],
-    "heaps.rs": ["heap_size_for", "small_card_heap_sizes_keep_system_memory_pools_unchanged"],
+    "heaps.rs": ["heap_size_for", "small_card_heap_sizes_keep_system_memory_pools_unchanged", "reclaim_idle_heap", "empty_spares_are_reclaimed_only_after_idle_time_and_pressure"],
+    "poolheap.rs": ["layout_live", "obsolete_alias_layouts_are_not_kept_by_an_address_reused_at_reset"],
+    "pipeline.rs": ["take_cache_only", "cache_reclaim_is_bounded_and_preserves_live_references"],
+    "sessionwatch.rs": ["maintenance_pressure", "memory_maintenance_uses_independent_known_pressure"],
     "texheap.rs": ["block_size_for", "small_cards_use_smaller_texture_blocks"],
     "wcheap.rs": ["mirror_mode_for", "write_combined_heap_mirror_modes_are_explicit"],
     "perf_flags.rs": ["flag_on", "unset_or_other_values_leave_the_optimization_on",

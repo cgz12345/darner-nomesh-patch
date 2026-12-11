@@ -1,0 +1,476 @@
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index 051e2d9..aa018fd 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -100,6 +100,7 @@ struct Heap {
+     heap: ID3D12Heap,
+     size: u64,
+     free: Free,
++    empty_since: Option<u64>,
+ }
+ 
+ impl Heap {
+@@ -226,6 +227,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
+             && let Some(h) = pool.heaps[i].as_mut()
+         {
+             h.free.take(at, n, len);
++            h.empty_since = None;
+             return Some((h.heap.clone(), i, at));
+         }
+         if pool.refused {
+@@ -274,6 +276,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
+         heap: heap.clone(),
+         size,
+         free: Free::first_taken(size, len),
++        empty_since: None,
+     };
+     let mut pools = pools();
+     let pool = &mut pools[kind as usize];
+@@ -305,6 +308,9 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+         let pool = &mut pools[kind];
+         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
+         h.free.give_back(at, len);
++        if h.empty() {
++            h.empty_since = Some(crate::host::now_ms());
++        }
+         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
+         if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+             pool.heaps[heap].take()
+@@ -321,6 +327,49 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
+     }
+ }
+ 
++fn reclaim_idle_heap(empty: bool, since: Option<u64>, now: u64, pressured: bool) -> bool {
++    pressured && empty && since.is_some_and(|at| now.saturating_sub(at) >= 10_000)
++}
++
++#[test]
++fn empty_spares_are_reclaimed_only_after_idle_time_and_pressure() {
++    assert!(!reclaim_idle_heap(false, Some(0), 60_000, true));
++    assert!(!reclaim_idle_heap(true, None, 60_000, true));
++    assert!(!reclaim_idle_heap(true, Some(100), 10_099, true));
++    assert!(reclaim_idle_heap(true, Some(100), 10_100, true));
++    assert!(!reclaim_idle_heap(true, Some(100), 60_000, false));
++}
++
++pub(crate) fn trim_idle(card_pressure: bool, commit_pressure: bool, now: u64) {
++    let mut released = Vec::new();
++    {
++        let mut pools = pools();
++        for (kind, pool) in pools.iter_mut().enumerate() {
++            let card = kind == Kind::Card as usize;
++            let pressured = if card { card_pressure } else { commit_pressure };
++            for slot in &mut pool.heaps {
++                if slot.as_ref().is_some_and(|h| reclaim_idle_heap(h.empty(), h.empty_since, now, pressured)) {
++                    if let Some(heap) = slot.take() {
++                        released.push((card, heap));
++                    }
++                }
++            }
++        }
++    }
++    let mut bytes = 0u64;
++    let count = released.len();
++    for (card, heap) in released {
++        let place = if card { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
++        bytes += heap.size;
++        crate::hostmem::heap_of_pieces_gone(place, heap.size);
++        COUNT[3].fetch_add(1, Ordering::Relaxed);
++        drop(heap);
++    }
++    if count != 0 {
++        tracing::info!(heaps = count, released_mb = bytes >> 20, "memory maintenance: released idle spare buffer heaps");
++    }
++}
++
+ /// The piece a placed buffer lies in, given back when the host destroys the
+ /// buffer: private data of the buffer, a minimal COM object (its first
+ /// field the table of `IUnknown`'s three methods). Its bytes are counted in
+diff --git a/crates/larp-gpu/src/pipeline.rs b/crates/larp-gpu/src/pipeline.rs
+index c952f29..760d5bd 100644
+--- a/crates/larp-gpu/src/pipeline.rs
++++ b/crates/larp-gpu/src/pipeline.rs
+@@ -79,7 +79,7 @@ impl std::fmt::Debug for Shader {
+ static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+ 
+ /// For the memory lines: containers kept and their bytes, translations
+-/// kept and the bytes of their host code. None of them is ever let go.
++/// kept and the bytes of their host code.
+ static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+ 
+ /// What the shader table keeps in memory: containers and their bytes,
+@@ -95,6 +95,69 @@ pub(crate) fn kept() -> [u64; 4] {
+     ]
+ }
+ 
++pub(crate) fn take_cache_only<K: Eq + std::hash::Hash, V>(
++    map: &mut HashMap<K, Arc<V>>, limit: usize,
++) -> Vec<Arc<V>> {
++    map.extract_if(|_, value| Arc::strong_count(value) == 1)
++        .take(limit)
++        .map(|(_, value)| value)
++        .collect()
++}
++
++#[test]
++fn cache_reclaim_is_bounded_and_preserves_live_references() {
++    let active = Arc::new(9);
++    let mut map = HashMap::from([(0, active.clone())]);
++    for i in 1..=1024 {
++        map.insert(i, Arc::new(i));
++    }
++    let removed = take_cache_only(&mut map, 128);
++    assert_eq!(removed.len(), 128);
++    assert_eq!(map.len(), 897);
++    assert!(Arc::ptr_eq(map.get(&0).unwrap(), &active));
++    for _ in 0..16 {
++        drop(take_cache_only(&mut map, 128));
++    }
++    assert_eq!(map.len(), 1);
++    drop(active);
++    assert_eq!(take_cache_only(&mut map, 128).len(), 1);
++    assert!(map.is_empty());
++}
++
++fn trim_shaders(limit: usize) -> usize {
++    use std::sync::atomic::Ordering::Relaxed;
++    let removed = {
++        let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(map) = shaders.as_mut() else { return 0 };
++        let removed = take_cache_only(map, limit);
++        for shader in &removed {
++            KEPT[0].fetch_sub(1, Relaxed);
++            KEPT[1].fetch_sub(shader.container.len() as u64, Relaxed);
++            if let Some(Some(t)) = shader.translated.get() {
++                KEPT[2].fetch_sub(1, Relaxed);
++                KEPT[3].fetch_sub(t.host.dxil.len() as u64, Relaxed);
++            }
++        }
++        removed
++    };
++    removed.len()
++}
++
++pub(crate) fn trim_inactive_caches(limit: usize) {
++    if !make::cache_trim_allowed() {
++        return;
++    }
++    let pipelines = make::trim_inactive(limit);
++    let shaders = trim_shaders(limit);
++    if pipelines != 0 || shaders != 0 {
++        tracing::info!(pipelines, shaders, "memory maintenance: released cache-only pipeline and shader entries");
++    }
++}
++
++pub(crate) fn cache_counts() -> (u64, u64) {
++    make::cache_counts()
++}
++
+ /// The shared container for `bytes`.
+ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
+     shader_hashed(stage, bytes, blake3::hash(bytes))
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 4e25f70..9994a11 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -304,7 +304,7 @@ impl Pending {
+     }
+ 
+     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
+-    /// the shared container (never freed), and the low bit for a quad mask
++    /// the shared container, and the low bit for a quad mask
+     /// variant's pixel stage, which is a program of its own.
+     fn stage_keys(&self) -> impl Iterator<Item = usize> + '_ {
+         let quad = self.base.is_some();
+@@ -1278,6 +1278,34 @@ fn quad_key(key: &str) -> String {
+ /// the same.
+ static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+ 
++pub(super) fn cache_trim_allowed() -> bool {
++    !HOLD.load(Ordering::Relaxed) && LISTED_QUEUED.load(Ordering::Relaxed)
++        && !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
++}
++
++pub(super) fn trim_inactive(limit: usize) -> usize {
++    if !cache_trim_allowed() {
++        return 0;
++    }
++    let removed = {
++        let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
++        let Some(map) = shared.as_mut() else { return 0 };
++        super::take_cache_only(map, limit)
++    };
++    let count = removed.len();
++    if count != 0 {
++        crate::host::reap_now(0, removed);
++    }
++    count
++}
++
++pub(super) fn cache_counts() -> (u64, u64) {
++    let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
++    shared.as_ref().map_or((0, 0), |map| {
++        (map.len() as u64, map.values().filter(|p| Arc::strong_count(p) == 1).count() as u64)
++    })
++}
++
+ /// The one pipeline with `p`'s key.
+ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
+     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index b6179fd..160bc51 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -98,6 +98,7 @@ struct Layout {
+     /// (`crate::regions::pool_placements`).
+     placement: u64,
+     heaps: Vec<ID3D12Heap>,
++    bytes: u64,
+     places: HashMap<usize, Place>,
+ }
+ 
+@@ -153,9 +154,24 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
+ pub(crate) fn gone(object: usize, address: usize) {
+     let mut g = state();
+     let Some(s) = g.as_mut() else { return };
+-    if s.members.get(&address).is_some_and(|m| m.object == object) {
+-        s.members.remove(&address);
++    if !s.members.get(&address).is_some_and(|m| m.object == object) {
++        return;
+     }
++    s.members.remove(&address);
++    let mut retired = Vec::new();
++    let members = &s.members;
++    s.layouts.retain(|layout| {
++        if layout.range.0 <= address && address < layout.range.1
++            && members.range(layout.range.0..layout.range.1).next().is_none()
++        {
++            retired.extend(layout.heaps.iter().cloned());
++            false
++        } else {
++            true
++        }
++    });
++    drop(g);
++    drop(retired);
+ }
+ 
+ /// Where the host copy of the texture at `address`, of host description
+@@ -225,37 +241,84 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
+ }
+ 
++fn layout_live(placement: u64, range: (usize, usize), current: u64, live: &[(usize, usize)]) -> bool {
++    placement == current && live.contains(&range)
++}
++
++#[test]
++fn obsolete_alias_layouts_are_not_kept_by_an_address_reused_at_reset() {
++    assert!(layout_live(2, (10, 20), 2, &[(10, 20)]));
++    assert!(!layout_live(1, (10, 20), 2, &[(10, 20)]));
++    assert!(!layout_live(2, (10, 20), 2, &[(30, 40)]));
++    assert!(!layout_live(2, (10, 20), 2, &[]));
++}
++
++pub(crate) fn prune_layouts() {
++    let mut g = state();
++    let Some(s) = g.as_mut() else { return };
++    let (placement, live) = crate::regions::pool_snapshot();
++    let mut retired = Vec::new();
++    let before = s.layouts.len();
++    for layout in std::mem::take(&mut s.layouts) {
++        if layout_live(layout.placement, layout.range, placement, &live) {
++            s.layouts.push(layout);
++        } else {
++            retired.push(layout);
++        }
++    }
++    s.refused.retain(|r| layout_live(r.2, (r.0, r.1), placement, &live));
++    s.members.retain(|address, _| live.iter().any(|&(base, end)| base <= *address && *address < end));
++    let left = s.layouts.len();
++    drop(g);
++    if !retired.is_empty() {
++        tracing::info!(retired_layouts = before - left, live_layouts = left, "alias pool: released obsolete layout owners");
++        drop(retired);
++    }
++}
++
++pub(crate) fn live_counts() -> (u64, u64, u64) {
++    let g = state();
++    g.as_ref().map_or((0, 0, 0), |s| (
++        s.layouts.len() as u64, s.members.len() as u64, s.layouts.iter().map(|l| l.bytes).sum(),
++    ))
++}
++
+ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+-    let range = crate::regions::pool_range_of(address)?;
++    crate::regions::pool_range_of(address)?;
+     if !crate::cardmem::share_pool() {
+         return None;
+     }
+-    let placement = crate::regions::pool_placements();
+     let mut g = state();
+     let s = g.as_mut()?;
++    let mut placement = crate::regions::pool_placements();
++    let mut range = crate::regions::pool_range_of(address)?;
+     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+-        // The layouts of placements before this one go, and of reservations
+-        // the title freed: their heaps stay with what is still placed in
+-        // them.
+-        let live = crate::regions::pool_ranges();
+-        s.layouts.retain(|l| l.placement == placement && live.contains(&l.range));
+-        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+-        if s.refused.contains(&(range.0, range.1, placement)) {
+-            return None;
+-        }
+-        match lay_out(&s.members, range, placement) {
+-            Ok(layout) => s.layouts.push(layout),
+-            Err(Why::Busy) => {
+-                COUNT[BUSY].fetch_add(1, Relaxed);
++        let (current, live) = crate::regions::pool_snapshot();
++        placement = current;
++        range = live.iter().copied().find(|&(base, end)| base <= address && address < end)?;
++        s.layouts.retain(|l| layout_live(l.placement, l.range, placement, &live));
++        s.refused.retain(|r| layout_live(r.2, (r.0, r.1), placement, &live));
++        if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
++            if s.refused.contains(&(range.0, range.1, placement)) {
+                 return None;
+             }
+-            Err(Why::NoHeap) => {
+-                COUNT[NO_HEAP].fetch_add(1, Relaxed);
+-                s.refused.push((range.0, range.1, placement));
+-                return None;
++            match lay_out(&s.members, range, placement) {
++                Ok(layout) => s.layouts.push(layout),
++                Err(Why::Busy) => {
++                    COUNT[BUSY].fetch_add(1, Relaxed);
++                    return None;
++                }
++                Err(Why::NoHeap) => {
++                    COUNT[NO_HEAP].fetch_add(1, Relaxed);
++                    s.refused.push((range.0, range.1, placement));
++                    return None;
++                }
+             }
+         }
+     }
++    if crate::regions::pool_placements() != placement || crate::regions::pool_range_of(address) != Some(range) {
++        return None;
++    }
+     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+     let Some(place) = layout.places.get(&address) else {
+         COUNT[LATE].fetch_add(1, Relaxed);
+@@ -438,7 +501,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement:
+         .enumerate()
+         .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+         .collect();
+-    Ok(Layout { range, placement, heaps, places })
++    Ok(Layout { range, placement, heaps, bytes: held, places })
+ }
+ 
+ /// The size and alignment of a texture of `desc` made castable to `casts`,
+diff --git a/crates/larp-gpu/src/regions.rs b/crates/larp-gpu/src/regions.rs
+index 142ac02..120de9f 100644
+--- a/crates/larp-gpu/src/regions.rs
++++ b/crates/larp-gpu/src/regions.rs
+@@ -939,6 +939,13 @@ pub(crate) fn pool_ranges() -> Vec<(usize, usize)> {
+     OWNED.pool_ranges()
+ }
+ 
++pub(crate) fn pool_snapshot() -> (u64, Vec<(usize, usize)>) {
++    let owned = owned_map();
++    let ranges = owned.map.iter().filter(|(_, v)| v.1 == Owner::Pool)
++        .map(|(&base, v)| (base, v.0)).collect();
++    (POOL_PLACEMENTS.load(Relaxed), ranges)
++}
++
+ /// The alias pool's reservations the title has made ([`own`]): one for each
+ /// time it places the pool, the first and at every frame reset.
+ static POOL_PLACEMENTS: AtomicU64 = AtomicU64::new(0);
+@@ -1232,6 +1239,10 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
+         owned.recompute_bounds();
+         OWNED.fast.publish(&owned);
+     }
++    drop(owned);
++    if changed || (kind, flags, protect) == POOL {
++        crate::poolheap::prune_layouts();
++    }
+ }
+ 
+ /// Rebuilds `snapshot` from `regions` for [`in_execute_read`].
+diff --git a/crates/larp-gpu/src/sessionwatch.rs b/crates/larp-gpu/src/sessionwatch.rs
+index a45a53f..0c00ed6 100644
+--- a/crates/larp-gpu/src/sessionwatch.rs
++++ b/crates/larp-gpu/src/sessionwatch.rs
+@@ -422,11 +422,26 @@ fn figures() -> Vec<Figure> {
+     let [.., heaps, released] = crate::heaps::counts();
+     out.push(Figure::count("heaps of placed buffers held", heaps));
+     out.push(Figure::count("heaps of placed buffers released", released));
++    let (layouts, members, layout_bytes) = crate::poolheap::live_counts();
++    out.push(Figure::count("alias layouts held", layouts));
++    out.push(Figure::count("alias members held", members));
++    out.push(Figure::bytes("alias current layout memory", layout_bytes));
++    let alias_total = a.pools[crate::hostmem::Pool::AliasPool as usize][Place::Card as usize];
++    out.push(Figure::bytes("alias memory outside current layouts", alias_total.saturating_sub(layout_bytes)));
++    let (pipelines, unused) = crate::pipeline::cache_counts();
++    out.push(Figure::count("pipeline cache entries", pipelines));
++    out.push(Figure::count("cache-only pipelines", unused));
++    let [shaders, shader_bytes, _, translation_bytes] = crate::pipeline::kept();
++    out.push(Figure::count("shader cache entries", shaders));
++    out.push(Figure::bytes("shader cache containers", shader_bytes));
++    out.push(Figure::bytes("shader cache translations", translation_bytes));
++    out.push(Figure::count("retirement queue objects", crate::host::retired_waiting() as u64));
+     // Last, so the figures before keep their places: the process's commit
+     // (its private bytes), then the system's, to tell the two apart.
+     out.push(Figure::bytes("the process's commit", crate::host::private_bytes()));
+-    if let Some((used, _)) = crate::host::system_commit() {
++    if let Some((used, limit)) = crate::host::system_commit() {
+         out.push(Figure::bytes("the system's commit", used));
++        out.push(Figure::bytes("system commit headroom", limit.saturating_sub(used)));
+     }
+     out
+ }
+@@ -473,9 +488,43 @@ fn settings_sample(secs: f64, fps: f64, gpu_ms: f64) {
+     }
+ }
+ 
++fn maintenance_pressure(card: Option<(u64, u64)>, commit: Option<(u64, u64)>) -> (bool, bool) {
++    (
++        card.is_some_and(|(used, target)| used >= target),
++        commit.is_some_and(|(used, limit)| limit.saturating_sub(used) < (6 << 30)),
++    )
++}
++
++#[test]
++fn memory_maintenance_uses_independent_known_pressure() {
++    let g = 1 << 30;
++    assert_eq!(maintenance_pressure(None, None), (false, false));
++    assert_eq!(maintenance_pressure(Some((6*g, 5*g)), Some((3*g, 16*g))), (true, false));
++    assert_eq!(maintenance_pressure(Some((4*g, 5*g)), Some((12*g, 16*g))), (false, true));
++    assert_eq!(maintenance_pressure(Some((5*g, 5*g)), Some((16*g, 16*g))), (true, true));
++}
++
++fn memory_maintenance() {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    static LAST: AtomicU64 = AtomicU64::new(0);
++    let now = crate::host::now_ms();
++    let last = LAST.load(Relaxed);
++    if now.saturating_sub(last) < 5_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
++        return;
++    }
++    let card = crate::cardmem::figures().map(|f| (f.used, f.target()));
++    let commit = crate::host::system_commit();
++    let (card_pressure, commit_pressure) = maintenance_pressure(card, commit);
++    crate::heaps::trim_idle(card_pressure, commit_pressure, now);
++    if commit_pressure {
++        crate::pipeline::trim_inactive_caches(256);
++    }
++}
++
+ /// Once a second, from the frame line: the second's frame rate, wait for
+ /// the card of a frame and draws a frame.
+ pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
++    memory_maintenance();
+     if !enabled() {
+         return;
+     }
