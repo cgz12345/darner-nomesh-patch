@@ -40,11 +40,17 @@ class BenchTests(unittest.TestCase):
         Image.new("RGB", (16, 16), color).save(folder / "quality" / "scene.png")
         return folder
 
+    def test_render_environment_captures_lighting_and_excludes_paths(self):
+        env = {"LARP_AMBIENT_WORLD_CACHE": "1", "LARP_MESH_EMU_INDEXED": "2", "LARP_FRAME_GENERATION": "off",
+               "LARP_DATA_DIR": "private", "LARP_BENCH_CSV": "test.csv", "TOKEN": "private"}
+        self.assertEqual(bench.render_environment(env), {"LARP_AMBIENT_WORLD_CACHE": "1", "LARP_MESH_EMU_INDEXED": "2", "LARP_FRAME_GENERATION": "off"})
+
     def test_frame_statistics(self):
         result = bench.frame_metrics([10_000] * 99 + [100_000])
         self.assertAlmostEqual(result["fps"], 100 / 1.09)
         self.assertEqual(result["one_percent_low_fps"], 10)
         self.assertEqual(result["worst_ms"], 100)
+        self.assertEqual(result["mean_ms"], 10.9)
 
     def test_identical_and_roi(self):
         a, b = self.root / "a.png", self.root / "b.png"
@@ -78,10 +84,37 @@ class BenchTests(unittest.TestCase):
         out = self.root / "report.json"
         args = SimpleNamespace(baseline=[a1, a2], candidate=[b1, b2], out=out, min_fps_improvement=3, max_low_regression=3, max_memory_regression=128, max_dropped_regression=0)
         self.assertEqual(bench.compare(args), 0)
-        self.assertTrue(bench.read_json(out)["pass"])
+        result = bench.read_json(out)
+        self.assertTrue(result["pass"])
+        self.assertEqual(result["headline"]["mean_frame_ms_saved"], 2)
+        self.assertEqual(result["headline"]["p99_frame_ms_saved"], 2)
         Image.new("RGB", (16, 16), (0, 0, 0)).save(b2 / "quality" / "scene.png")
         self.assertEqual(bench.compare(args), 1)
         self.assertIn("screenshot quality", " ".join(bench.read_json(out)["failures"]))
+
+    def test_suite_rejects_regression_in_any_scene_and_changed_build(self):
+        reports = []
+        for scene, delta in (("garage", 15_000), ("outdoor", 22_000)):
+            self.scenario["scene"] = scene
+            a1 = self.make_run(scene + "a1", "baseline", fast=False)
+            a2 = self.make_run(scene + "a2", "baseline", fast=False)
+            b1 = self.make_run(scene + "b1", "candidate", delta=delta, fast=False)
+            b2 = self.make_run(scene + "b2", "candidate", delta=delta, fast=False)
+            out = self.root / (scene + ".json")
+            args = SimpleNamespace(baseline=[a1, a2], candidate=[b1, b2], out=out, min_fps_improvement=3, max_low_regression=3, max_memory_regression=128, max_dropped_regression=0)
+            self.assertEqual(bench.compare(args), int(scene == "outdoor"))
+            reports.append(out)
+        args = SimpleNamespace(report=reports, out=self.root / "suite.json")
+        self.assertEqual(bench.suite(args), 1)
+        result = bench.read_json(args.out)
+        self.assertEqual(result["worst_scene_pair_ms_saved"], -2)
+        self.assertGreater(result["median_scene_ms_saved"], 0)
+        self.assertEqual(result["scene_count"], 2)
+        report = bench.read_json(reports[1])
+        report["candidate_profile"]["build"] = "different"
+        bench.write_json(reports[1], report)
+        with self.assertRaisesRegex(ValueError, "builds or switches differ"):
+            bench.suite(args)
 
     def test_fast_path_missing_and_dropped_draws_fail(self):
         a1 = self.make_run("a1", "baseline", fast=False)

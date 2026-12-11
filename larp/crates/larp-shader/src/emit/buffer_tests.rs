@@ -376,6 +376,11 @@ mod gpu {
         let err = |e: windows::core::Error| e.message().to_string();
         // SAFETY: plain D3D12/DXGI calls with valid out pointers.
         unsafe {
+            if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
+                let mut debug: Option<ID3D12Debug> = None;
+                D3D12GetDebugInterface(&mut debug).map_err(err)?;
+                debug.ok_or("debug layer unavailable")?.EnableDebugLayer();
+            }
             let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
             let mut device: Option<ID3D12Device> = None;
             if warp {
@@ -621,6 +626,22 @@ mod gpu {
                 }
                 std::thread::yield_now();
             }
+            if std::env::var_os("LARP_D3D12_DEBUG").is_some() {
+                let info = device.cast::<ID3D12InfoQueue>().map_err(|e| e.to_string())?;
+                for i in 0..info.GetNumStoredMessages() {
+                    let mut size = 0usize;
+                    let _ = info.GetMessage(i, None, &mut size);
+                    if size == 0 { continue; }
+                    let mut storage = vec![0u64; size.div_ceil(8)];
+                    let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                    info.GetMessage(i, Some(message), &mut size).map_err(|e| e.to_string())?;
+                    let message = &*message;
+                    if message.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 {
+                        let bytes = std::slice::from_raw_parts(message.pDescription, message.DescriptionByteLength.saturating_sub(1));
+                        return Err(format!("D3D12 debug error: {}", String::from_utf8_lossy(bytes)));
+                    }
+                }
+            }
             let mut p = std::ptr::null_mut();
             back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
             let out = std::slice::from_raw_parts(p.cast::<u32>(), cases.len()).to_vec();
@@ -661,6 +682,25 @@ mod gpu {
             ran += 1;
         }
         assert!(ran > 0, "no SM 6.6 device");
+    }
+
+    #[test]
+    fn raw_buffer_load_live_components_match_title_bits_on_gpu() {
+        let cases = [[0, 1, u32::MAX, 0x8000_0000],
+                     [0x7fc0_1234, 0xff80_0000, 0x0000_0001, 0x7f80_0000],
+                     [0x1020_3040, 0x5060_7080, 0x90a0_b0c0, 0xd0e0_f000]];
+        for channel in 0..4u8 {
+            let mut body = Vec::new();
+            for c in 0..4u8 {
+                body.extend(buffer_store_dword(c + 1, 8, 16 + u16::from(c) * 4));
+            }
+            body.extend(mubuf(0x0e, 4, 0, 8, false, 16));
+            body.push(vop1(0x001, 0, vgpr(4 + channel)));
+            let shader = build_valu_cs(&body);
+            run_cases(&shader, &cases, |backend, case, got| {
+                assert_eq!(got, case[channel as usize], "{backend}: live raw component {channel}");
+            });
+        }
     }
 
     /// Codes of the normalized formats sampled below: every code of up to

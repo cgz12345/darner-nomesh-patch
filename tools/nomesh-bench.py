@@ -39,6 +39,7 @@ def frame_metrics(frame_us):
     return {
         "frames": len(frame_us),
         "fps": 1_000_000 * len(frame_us) / sum(frame_us),
+        "mean_ms": statistics.mean(frame_us) / 1000,
         "one_percent_low_fps": 1_000_000 / statistics.mean(slow),
         "median_ms": percentile(frame_us, .5) / 1000,
         "p95_ms": percentile(frame_us, .95) / 1000,
@@ -206,6 +207,15 @@ def quality_ok(result, criteria):
     return all(result[k] <= criteria["max_" + k] for k in ("mae_8bit", "pixels_over_8_fraction", "different_pixel_fraction")) and min(result["reference_nonblack_fraction"], result["candidate_nonblack_fraction"]) >= visible
 
 
+def render_environment(env):
+    exact = {"LARP_AMBIENT", "LARP_FRAME_GENERATION", "LARP_UPSCALER", "LARP_RT", "LARP_RT_MISS",
+             "LARP_MESH_EMULATION", "LARP_SKIP_SHADOW_MESH", "LARP_SHADER_OPT", "LARP_HOST_FLOAT",
+             "LARP_MESH_FAST", "LARP_MESH_SCOPED_BARRIERS", "LARP_MESH_PRUNE_OUTPUTS",
+             "LARP_NO_BARYCENTRICS", "LARP_NO_LIVE_QUADS", "LARP_HEAP_FIRST_LANE", "LARP_ONE_QUEUE",
+             "LARP_D3D12_DEBUG", "LARP_D3D12_GBV", "LARP_D3D12_DRED"}
+    return {key: env[key] for key in sorted(env) if key in exact or key.startswith(("LARP_AMBIENT_", "LARP_MESH_EMU_"))}
+
+
 def record(args):
     scenario = read_json(args.scenario)
     validate_scenario(scenario)
@@ -228,11 +238,14 @@ def record(args):
             golden_folder.mkdir(exist_ok=True)
             shutil.copyfile(golden, golden_folder / (name + ".png"))
     manifest = {"scenario": scenario, "build": args.build, "mode": args.mode, "fast": args.fast, "mesh_scoped": args.mesh_scoped, "mesh_prune": args.mesh_prune, "mesh_indexed": args.mesh_indexed, "shader_opt": args.shader_opt, "host_float": args.host_float, "profile": args.profile, "profile_mesh_pipelines": args.profile_mesh_pipelines, "duration_s": args.duration, "command": command}
-    write_json(directory / "manifest.json", manifest)
     env = os.environ.copy()
     env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_MESH_SCOPED_BARRIERS": str(args.mesh_scoped), "LARP_MESH_PRUNE_OUTPUTS": str(args.mesh_prune), "LARP_MESH_EMU_INDEXED": str(args.mesh_indexed), "LARP_SHADER_OPT": str(args.shader_opt), "LARP_HOST_FLOAT": str(args.host_float), "LARP_SKIP_SHADOW_MESH": "0", "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0", "LARP_CARD_MESH_PIPELINES": "1" if args.profile_mesh_pipelines else "0", "LARP_BENCH_CPU": "1" if args.profile else "0"})
     for key in ("LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD", "LARP_DUMP_TARGETS"):
         env.pop(key, None)
+    manifest["render_env"] = render_environment(env)
+    if not args.profile and any(env.get(k) == "1" for k in ("LARP_D3D12_DEBUG", "LARP_D3D12_GBV", "LARP_D3D12_DRED")):
+        raise ValueError("debug layer, GPU validation and DRED must be disabled for headline frame timing")
+    write_json(directory / "manifest.json", manifest)
     print(f"Recording {directory}. When in the warmed-up scene, run mark from another terminal. Exit the game normally after the measurement.", flush=True)
     with (directory / "game.log").open("wb") as log:
         result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -274,6 +287,16 @@ def session(path, expected_mode):
     return directory, manifest, frame, log
 
 
+def build_profile(manifest):
+    return {"build": manifest["build"], "fast": manifest["fast"],
+            "mesh_scoped": manifest.get("mesh_scoped", 0),
+            "mesh_prune": manifest.get("mesh_prune", 0),
+            "mesh_indexed": manifest.get("mesh_indexed", 0),
+            "shader_opt": manifest.get("shader_opt", 127),
+            "host_float": manifest.get("host_float", 0),
+            "render_env": manifest.get("render_env", {})}
+
+
 def compare(args):
     if len(args.baseline) != len(args.candidate) or len(args.baseline) < 2:
         raise ValueError("at least two paired runs per mode are required; use ABBA order")
@@ -286,7 +309,7 @@ def compare(args):
     if any(m["profile"] for m in manifest_list):
         raise ValueError("profiling runs cannot be used for headline FPS comparison")
     for group in (reference, candidate):
-        if len({(r[1]["build"], r[1]["fast"], r[1].get("mesh_scoped", 0), r[1].get("mesh_prune", 0), r[1].get("mesh_indexed", 0), r[1].get("shader_opt", 127), r[1].get("host_float", 0)) for r in group}) != 1:
+        if any(build_profile(r[1]) != build_profile(group[0][1]) for r in group):
             raise ValueError("build or switch changed within a mode")
     failures, image_results, paired = [], [], []
     for i, (a, b) in enumerate(zip(reference, candidate), 1):
@@ -317,6 +340,9 @@ def compare(args):
         paired.append({
             "pair": i, "baseline": a[2], "candidate": b[2], "baseline_log": a[3], "candidate_log": b[3],
             "fps_change_pct": 100 * (b[2]["fps"] / a[2]["fps"] - 1),
+            "mean_frame_ms_saved": a[2]["mean_ms"] - b[2]["mean_ms"],
+            "median_frame_ms_saved": a[2]["median_ms"] - b[2]["median_ms"],
+            "p99_frame_ms_saved": a[2]["p99_ms"] - b[2]["p99_ms"],
             "one_percent_low_change_pct": 100 * (b[2]["one_percent_low_fps"] / a[2]["one_percent_low_fps"] - 1),
             "local_peak_delta_mib": b[2]["peak_local_mib"] - a[2]["peak_local_mib"],
             "shared_peak_delta_mib": b[2]["peak_shared_mib"] - a[2]["peak_shared_mib"],
@@ -342,16 +368,62 @@ def compare(args):
             image_results.append({"pair": i, "name": name, **result, "pass": quality_pass})
             if not quality_pass:
                 failures.append(f"pair {i}: screenshot quality exceeded threshold: {name}")
-    headline = {k: statistics.median(r[k] for r in paired) for k in ("fps_change_pct", "one_percent_low_change_pct", "local_peak_delta_mib", "shared_peak_delta_mib")}
+    headline = {k: statistics.median(r[k] for r in paired) for k in ("fps_change_pct", "mean_frame_ms_saved", "median_frame_ms_saved", "p99_frame_ms_saved", "one_percent_low_change_pct", "local_peak_delta_mib", "shared_peak_delta_mib")}
     if min(r["fps_change_pct"] for r in paired) < args.min_fps_improvement:
         failures.append("FPS improvement is not repeatable at the requested threshold")
     if min(r["one_percent_low_change_pct"] for r in paired) < -args.max_low_regression:
         failures.append("1% low regression")
     if max(max(r["local_peak_delta_mib"], r["shared_peak_delta_mib"]) for r in paired) > args.max_memory_regression:
         failures.append("sampled peak VRAM/shared memory regression")
-    report = {"scenario": scenario, "headline": headline, "paired_runs": paired, "quality": image_results, "failures": failures, "pass": not failures}
+    report = {"scenario": scenario, "baseline_profile": build_profile(reference[0][1]),
+              "candidate_profile": build_profile(candidate[0][1]), "headline": headline,
+              "paired_runs": paired, "quality": image_results, "failures": failures, "pass": not failures}
     write_json(args.out, report)
     print(json.dumps({"headline": headline, "failures": failures, "pass": not failures}, indent=2))
+    return 0 if not failures else 1
+
+
+def suite(args):
+    if len(args.report) < 2:
+        raise ValueError("at least two independent scene reports required")
+    reports = [read_json(path) for path in args.report]
+    baseline, candidate = reports[0]["baseline_profile"], reports[0]["candidate_profile"]
+    gpu, driver = reports[0]["scenario"]["gpu"], reports[0]["scenario"]["driver"]
+    seen, scenes, failures = set(), [], []
+    for path, report in zip(args.report, reports):
+        scenario = report["scenario"]
+        name = scenario["scene"]
+        if name in seen:
+            raise ValueError(f"duplicate scene: {name}")
+        seen.add(name)
+        if (report["baseline_profile"], report["candidate_profile"]) != (baseline, candidate):
+            raise ValueError("suite builds or switches differ between scenes")
+        if (scenario["gpu"], scenario["driver"]) != (gpu, driver):
+            raise ValueError("suite hardware or driver differs between scenes")
+        pairs = report["paired_runs"]
+        if len(pairs) < 2:
+            raise ValueError(f"{name}: insufficient paired runs")
+        saved = [p["mean_frame_ms_saved"] for p in pairs]
+        speed = [p["fps_change_pct"] for p in pairs]
+        if not all(math.isfinite(v) for v in saved + speed):
+            raise ValueError(f"{name}: invalid measurement")
+        scenes.append({"scene": name, "settings": scenario["settings"], "resolution": scenario["resolution"],
+                       "median_mean_frame_ms_saved": statistics.median(saved),
+                       "worst_pair_mean_frame_ms_saved": min(saved),
+                       "median_fps_change_pct": statistics.median(speed),
+                       "worst_pair_fps_change_pct": min(speed),
+                       "baseline_mean_ms": statistics.median(p["baseline"]["mean_ms"] for p in pairs),
+                       "candidate_mean_ms": statistics.median(p["candidate"]["mean_ms"] for p in pairs),
+                       "report": str(path), "pass": report["pass"] and min(saved) > 0})
+        if not scenes[-1]["pass"]:
+            failures.append(f"{name}: scene failed quality/performance gate or regressed in at least one paired run")
+    result = {"gpu": gpu, "driver": driver, "baseline_profile": baseline, "candidate_profile": candidate,
+              "scene_count": len(scenes), "scenes": scenes,
+              "median_scene_ms_saved": statistics.median(s["median_mean_frame_ms_saved"] for s in scenes),
+              "worst_scene_pair_ms_saved": min(s["worst_pair_mean_frame_ms_saved"] for s in scenes),
+              "failures": failures, "pass": not failures}
+    write_json(args.out, result)
+    print(json.dumps(result, indent=2))
     return 0 if not failures else 1
 
 
@@ -464,12 +536,15 @@ def main():
     c.add_argument("--max-low-regression", type=float, default=3)
     c.add_argument("--max-memory-regression", type=float, default=128)
     c.add_argument("--max-dropped-regression", type=float, default=0)
+    q = commands.add_parser("suite")
+    q.add_argument("--report", nargs="+", required=True)
+    q.add_argument("--out", required=True)
     p = commands.add_parser("profile")
     p.add_argument("--run", nargs="+", required=True)
     p.add_argument("--out", required=True)
     args = parser.parse_args()
     try:
-        return {"record": record, "mark": mark, "compare": compare, "profile": profile}[args.action](args) or 0
+        return {"record": record, "mark": mark, "compare": compare, "suite": suite, "profile": profile}[args.action](args) or 0
     except (ValueError, OSError, KeyError, TypeError) as error:
         parser.exit(2, f"Benchmark invalid: {error}\n")
 

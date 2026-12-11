@@ -525,7 +525,83 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            let reuse = passes & (REUSE | LOADS | FIXED | LOCAL_REUSE);
+            if self.narrow_raw_loads(reuse != 0) {
+                if self.merge(reuse) {
+                    self.drop_dead();
+                }
+            }
+            self.drop_unused_functions();
+            self.drop_unused_tables();
         }
+    }
+
+    fn narrow_raw_loads(&mut self, check_reuse: bool) -> bool {
+        let raw: Vec<bool> = self.funcs.iter().map(|f| {
+            matches!(f.name.as_str(), "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32")
+                && f.attr == Some(Attr::ReadOnly)
+        }).collect();
+        if !raw.iter().any(|&v| v) {
+            return false;
+        }
+        let mut masks = vec![0u8; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                match &self.insts[i as usize].op {
+                    Op::Extract(V::Inst(src), channel) if *channel < 4 => {
+                        masks[*src as usize] |= 1 << *channel;
+                    }
+                    op => for_each_operand(op, |v| {
+                        if let V::Inst(src) = v {
+                            masks[src as usize] = 0xff;
+                        }
+                    }),
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
+                masks[src as usize] = 0xff;
+            }
+        }
+        let mut updates = Vec::new();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let used = masks[i as usize];
+                if !(1..=15).contains(&used) {
+                    continue;
+                }
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                if !raw[*f as usize] || args.len() != 6 {
+                    continue;
+                }
+                if !matches!(args[3], V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)) {
+                    continue;
+                }
+                let Some((8, old @ (1 | 3 | 7 | 15))) = self.int_k(args[4]) else { continue };
+                let required = (1u64 << (u8::BITS - used.leading_zeros())) - 1;
+                if used as u64 & !old != 0 || required >= old {
+                    continue;
+                }
+                updates.push((i, required as u8));
+            }
+        }
+        for &(i, mask) in &updates {
+            let mask = self.i8(mask);
+            let Op::Call(_, args) = &mut self.insts[i as usize].op else { unreachable!() };
+            args[4] = mask;
+        }
+        if updates.is_empty() || !check_reuse {
+            return false;
+        }
+        let mut loads = InstSet::default();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if matches!(&self.insts[i as usize].op, Op::Call(f, _) if raw[*f as usize])
+                    && matches!(loads.get_or_insert(&self.insts, &self.types, i), Lookup::Hit(_)) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Per function: what a call of it does.
@@ -1517,8 +1593,6 @@ impl Module {
                 blk.phis.clear();
             }
         }
-        self.drop_unused_functions();
-        self.drop_unused_tables();
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
@@ -1735,6 +1809,113 @@ mod tests {
             Op::Load(p) => RefKey::Load(*p),
             _ => return None,
         })
+    }
+
+    fn raw_load_fixture(reads: &[u32], original_mask: u8, structured: bool) -> (crate::emit::shader::Shader, u32) {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let iu = s.m.undef(s.t.i32);
+        let mask = s.m.i8(original_mask);
+        let one = s.m.i8(1);
+        let four = s.m.i32(4);
+        let offset = if structured { zero } else { iu };
+        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, zero, offset, mask, four]);
+        let V::Inst(id) = r else { panic!("load") };
+        for n in 0..4 {
+            s.m.extract(b, r, n);
+        }
+        for (i, &n) in reads.iter().enumerate() {
+            let v = s.m.extract(b, r, n);
+            let v = if n < 4 { s.m.cast(b, Cast::Bitcast, v, s.t.i32) } else { v };
+            let off = s.m.i32(i as u32 * 4);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, off, iu, v, iu, iu, iu, one, four]);
+        }
+        s.m.terminate(b, Term::Ret);
+        (s, id)
+    }
+
+    #[test]
+    fn raw_buffer_loads_trim_only_unobserved_trailing_components() {
+        for (reads, original, structured, expected) in [
+            (&[0][..], 15, false, 1),
+            (&[1][..], 15, false, 3),
+            (&[0, 2][..], 15, false, 7),
+            (&[3][..], 15, false, 15),
+            (&[0, 4][..], 15, false, 15),
+            (&[0][..], 3, false, 1),
+            (&[0][..], 15, true, 15),
+            (&[2][..], 3, false, 3),
+            (&[0][..], 5, false, 5),
+        ] {
+            let (mut s, id) = raw_load_fixture(reads, original, structured);
+            s.m.optimise(DEAD);
+            let Op::Call(_, args) = &s.m.insts[id as usize].op else { panic!("load") };
+            assert_eq!(s.m.int_k(args[4]), Some((8, expected)), "reads={reads:?}, original={original}");
+        }
+    }
+
+    #[test]
+    fn raw_buffer_load_component_budget_is_measurably_reduced() {
+        let mut before = 0u32;
+        let mut after = 0u32;
+        for reads in [&[0][..], &[0, 1], &[0, 2], &[3], &[0, 4]] {
+            let (mut s, id) = raw_load_fixture(reads, 15, false);
+            before += 4;
+            s.m.optimise(ALL);
+            let Op::Call(_, args) = &s.m.insts[id as usize].op else { panic!("load") };
+            after += s.m.int_k(args[4]).unwrap().1.count_ones();
+        }
+        assert_eq!((before, after), (20, 14));
+        eprintln!("synthetic raw load component budget: {before} -> {after} (30% fewer requested dwords)");
+    }
+
+    #[test]
+    fn raw_buffer_load_narrowing_reuses_existing_scalar_read() {
+        let (mut s, _) = raw_load_fixture(&[0], 15, false);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let one = s.m.i8(1);
+        let four = s.m.i32(4);
+        let iu = s.m.undef(s.t.i32);
+        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, zero, iu, one, four]);
+        let v = s.m.extract(b, r, 0);
+        let v = s.m.cast(b, Cast::Bitcast, v, s.t.i32);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, four, iu, v, iu, iu, iu, one, four]);
+        let load_count = |m: &Module| m.blocks.iter().flat_map(|b| &b.body).filter(|&&i| {
+            matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32")
+        }).count();
+        s.m.optimise(ALL);
+        assert_eq!(load_count(&s.m), 2, "the intervening UAV store may alias the load");
+        let (mut s, _) = raw_load_fixture(&[0], 15, false);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let one = s.m.i8(1);
+        let four = s.m.i32(4);
+        let iu = s.m.undef(s.t.i32);
+        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, zero, iu, one, four]);
+        let V::Inst(id) = r else { panic!("load") };
+        let body = &mut s.m.blocks[b].body;
+        body.retain(|&i| i != id);
+        let first_store = body.iter().position(|&i| matches!(s.m.insts[i as usize].op, Op::Call(f, _) if s.m.funcs[f as usize].name == "dx.op.rawBufferStore.i32")).unwrap();
+        body.insert(first_store, id);
+        let v = s.m.extract(b, r, 0);
+        let v = s.m.cast(b, Cast::Bitcast, v, s.t.i32);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, four, iu, v, iu, iu, iu, one, four]);
+        s.m.optimise(ALL);
+        assert_eq!(load_count(&s.m), 1, "the two same-address reads need only one narrow load");
+        #[cfg(windows)]
+        if let Ok(mut validator) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+            let (fixture, _) = raw_load_fixture(&[0], 15, false);
+            validator.validate(&mut fixture.finish()).expect("narrowed buffer load DXIL");
+        }
     }
 
     #[test]

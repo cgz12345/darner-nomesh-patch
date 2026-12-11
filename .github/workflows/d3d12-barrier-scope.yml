@@ -190,6 +190,14 @@ jobs:
         working-directory: larp
         shell: pwsh
         run: python ../tools/test-nomesh-cpu.py
+      - name: General shader raw-load liveness and GPU regression
+        working-directory: larp
+        shell: pwsh
+        run: |
+          $env:LARP_D3D12_DEBUG = '1'
+          cargo test --locked -p larp-shader --lib raw_buffer_load_ -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:LARP_D3D12_DEBUG
       - name: Production barrier unit tests
         working-directory: larp
         shell: pwsh
