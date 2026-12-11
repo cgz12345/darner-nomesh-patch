@@ -497,6 +497,14 @@ mod gpu {
                     NodeMask: 0,
                 })
                 .map_err(|e| e.to_string())?;
+            let samplers: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .map_err(|e| e.to_string())?;
             let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
@@ -556,7 +564,7 @@ mod gpu {
                 }
             }
             strides.Unmap(0, None);
-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
             // Root views after the user data, by slot then kind, as

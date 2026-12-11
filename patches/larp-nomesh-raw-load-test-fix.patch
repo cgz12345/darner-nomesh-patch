@@ -1,0 +1,41 @@
+diff --git a/crates/larp-shader/src/emit/bitcode/opt.rs b/crates/larp-shader/src/emit/bitcode/opt.rs
+index 820f756..1c70405 100644
+--- a/crates/larp-shader/src/emit/bitcode/opt.rs
++++ b/crates/larp-shader/src/emit/bitcode/opt.rs
+@@ -1839,7 +1839,7 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn raw_buffer_loads_trim_only_unobserved_trailing_components() {
++    fn raw_buffer_load_trims_only_unobserved_trailing_components() {
+         for (reads, original, structured, expected) in [
+             (&[0][..], 15, false, 1),
+             (&[1][..], 15, false, 3),
+diff --git a/crates/larp-shader/src/emit/buffer_tests.rs b/crates/larp-shader/src/emit/buffer_tests.rs
+index e6a0ba7..e469b5f 100644
+--- a/crates/larp-shader/src/emit/buffer_tests.rs
++++ b/crates/larp-shader/src/emit/buffer_tests.rs
+@@ -497,6 +497,14 @@ mod gpu {
+                     NodeMask: 0,
+                 })
+                 .map_err(|e| e.to_string())?;
++            let samplers: ID3D12DescriptorHeap = device
++                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
++                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,
++                    NumDescriptors: 1,
++                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++                    NodeMask: 0,
++                })
++                .map_err(|e| e.to_string())?;
+             let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                 Format: DXGI_FORMAT_R32_TYPELESS,
+                 ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+@@ -556,7 +564,7 @@ mod gpu {
+                 }
+             }
+             strides.Unmap(0, None);
+-            list.SetDescriptorHeaps(&[Some(heap.clone())]);
++            list.SetDescriptorHeaps(&[Some(heap.clone()), Some(samplers.clone())]);
+             list.SetComputeRootSignature(&root);
+             list.SetPipelineState(&pso);
+             // Root views after the user data, by slot then kind, as

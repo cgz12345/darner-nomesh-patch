@@ -1839,7 +1839,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_buffer_loads_trim_only_unobserved_trailing_components() {
+    fn raw_buffer_load_trims_only_unobserved_trailing_components() {
         for (reads, original, structured, expected) in [
             (&[0][..], 15, false, 1),
             (&[1][..], 15, false, 3),
