@@ -955,6 +955,24 @@ mod tests {
     }
 
     #[test]
+    fn fused_index_translation_keeps_vertex_layout_and_restores_scope() {
+        use super::super::{emit, lower};
+        let full = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true; 4], primitive: vec![] }, || fixture_fast_mesh(0, &[], emit)).unwrap();
+        let fused = lower::with_mesh_fused_index(|| fixture_fast_mesh(0, &[], emit)).unwrap();
+        assert_eq!(full.mesh_emu, fused.mesh_emu);
+        assert_ne!(full.dxil, fused.dxil);
+        #[cfg(windows)]
+        if let Ok(mut validator) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            let mut dxil = fused.dxil.clone();
+            validator.validate(&mut dxil).expect("fused index DXIL");
+        }
+        assert!(!lower::mesh_fast_translation());
+        let unwound = std::panic::catch_unwind(|| lower::with_mesh_fused_index(|| panic!("scope test")));
+        assert!(unwound.is_err());
+        assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
     fn fast_mesh_refuses_shared_memory_and_restores_translation_scope() {
         use super::super::{emit, lower};
         let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).unwrap();

@@ -54,7 +54,7 @@ def rows(path):
     with Path(path).open(encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
         expected = {"elapsed_us", "window", "frame_us", "local_used_bytes", "local_budget_bytes", "shared_used_bytes", "fast_draws_total", "dropped_draws_total"}
-        optional = {"mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total"}
+        optional = {"mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total", "mesh_fused_draws_total"}
         fields = set(reader.fieldnames or [])
         if not expected <= fields <= expected | optional:
             raise ValueError(f"{path}: wrong frame CSV schema")
@@ -93,7 +93,7 @@ def summarize_frames(path, start_s, duration_s, window=None):
         if delta is None or abs((b - a) - delta) > 2:
             raise ValueError(f"{path}: interrupted frame sequence or incomplete CSV")
     metrics = frame_metrics(intervals)
-    for key in ("fast_draws_total", "dropped_draws_total", "mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total"):
+    for key in ("fast_draws_total", "dropped_draws_total", "mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total", "mesh_fused_draws_total"):
         if key not in samples[0]:
             continue
         series = [r[key] for r in samples]
@@ -307,6 +307,11 @@ def compare(args):
                     failures.append(f"pair {i}: {r[1]['mode']} {switch} not observed in measurement window")
                 if not enabled and active:
                     failures.append(f"pair {i}: unexpected {switch} in {r[1]['mode']}")
+            fused = r[2].get("mesh_fused_draws", 0)
+            if r[1].get("mesh_indexed", 0) == 2 and not fused:
+                failures.append(f"pair {i}: {r[1]['mode']} fused mesh indexing not observed in measurement window")
+            if r[1].get("mesh_indexed", 0) != 2 and fused:
+                failures.append(f"pair {i}: unexpected fused mesh indexing in {r[1]['mode']}")
         if b[2]["dropped_per_frame"] > a[2]["dropped_per_frame"] + args.max_dropped_regression:
             failures.append(f"pair {i}: more dropped draws")
         paired.append({
@@ -440,7 +445,7 @@ def main():
     r.add_argument("--fast", type=int, choices=[0, 1], required=True)
     r.add_argument("--mesh-scoped", type=int, choices=[0, 1], default=0)
     r.add_argument("--mesh-prune", type=int, choices=[0, 1, 2], default=0)
-    r.add_argument("--mesh-indexed", type=int, choices=[0, 1], default=0)
+    r.add_argument("--mesh-indexed", type=int, choices=[0, 1, 2], default=0)
     r.add_argument("--shader-opt", type=int, choices=range(512), default=127)
     r.add_argument("--host-float", type=int, choices=range(8), default=0)
     r.add_argument("--duration", type=int, default=60)

@@ -6059,8 +6059,15 @@ impl State {
                 if let Some(indexed_pso) = &emu.indexed_pso {
                     list.keep(indexed_pso);
                 }
+                if let Some(fused) = &emu.fused_direct {
+                    list.keep(&fused.cs_pso);
+                    list.keep(&fused.cs_root);
+                }
             }
+            let fused_for = |groups| emu.fused_direct.as_ref().filter(|_| bufs.ordered_index.is_some()
+                && crate::mesh_emu::compact_fits(bufs.compact_bytes, groups, emu.info.max_primitives));
             if total <= cap {
+                let fused = fused_for(total);
                 let slot = bufs.next_slot();
                 list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                     slot_index: slot.index,
@@ -6072,9 +6079,9 @@ impl State {
                     cap,
                     max_primitives: emu.info.max_primitives,
                     group_bytes: emu.info.group_bytes(),
-                    cs_pso: emu.cs_pso.clone(),
+                    cs_pso: fused.map_or(&emu.cs_pso, |f| &f.cs_pso).clone(),
                     pruned_outputs: emu.pruned_outputs,
-                    cs_root: emu.cs_root.clone(),
+                    cs_root: fused.map_or(&emu.cs_root, |f| &f.cs_root).clone(),
                     cs_uav_param: emu.cs_uav_param,
                     cs_base_param: emu.cs_base_param,
                     cs_map_param: emu.cs_map_param,
@@ -6083,6 +6090,7 @@ impl State {
                     indexed_pso: emu.indexed_pso.clone(),
                     max_vertices: emu.info.max_vertices,
                     indexed_guard: emu.indexed_guard,
+                    fused_index_param: fused.map(|f| f.cs_ib_param),
                     gfx_root: p.root.clone(),
                     gfx_srv_param: emu.gfx_srv_param,
                     gfx_bindings,
@@ -6094,6 +6102,7 @@ impl State {
                 let mut base = 0u32;
                 while base < total {
                     let count = (total - base).min(cap);
+                    let fused = fused_for(count);
                     let slot = bufs.next_slot();
                     list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                         slot_index: slot.index,
@@ -6105,9 +6114,9 @@ impl State {
                         cap,
                         max_primitives: emu.info.max_primitives,
                         group_bytes: emu.info.group_bytes(),
-                        cs_pso: emu.cs_pso.clone(),
+                        cs_pso: fused.map_or(&emu.cs_pso, |f| &f.cs_pso).clone(),
                         pruned_outputs: emu.pruned_outputs,
-                        cs_root: emu.cs_root.clone(),
+                        cs_root: fused.map_or(&emu.cs_root, |f| &f.cs_root).clone(),
                         cs_uav_param: emu.cs_uav_param,
                         cs_base_param: emu.cs_base_param,
                         cs_map_param: emu.cs_map_param,
@@ -6116,6 +6125,7 @@ impl State {
                         indexed_pso: emu.indexed_pso.clone(),
                         max_vertices: emu.info.max_vertices,
                         indexed_guard: emu.indexed_guard,
+                        fused_index_param: fused.map(|f| f.cs_ib_param),
                         gfx_root: p.root.clone(),
                         gfx_srv_param: emu.gfx_srv_param,
                         gfx_bindings: gfx_bindings.clone(),
@@ -6522,6 +6532,10 @@ impl State {
                 if let Some(indexed_pso) = &emu.indexed_pso {
                     list.keep(indexed_pso);
                 }
+                if let Some(fused) = &emu.fused_direct {
+                    list.keep(&fused.cs_pso);
+                    list.keep(&fused.cs_root);
+                }
             }
             let slot = bufs.next_slot();
             list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
@@ -6545,6 +6559,7 @@ impl State {
                 indexed_pso: emu.indexed_pso.clone(),
                 max_vertices: emu.info.max_vertices,
                 indexed_guard: emu.indexed_guard,
+                fused_index_param: None,
                 gfx_root: p.root.clone(),
                 gfx_srv_param: emu.gfx_srv_param,
                 gfx_bindings,

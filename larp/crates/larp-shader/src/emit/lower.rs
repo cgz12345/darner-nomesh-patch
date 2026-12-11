@@ -512,11 +512,12 @@ thread_local! {
     static MESH_VS: std::cell::RefCell<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>> = const { std::cell::RefCell::new(None) };
     static MESH_INDEX_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_VS_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MESH_FUSED_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_DEPTH_PACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_OUTPUT_MASK: std::cell::RefCell<Option<super::mesh_emu::MeshOutputMask>> = const { std::cell::RefCell::new(None) };
 }
 pub(super) fn mesh_fast_translation() -> bool {
-    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some()) || MESH_OUTPUT_MASK.with(|v| v.borrow().is_some()) || MESH_DEPTH_PACK.get()
+    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some()) || MESH_OUTPUT_MASK.with(|v| v.borrow().is_some()) || MESH_DEPTH_PACK.get() || MESH_FUSED_INDEX.get()
 }
 pub(super) fn with_mesh_output_mask<R>(mask: super::mesh_emu::MeshOutputMask, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<super::mesh_emu::MeshOutputMask>);
@@ -525,6 +526,15 @@ pub(super) fn with_mesh_output_mask<R>(mask: super::mesh_emu::MeshOutputMask, f:
     }
     let _reset = Reset(MESH_OUTPUT_MASK.replace(Some(mask)));
     f()
+}
+
+pub(super) fn with_mesh_fused_index<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) { MESH_FUSED_INDEX.set(self.0); }
+    }
+    let _reset = Reset(MESH_FUSED_INDEX.replace(true));
+    with_mesh_vertex_indexed(f)
 }
 
 pub(super) fn with_mesh_depth_pack<R>(f: impl FnOnce() -> R) -> R {
@@ -7459,7 +7469,7 @@ impl<'a> Lower<'a> {
                 &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
             );
         }
-        if MESH_INDEX_ONLY.get() {
+        if MESH_INDEX_ONLY.get() || MESH_FUSED_INDEX.get() {
             let first = if MESH_VS_INDEXED.get() { self.s.m.i32(0) } else { self.mesh_ib_first_vertex() };
             self.mesh_ib_store(flat, [first; 3]);
         }
@@ -15981,7 +15991,7 @@ impl<'a> Lower<'a> {
                 &[uav, addr, undef, packed, undef, undef, undef, mask1, align4],
             );
         }
-        if MESH_INDEX_ONLY.get() {
+        if MESH_INDEX_ONLY.get() || MESH_FUSED_INDEX.get() {
             let first = self.mesh_ib_first_vertex();
             let c = self.cur;
             let sentinel = if MESH_VS_INDEXED.get() { self.s.m.i32(0) } else { first };

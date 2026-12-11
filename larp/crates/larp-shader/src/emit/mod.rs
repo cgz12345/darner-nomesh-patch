@@ -454,6 +454,14 @@ pub fn translate_mesh_depth_packed(container: &[u8], emu: &MeshEmu) -> Result<Ho
     Ok(shader)
 }
 
+pub fn translate_mesh_fused_index(container: &[u8], emu: &MeshEmu) -> Result<HostShader, ShaderError> {
+    let shader = lower::with_mesh_fused_index(|| translate(container))?;
+    if shader.mesh_emu.as_ref() != Some(emu) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh fused index layout mismatch" });
+    }
+    Ok(shader)
+}
+
 pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_mesh_index_only(|| translate(container))
 }

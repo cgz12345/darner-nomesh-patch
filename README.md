@@ -130,6 +130,7 @@ The full package contains the dedicated `dittosr/` runtime, separate from AMD's 
 | Switch | Purpose |
 | --- | --- |
 | `LARP_MESH_EMU_INDEXED=1` | Experimental ordered shared-vertex hardware indexing (Windows AMD/NVIDIA, compatible batched shaders; preserves the AMD position guard). |
+| `LARP_MESH_EMU_INDEXED=2` | Experimental direct Mesh inline index export (native Windows, unguarded non-AMD pipelines); other draws retain the ordered or baseline path. |
 | `LARP_MESH_SCOPED_BARRIERS=1` | Experimental resource-scoped UAV synchronization for batched mesh preparation and index generation; keep disabled for normal play until hardware A/B validation. Logs scoped/global barrier batches and skipped preparation. |
 | `LARP_MESH_PRUNE_OUTPUTS=1` | Experimental PS-specific mesh compute output pruning, preserving system and corner attributes, full shadow coverage, original layout, root bindings and fallback PSO. |
 | `LARP_MESH_FAST=1` | Experimental index-only/recomputed-vertex path for validated compatible Windows AMD/NVIDIA shaders. AMD uses a guarded geometry stage. |

@@ -370,6 +370,7 @@ pub(crate) struct PendingMeshDraw {
     pub(crate) indexed_pso: Option<ID3D12PipelineState>,
     pub(crate) max_vertices: u32,
     pub(crate) indexed_guard: Option<(u32, u32)>,
+    pub(crate) fused_index_param: Option<u32>,
     pub(crate) gfx_root: ID3D12RootSignature,
     pub(crate) gfx_srv_param: u32,
     pub(crate) gfx_bindings: GfxBindings,
@@ -406,13 +407,23 @@ pub(crate) fn compact_enabled() -> bool {
 }
 
 fn indexed_unpack_enabled_for(value: Option<&str>, batch: bool, compact: bool, wine: bool) -> bool {
-    value == Some("1") && (batch || compact) && !wine
+    matches!(value, Some("1" | "2")) && (batch || compact) && !wine
 }
 
 pub(crate) fn indexed_unpack_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| indexed_unpack_enabled_for(std::env::var("LARP_MESH_EMU_INDEXED").ok().as_deref(),
         batch_enabled(), compact_enabled(), crate::host::on_wine()))
+}
+
+fn fused_index_enabled_for(value: Option<&str>, batch: bool, wine: bool, clear: bool) -> bool {
+    value == Some("2") && batch && !wine && !clear
+}
+
+pub(crate) fn fused_index_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fused_index_enabled_for(std::env::var("LARP_MESH_EMU_INDEXED").ok().as_deref(),
+        batch_enabled(), crate::host::on_wine(), std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1")))
 }
 
 pub(crate) fn pipeline_profile_enabled() -> bool {
@@ -539,7 +550,7 @@ pub(crate) fn fast_index_capacity(bytes: u64, max_primitives: u32, cap: u32) -> 
     cap.min((bytes / stride).min(u64::from(u32::MAX) / stride) as u32)
 }
 
-fn compact_fits(bytes: u64, groups: u32, max_primitives: u32) -> bool {
+pub(crate) fn compact_fits(bytes: u64, groups: u32, max_primitives: u32) -> bool {
     let indices = u64::from(groups) * u64::from(max_primitives);
     indices <= bytes.saturating_sub(COMPACT_IB_OFFSET) / 12
         && indices.div_ceil(128) <= 65535
@@ -812,6 +823,9 @@ pub(crate) fn flush_batch(
             }
             prev_cs = Some(item);
             l.SetComputeRootUnorderedAccessView(item.cs_uav_param, slot.output_va);
+            if let Some(param) = item.fused_index_param {
+                l.SetComputeRootUnorderedAccessView(param, slot.compact_va + COMPACT_IB_OFFSET);
+            }
             if let Some(base_param) = item.cs_base_param {
                 l.SetComputeRoot32BitConstant(base_param, item.direct_base, 0);
             }
@@ -883,7 +897,7 @@ pub(crate) fn flush_batch(
         let max_compact_indices = ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32;
         unsafe {
             let mut previous_ordered = None;
-            for item in items.iter().filter(|item| indexed_draw(item)) {
+            for item in items.iter().filter(|item| indexed_draw(item) && item.fused_index_param.is_none()) {
                 let is_ordered = ordered(item);
                 if previous_ordered != Some(is_ordered) {
                     let (root, pso) = if is_ordered {
@@ -1025,6 +1039,10 @@ pub(crate) fn flush_batch(
                     Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                 };
                 l.IASetIndexBuffer(Some(&ibv));
+                if item.fused_index_param.is_some() {
+                    crate::benchmark::mesh_fused_draw();
+                    l.DrawIndexedInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0, 0);
+                } else {
                 l.ExecuteIndirect(
                     &bufs.draw_indexed_sig,
                     1,
@@ -1033,6 +1051,7 @@ pub(crate) fn flush_batch(
                     None,
                     0,
                 );
+                }
             } else if item.direct_groups != 0 {
                 note_dred(list, || {
                     format!(
@@ -2215,7 +2234,7 @@ mod tests {
                 assert_eq!(queue_enabled_for(batch, compact), batch || compact);
             }
         }
-        for value in [None, Some("0"), Some("1"), Some("invalid")] {
+        for value in [None, Some("0"), Some("1"), Some("2"), Some("invalid")] {
             assert_eq!(batch_enabled_for(value), value != Some("0"));
             assert_eq!(compact_enabled_for(value), value == Some("1"));
             assert_eq!(root_delta_enabled_for(value), value == Some("1"));
@@ -2225,8 +2244,11 @@ mod tests {
                 }
                 for batch in [false, true] {
                     for compact in [false, true] {
+                        for clear in [false, true] {
+                            assert_eq!(fused_index_enabled_for(value, batch, wine, clear), value == Some("2") && batch && !wine && !clear);
+                        }
                         assert_eq!(indexed_unpack_enabled_for(value, batch, compact, wine),
-                            value == Some("1") && (batch || compact) && !wine);
+                            matches!(value, Some("1" | "2")) && (batch || compact) && !wine);
                     }
                 }
             }
@@ -2301,8 +2323,19 @@ mod tests {
             }],
             prim_outputs: vec![],
         };
-        let indexed = std::env::var_os("LARP_MESH_EMU_INDEXED").is_some_and(|v| v == "1");
+        let indexed = indexed_unpack_enabled();
         let guard = indexed && larp_shader::emit::mesh_position_guard_enabled();
+        let inline_indices = fused_index_enabled() && !guard;
+        let inline_pipeline = inline_indices.then(|| create_compact_pipeline(&h.device, r#"
+RWByteAddressBuffer target : register(u0);
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+    uint p = lane.x;
+    uint v = group.x * 64u + 1u;
+    uint3 indices = (p == 0u || p == 2u || p == 63u) ? uint3(v, v+1u, v+2u) : uint3(0u,0u,0u);
+    target.Store3((group.x * 64u + p) * 12u, indices);
+}
+"#, 1).expect("inline index fixture PSO"));
         let unpack_vs = if indexed {
             larp_shader::emit::unpack_vertex_shader_indexed(&emu, None).expect("indexed unpack_vs")
         } else {
@@ -2516,6 +2549,17 @@ mod tests {
                         uav_barrier_all(&list);
                     }
                 }
+                if direct && inline_indices {
+                    let (root, pso) = inline_pipeline.as_ref().unwrap();
+                    unsafe {
+                        list.SetComputeRootSignature(root);
+                        list.SetPipelineState(pso);
+                        list.SetComputeRoot32BitConstant(0, 0, 0);
+                        list.SetComputeRootShaderResourceView(1, slot.output_va);
+                        list.SetComputeRootUnorderedAccessView(2, slot.compact_va + COMPACT_IB_OFFSET);
+                        list.Dispatch(groups, 1, 1);
+                    }
+                } else {
                 let (stride, offset) = if guard { emu.position_guard_layout().unwrap() } else { (0, 0) };
                 let c = [emu.max_primitives, group_bytes, ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32, if indexed { emu.max_vertices } else { 0 }, stride, offset, if fused_direct { groups * emu.max_primitives } else { 0 }];
                 unsafe {
@@ -2533,6 +2577,7 @@ mod tests {
                     } else {
                         list.ExecuteIndirect(&bufs.dispatch_sig, 1, &slot.indirect, INDIRECT_COMPACT_DISPATCH_OFFSET, None, 0);
                     }
+                }
                 }
                 transition(&list, &slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMPACT_READ_STATE);
             } else {
@@ -2574,7 +2619,11 @@ mod tests {
                         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                     };
                     list.IASetIndexBuffer(Some(&ibv));
-                    list.ExecuteIndirect(&bufs.draw_indexed_sig, 1, &slot.compact, 0, None, 0);
+                    if direct && inline_indices {
+                        list.DrawIndexedInstanced(groups * emu.max_primitives * 3, 1, 0, 0, 0);
+                    } else {
+                        list.ExecuteIndirect(&bufs.draw_indexed_sig, 1, &slot.compact, 0, None, 0);
+                    }
                 } else {
                     list.ExecuteIndirect(&bufs.draw_sig, 1, &slot.indirect, INDIRECT_DRAW_OFFSET, None, 0);
                 }
@@ -2633,14 +2682,16 @@ mod tests {
         let frequency = unsafe { queue.GetTimestampFrequency() }.expect("mesh E2E timestamp frequency");
         let elapsed_ms = ticks[1].saturating_sub(ticks[0]) as f64 * 1000.0 / frequency as f64;
         unsafe { timestamps.Unmap(0, None); }
-        eprintln!("mesh E2E synthetic 128 draws: gpu_ms={elapsed_ms:.3}, indexed={indexed}, compact={compact}, scoped={}", scoped_barriers_enabled());
+        eprintln!("mesh E2E synthetic 128 draws: gpu_ms={elapsed_ms:.3}, indexed={indexed}, inline_indices={inline_indices}, compact={compact}, scoped={}", scoped_barriers_enabled());
         let mut data = std::ptr::null_mut();
         unsafe { readback.Map(0, None, Some(&mut data)).expect("readback map") };
         let results = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), (128 * read_stride / 4) as usize) };
         for (i, result) in results.chunks_exact((read_stride / 4) as usize).enumerate() {
             let groups = if i % 4 == 0 { 5u32 } else { 2 };
             if indexed {
-                assert_eq!(&result[..6], &[groups * 64 * 3, 1, 0, 0, 0, groups * 64]);
+                if i % 4 != 0 || !inline_indices {
+                    assert_eq!(&result[..6], &[groups * 64 * 3, 1, 0, 0, 0, groups * 64]);
+                }
                 for g in 0..groups {
                     for p in 0..64 {
                         let offset = (8 + (g * 64 + p) * 3) as usize;

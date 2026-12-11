@@ -23,6 +23,7 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 static MESH_SCOPED: AtomicU64 = AtomicU64::new(0);
 static MESH_PRUNED: AtomicU64 = AtomicU64::new(0);
 static MESH_INDEXED: AtomicU64 = AtomicU64::new(0);
+static MESH_FUSED: AtomicU64 = AtomicU64::new(0);
 const CPU_NAMES: [&str; 7] = ["submission", "plan_card_order", "late_blocked", "copyback_record", "mesh_batch_record", "heap_upload_send", "descriptor_sweep"];
 static CPU_NS: [AtomicU64; CPU_NAMES.len()] = [const { AtomicU64::new(0) }; CPU_NAMES.len()];
 static CPU_CALLS: [AtomicU64; CPU_NAMES.len()] = [const { AtomicU64::new(0) }; CPU_NAMES.len()];
@@ -88,6 +89,7 @@ pub(crate) fn mesh_scoped_barrier() {
 
 pub(crate) fn mesh_pruned_draw() { MESH_PRUNED.fetch_add(1, Relaxed); }
 pub(crate) fn mesh_indexed_draw() { MESH_INDEXED.fetch_add(1, Relaxed); }
+pub(crate) fn mesh_fused_draw() { MESH_FUSED.fetch_add(1, Relaxed); }
 
 fn capture() -> Option<&'static Mutex<Capture>> {
     CAPTURE.get_or_init(|| {
@@ -99,7 +101,7 @@ fn capture() -> Option<&'static Mutex<Capture>> {
                 return None;
             }
         });
-        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total,mesh_pruned_draws_total,mesh_indexed_draws_total").and_then(|_| file.flush()).is_err() {
+        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total,mesh_pruned_draws_total,mesh_indexed_draws_total,mesh_fused_draws_total").and_then(|_| file.flush()).is_err() {
             tracing::warn!(?path, "benchmark CSV header could not be written");
             return None;
         }
@@ -124,9 +126,10 @@ pub(crate) fn record(window: usize, now: Instant, interval: Duration) {
     let scoped = MESH_SCOPED.load(Relaxed);
     let pruned = MESH_PRUNED.load(Relaxed);
     let indexed = MESH_INDEXED.load(Relaxed);
+    let fused = MESH_FUSED.load(Relaxed);
     let written = match memory {
-        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped},{pruned},{indexed}", local[1], local[0], shared[1]),
-        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped},{pruned},{indexed}"),
+        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped},{pruned},{indexed},{fused}", local[1], local[0], shared[1]),
+        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped},{pruned},{indexed},{fused}"),
     };
     if written.and_then(|_| if sample { c.file.flush() } else { Ok(()) }).is_err() {
         c.failed = true;

@@ -588,6 +588,12 @@ fn mesh_fast_interface_matches(a: &larp_shader::emit::HostShader, b: &larp_shade
 
 /// Compute + unpack-VS pipeline state for a mesh shader emulated on GPUs
 /// without hardware mesh shaders (`LARP_MESH_EMULATION=1`).
+pub(crate) struct FusedMeshPipeline {
+    pub(crate) cs_pso: ID3D12PipelineState,
+    pub(crate) cs_root: ID3D12RootSignature,
+    pub(crate) cs_ib_param: u32,
+}
+
 pub(crate) struct EmulatedMeshPipeline {
     pub(crate) pruned_outputs: bool,
     pub(crate) batch_safe: bool,
@@ -607,6 +613,7 @@ pub(crate) struct EmulatedMeshPipeline {
     pub(crate) fast: Option<FastMeshPipeline>,
     pub(crate) indexed_pso: Option<ID3D12PipelineState>,
     pub(crate) indexed_guard: Option<(u32, u32)>,
+    pub(crate) fused_direct: Option<FusedMeshPipeline>,
 }
 
 pub(crate) struct HostPipeline {
@@ -1158,6 +1165,49 @@ impl HostPipeline {
                 tracing::info!(shader = %ms_shader.hash, "mesh indexed unpack accepted");
                 Some(pso)
             })();
+            let fused_direct = (|| -> Option<FusedMeshPipeline> {
+                if !crate::mesh_emu::fused_index_enabled() || indexed_pso.is_none()
+                    || guard_positions || host.is_amd() || pruned_outputs || crate::mesh_emu::fast_enabled()
+                    || ms_translated.replaced || ms_translated.stores || ms_translated.stores_by_address
+                    || ms_translated.stores_images || !ms_translated.host.root_uavs.is_empty()
+                {
+                    return None;
+                }
+                let mut cs = crate::shader_cache::mesh_fused_index_shader(&ms_shader.container, &emu_meta).ok()?;
+                if !mesh_fast_interface_matches(&ms_translated.host, &cs) { return None; }
+                let mut validator = larp_shader::emit::validator::Validator::load(
+                    larp_shader::emit::validator::Validator::default_path().as_deref()).ok()?;
+                validator.validate(&mut cs.dxil).ok()?;
+                let cs_ib_param = cs_params.len() as u32;
+                cs_params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: 1,
+                            RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+                let root = root_signature(&host.device, &cs_params, &cs_samplers, true);
+                cs_params.pop();
+                let (cs_root, cs_blob) = root.ok()?;
+                let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: cs.dxil.as_ptr().cast(),
+                        BytecodeLength: cs.dxil.len(),
+                    },
+                    ..Default::default()
+                };
+                let name = super::blobs::name("mesh-fused-index-cs", &cs_blob, &[&cs.dxil], "");
+                let cs_pso = super::blobs::pipeline(&name, "mesh-fused-index-cs", |cached| unsafe {
+                    host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
+                }).ok()?;
+                tracing::info!(shader = %ms_shader.hash, "mesh fused direct index accepted");
+                Some(FusedMeshPipeline { cs_pso, cs_root, cs_ib_param })
+            })();
             let fast = (|| -> Option<FastMeshPipeline> {
                 if !crate::mesh_emu::fast_enabled()
                     || ms_translated.replaced || ms_translated.stores
@@ -1321,6 +1371,7 @@ impl HostPipeline {
                     fast,
                     indexed_pso,
                     indexed_guard,
+                    fused_direct,
                 }),
             });
         }
