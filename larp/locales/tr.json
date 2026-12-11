@@ -530,6 +530,8 @@
         "share.import_failed": "İçe aktarılamadı: {0}",
         "share.imported": "İçe aktarıldı: {0} uygulandı, {1} atlandı, {2} yok sayıldı.",
         "share.restart": "Bazıları için yeniden başlatma gerekir.",
+        "status.xess_answers": "XeSS answers.",
+        "status.xess_version_answers": "XeSS {0} answers.",
         "status.ditto_answers": "DittoSR yanıt veriyor.",
         "status.ditto_version_answers": "{0} yanıt veriyor.",
         "status.dlss_answers": "DLSS etkin.",

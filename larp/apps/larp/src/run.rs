@@ -497,8 +497,20 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             }
         }
     }
+    if !ready || dlss::xess_requested() {
+        match larp_hle::xess::prepare() {
+            Ok(line) => {
+                println!("dlss           XeSS: {line}");
+                ready = true;
+            }
+            Err(why) => {
+                println!("dlss           XeSS not there: {why}");
+                dlss::missing(dlss::XESS, &why);
+            }
+        }
+    }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used("no DLSS, FSR, DittoSR or XeSS runtime is ready");
         // #4191: frame generation goes by the layer's upscaler, and the menu
         // still takes it; said here, with what an UPDATE package alone lacks.
         println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");

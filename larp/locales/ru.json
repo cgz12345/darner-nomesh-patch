@@ -527,6 +527,8 @@
     "share.import_failed": "Не импортировано: {0}",
     "share.imported": "Импорт: применено {0}, пропущено {1}, проигнорировано {2}.",
     "share.restart": "Часть настроек требует перезапуска.",
+    "status.xess_answers": "XeSS answers.",
+    "status.xess_version_answers": "XeSS {0} answers.",
     "status.ditto_answers": "DittoSR активен.",
     "status.ditto_version_answers": "{0} активен.",
     "status.dlss_answers": "DLSS активен.",

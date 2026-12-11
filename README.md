@@ -79,6 +79,10 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
    - For a source build or updated executable, copy the entire matching `target/shader-replace/` tree, including `no-ray/`, `heap-2097152/` and other sidecars.
    - Persistent `data\`, `cache\`, and `logs\` folders are created automatically beside `larp.exe`.
 
+### Intel XeSS SR (0.7.1 development branch)
+
+Select **Upscaler: XeSS** in F10, or set `upscaler=xess` in settings.ini / `LARP_UPSCALER=xess`. The pinned Intel XeSS 3.0.2 SR runtime is in `xess/`; custom installations may set `LARP_XESS_PATH`. The original upscaler IDs and default priority are unchanged. XeSS is optional and independent of the existing frame-generator selection. Requires compatible D3D12 hardware and driver; unsupported devices fall back without selecting XeSS. Native XeSS frame generation is not included in this SR integration.
+
 ### DittoSR (v0.6.1 and later full packages)
 
 The full package contains the dedicated `dittosr/` runtime, separate from AMD's `fidelityfx/` folder. Press F10 and choose **Upscaler: dittosr**; if desired choose **Frame generator: ditto** and **Frame generation: 2x**. Frame generation remains off by default. Restart if you changed `dittosr/dittosr.ini`. Do not replace the AMD runtime or put an `.orig.dll` in the DittoSR folder. The bundled configuration enables DittoSR's own frame generator and disables its competing hotkeys/overlay. If a custom runtime is used, set `LARP_DITTOSR_PATH` to its folder (containing the DLL and INI). For diagnostics, check `play.log` and `dittosr/dittosr.log`. GPU compatibility and image quality remain experimental.

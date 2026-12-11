@@ -1,0 +1,1492 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index a055b7d..e7e0e0c 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -497,8 +497,20 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
+             }
+         }
+     }
++    if !ready || dlss::xess_requested() {
++        match larp_hle::xess::prepare() {
++            Ok(line) => {
++                println!("dlss           XeSS: {line}");
++                ready = true;
++            }
++            Err(why) => {
++                println!("dlss           XeSS not there: {why}");
++                dlss::missing(dlss::XESS, &why);
++            }
++        }
++    }
+     if !ready {
+-        not_used("neither DLSS, FSR nor DittoSR is there");
++        not_used("no DLSS, FSR, DittoSR or XeSS runtime is ready");
+         // #4191: frame generation goes by the layer's upscaler, and the menu
+         // still takes it; said here, with what an UPDATE package alone lacks.
+         println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 77fc6a8..320373e 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -376,9 +376,9 @@ pub const SETTINGS: &[Setting] = &[
+         key: "upscaler",
+         page: Page::Picture,
+         label: "Upscaler",
+-        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
++        about: "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), or Intel XeSS (its xess folder or LARP_XESS_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+         target: Target::Upscaler,
+-        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0)],
++        choices: &[c("off", 0.0), c("dlss", 1.0), c("fsr", 2.0), c("dittosr", 3.0), c("xess", 4.0)],
+         when: When::Reset,
+         env: Some("LARP_UPSCALER"),
+     },
+@@ -386,7 +386,7 @@ pub const SETTINGS: &[Setting] = &[
+         key: "upscaler_mode",
+         page: Page::Picture,
+         label: "Upscaler mode",
+-        about: "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
++        about: "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+         target: Target::UpscalerScale,
+         choices: &[
+             c("native", 1.0),
+@@ -517,7 +517,7 @@ pub const SETTINGS: &[Setting] = &[
+         key: "frame_generation",
+         page: Page::Picture,
+         label: "Frame generation",
+-        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
++        about: "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR, DittoSR or XeSS upscaling.",
+         target: Target::FrameGeneration,
+         choices: &[c("off", 0.0), c("2x", 1.0), c("3x", 2.0), c("4x", 3.0), c("5x", 4.0), c("6x", 5.0)],
+         when: When::Now,
+@@ -644,7 +644,7 @@ pub const SETTINGS: &[Setting] = &[
+         key: "taa",
+         page: Page::Picture,
+         label: "Temporal anti-aliasing",
+-        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on. Under DLSS, FSR and DittoSR the title already runs its FidelityFX path instead of its own TAA2 pass, so leave it at default (the title's own value).",
++        about: "The title's temporal anti-aliasing: 0 turns it off, above 0 on. Under DLSS, FSR, DittoSR and XeSS the title already runs its FidelityFX path instead of its own TAA2 pass, so leave it at default (the title's own value).",
+         // graphics.taa: frame_settings_apply_sharpen_taa_fsr (> 0, == 1).
+         target: field(0x4CC, Kind::I32),
+         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 673c7d7..4455034 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -81,7 +81,7 @@ mod wanted_tests {
+         for off in ["off", " OFF ", "0", " 0 "] {
+             assert!(!wanted_for(Some(off)), "{off:?}");
+         }
+-        for on in ["dlss", "fsr", "dittosr", "1", "2", "3", ""] {
++        for on in ["dlss", "fsr", "dittosr", "xess", "1", "2", "3", "4", ""] {
+             assert!(wanted_for(Some(on)), "{on:?}");
+         }
+     }
+@@ -92,6 +92,7 @@ pub const OWN: u32 = 0;
+ pub const DLSS: u32 = 1;
+ pub const FSR: u32 = 2;
+ pub const DITTO: u32 = 3;
++pub const XESS: u32 = 4;
+ /// Asked for: the default ([`ask_upscaler`]).
+ const DEFAULT: u32 = u32::MAX;
+ 
+@@ -107,7 +108,7 @@ const NOT_TAKEN: u64 = u64::MAX;
+ const UPSCALER_SHIFT: u32 = 32;
+ 
+ /// Why DLSS and FSR, by their number less one, cannot answer in this run.
+-static MISSING: [OnceLock<String>; 3] = [const { OnceLock::new() }; 3];
++static MISSING: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+ 
+ /// The title's request for its frame reset (`g_frame_reset_request`, a
+ /// byte), as an address; 0 where the reset is not hooked, and what is asked
+@@ -132,6 +133,7 @@ fn ready(upscaler: u32) -> bool {
+         DLSS => NGX.get().is_some(),
+         FSR => crate::fsr::ready(crate::ffx::Library::Amd),
+         DITTO => crate::fsr::ready(crate::ffx::Library::Ditto),
++        XESS => crate::xess::ready(),
+         _ => true,
+     }
+ }
+@@ -141,6 +143,7 @@ fn name(upscaler: u32) -> &'static str {
+         DLSS => "DLSS",
+         FSR => "FSR",
+         DITTO => "DittoSR",
++        XESS => "XeSS",
+         _ => "the title's own",
+     }
+ }
+@@ -155,7 +158,7 @@ fn upscaler_of(taken: u64) -> u32 {
+ /// not ready leaves the title's own ([`status`] says why).
+ fn asked_upscaler() -> u32 {
+     match ASKED_UPSCALER.load(Relaxed) {
+-        DEFAULT => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
++        DEFAULT => [DLSS, FSR, DITTO, XESS].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+         u if ready(u) => u,
+         _ => OWN,
+     }
+@@ -168,8 +171,12 @@ fn asked_for() -> u64 {
+ /// Asks for an upscaler: [`OWN`], [`DLSS`] or [`FSR`]; `None` (or any other
+ /// number) for the default. From any thread, taken at the title's frame
+ /// reset (module comment).
++pub fn xess_requested() -> bool {
++    ASKED_UPSCALER.load(Relaxed) == XESS
++}
++
+ pub fn ask_upscaler(which: Option<u32>) {
+-    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO)).unwrap_or(DEFAULT);
++    let which = which.filter(|w| matches!(*w, OWN | DLSS | FSR | DITTO | XESS)).unwrap_or(DEFAULT);
+     ASKED_UPSCALER.store(which, Relaxed);
+ }
+ 
+@@ -224,7 +231,7 @@ pub fn status() -> String {
+     }
+     let mut said = Vec::new();
+     let asked = ASKED_UPSCALER.load(Relaxed);
+-    if matches!(asked, DLSS | FSR | DITTO) && !ready(asked) {
++    if matches!(asked, DLSS | FSR | DITTO | XESS) && !ready(asked) {
+         let why = MISSING[asked as usize - 1]
+             .get()
+             .map(String::as_str)
+@@ -238,6 +245,10 @@ pub fn status() -> String {
+         }
+         taken => match upscaler_of(if taken == NOT_TAKEN { asked_for() } else { taken }) {
+             DLSS => said.push(larp_core::i18n::text("status.dlss_answers").to_owned()),
++            XESS => said.push(match crate::xess::version() {
++                Some(v) => larp_core::i18n::format("status.xess_version_answers", &[&v]),
++                None => larp_core::i18n::text("status.xess_answers").to_owned(),
++            }),
+             DITTO => said.push(match crate::fsr::version(crate::ffx::Library::Ditto) {
+                 Some(v) => larp_core::i18n::format("status.ditto_version_answers", &[&v]),
+                 None => larp_core::i18n::text("status.ditto_answers").to_owned(),
+@@ -1151,6 +1162,7 @@ struct Context {
+     refused: Mutex<Option<([u32; 2], [u32; 2], bool)>>,
+     /// Made for FSR: the runtime's side ([`crate::fsr`]); none, for DLSS.
+     fsr: Option<crate::fsr::Context>,
++    xess: Option<crate::xess::Context>,
+ }
+ 
+ /// Since the start: features made and released, the detour's answers that
+@@ -1261,16 +1273,20 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
+         return FFX_UNKNOWN_DESCTYPE;
+     }
+     let upscaler = match upscaler_of(taken()) {
+-        OWN => [DLSS, FSR, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
++        OWN => [DLSS, FSR, DITTO, XESS].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+         u => u,
+     };
+-    let (fsr, code) = match upscaler {
++    let (fsr, xess, code) = match upscaler {
+         FSR | DITTO => {
+             let library = if upscaler == DITTO { crate::ffx::Library::Ditto } else { crate::ffx::Library::Amd };
+             let (fsr, code) = crate::fsr::create(library, desc);
+-            (Some(fsr), code)
++            (Some(fsr), None, code)
++        }
++        XESS => {
++            let (xess, code) = crate::xess::create(desc);
++            (None, Some(xess), code)
+         }
+-        _ => (None, FFX_OK),
++        _ => (None, None, FFX_OK),
+     };
+     let ctx = Context {
+         flags: read(desc, 0x10),
+@@ -1280,6 +1296,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
+         dispatches: AtomicU64::new(0),
+         refused: Mutex::new(None),
+         fsr,
++        xess,
+     };
+     tracing::info!(
+         upscaler = name(upscaler),
+@@ -1597,7 +1614,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+         (resource(0x18), resource(0x48), resource(0x78), resource(0xA8), resource(0x138));
+     let title_jitter: [f32; 2] = [read(desc, 0x168), read(desc, 0x16C)];
+     let mut jitter = title_jitter;
+-    if ctx.fsr.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
++    if ctx.fsr.is_none() && ctx.xess.is_none() && NGX.get().is_some_and(|ngx| ngx.negate_jitter) {
+         jitter = [-jitter[0], -jitter[1]];
+     }
+     let scale: [f32; 2] = [read(desc, 0x170), read(desc, 0x174)];
+@@ -1607,7 +1624,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+     let pre_exposure: f32 = read(desc, 0x194);
+     let reset = read::<u8>(desc, 0x198) != 0;
+     let dispatch_flags: u32 = read(desc, 0x1AC);
+-    if dispatch_flags != 0 && ctx.fsr.is_none() {
++    if dispatch_flags != 0 && ctx.fsr.is_none() && ctx.xess.is_none() {
+         static SAID: AtomicBool = AtomicBool::new(false);
+         if !SAID.swap(true, Relaxed) {
+             tracing::warn!(flags = format_args!("{dispatch_flags:#x}"), "DLSS: a dispatch has FidelityFX flags DLSS has no input for (said once)");
+@@ -1633,7 +1650,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+                 pre_exposure,
+                 reset,
+                 exposure_given = !exposure.is_null(),
+-                upscaler = if ctx.fsr.is_some() { "FSR" } else { "DLSS" },
++                upscaler = if ctx.fsr.is_some() { "FSR" } else if ctx.xess.is_some() { "XeSS" } else { "DLSS" },
+                 "upscaler: the title's first upscaler dispatch"
+             );
+         }
+@@ -1652,6 +1669,61 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
+     if let Some(fsr) = &ctx.fsr {
+         return crate::fsr::dispatch(fsr, ctx.flags, desc, title_list);
+     }
++    if let Some(xess) = &ctx.xess {
++        let mut code = FFX_ERROR;
++        let mut ran = false;
++        crate::list::with_state(title_list, |list, state| {
++            ran = true;
++            let asked = crate::xess::Dispatch {
++                color,
++                depth,
++                vectors,
++                exposure,
++                output: out,
++                jitter,
++                vectors_scale: scale,
++                render,
++                upscale,
++                pre_exposure,
++                reset: reset || crate::fsr::history::frame_time(frame_ms).1,
++            };
++            let result = crate::xess::dispatch(xess, list, state, &asked);
++            crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
++            let Ok(temporal_reset) = result else { return };
++            code = FFX_OK;
++            crate::dlssfg::dispatched(
++                list,
++                title_list,
++                &crate::dlssfg::Dispatched {
++                    depth,
++                    vectors,
++                    render,
++                    upscale,
++                    vectors_scale: scale,
++                    jitter: title_jitter,
++                    reset: temporal_reset,
++                    planes: [read(desc, 0x19C), read(desc, 0x1A0)],
++                    fov: read(desc, 0x1A4),
++                    depth_inverted: ctx.flags & FFX_DEPTH_INVERTED != 0,
++                    vectors_jittered: ctx.flags & FFX_MV_JITTERED != 0,
++                    vectors_at_output: ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0,
++                },
++            );
++        });
++        if !ran {
++            static SAID: AtomicBool = AtomicBool::new(false);
++            if !SAID.swap(true, Relaxed) {
++                tracing::warn!(
++                    list = format_args!("{:#x}", title_list as usize),
++                    "XeSS: a dispatch recorded nothing; the list the title named has no host list (said once)"
++                );
++            }
++        }
++        if code != FFX_OK {
++            crate::dlssfg::missing(title_list);
++        }
++        return code;
++    }
+     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
+     let Some(ngx) = NGX.get() else {
+         crate::dlssfg::missing(title_list);
+@@ -1934,9 +2006,10 @@ pub(crate) fn report(frames: f64) {
+     let pre = PRE_EXPOSURE.lock().unwrap_or_else(|e| e.into_inner()).take();
+     let pre = pre.map_or("none".to_owned(), |(p, bad)| format!("{}..{}, {bad} not finite", p[0], p[1]));
+     let fsr = crate::fsr::report(frames);
++    let xess = crate::xess::report(frames);
+     tracing::debug!(
+         "  upscaler (LARP_UPSCALER) per frame: DLSS {:.2} evaluated, {:.2} failed, {:.2} resets, {:.2} dispatches \
+-         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; queries {:.2} \
++         with nothing recorded (no host list or resource), {:.2} without an exposure texture; {fsr}; {xess}; queries {:.2} \
+          phase counts, {:.2} jitters, {:.2} memory, {:.2} other; jitter passed {jitter}; pre-exposure passed {pre}; \
+          last render {}x{}, output {}x{}; since the start {} DLSS features made, {} released, {} mode picks answered \
+          with FidelityFX",
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 2a1392e..be9a164 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -58,6 +58,7 @@ pub mod mfg;
+ pub mod slfg;
+ pub mod ffx;
+ pub mod fsr;
++pub mod xess;
+ mod fgcar;
+ mod fsrfg;
+ mod fgcadence;
+diff --git a/crates/larp-gpu/src/xess.rs b/crates/larp-gpu/src/xess.rs
+new file mode 100644
+index 0000000..edac798
+--- /dev/null
++++ b/crates/larp-gpu/src/xess.rs
+@@ -0,0 +1,829 @@
++//! Intel XeSS SR, adapted from Vodka (GPL-3.0-or-later).
++//! The title's existing upscaler inputs are translated into the XeSS D3D12 API.
++
++use std::ffi::c_void;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
++use std::sync::{Arc, Mutex, OnceLock};
++
++use windows::core::Interface;
++
++use crate::object::This;
++
++/// `xess_context_handle_t`.
++type Handle = *mut c_void;
++
++/// `xess_version_t`.
++#[repr(C)]
++#[derive(Default, Clone, Copy)]
++struct Version {
++    major: u16,
++    minor: u16,
++    patch: u16,
++    reserved: u16,
++}
++
++/// `xess_d3d12_init_params_t` (packed to 8, as `repr(C)` lays it out).
++#[repr(C)]
++struct InitParams {
++    output: [u32; 2],
++    quality: i32,
++    flags: u32,
++    creation_node_mask: u32,
++    visible_node_mask: u32,
++    temp_buffer_heap: *mut c_void,
++    buffer_heap_offset: u64,
++    temp_texture_heap: *mut c_void,
++    texture_heap_offset: u64,
++    pipeline_library: *mut c_void,
++}
++
++/// `xess_d3d12_execute_params_t`.
++#[repr(C)]
++struct ExecuteParams {
++    color: *mut c_void,
++    velocity: *mut c_void,
++    depth: *mut c_void,
++    exposure_scale: *mut c_void,
++    responsive_mask: *mut c_void,
++    output: *mut c_void,
++    jitter: [f32; 2],
++    exposure: f32,
++    reset_history: u32,
++    input: [u32; 2],
++    color_base: [u32; 2],
++    velocity_base: [u32; 2],
++    depth_base: [u32; 2],
++    responsive_mask_base: [u32; 2],
++    reserved0: [u32; 2],
++    output_base: [u32; 2],
++    descriptor_heap: *mut c_void,
++    descriptor_heap_offset: u32,
++}
++
++const _: () = {
++    assert!(std::mem::size_of::<InitParams>() == 64);
++    assert!(std::mem::offset_of!(InitParams, temp_buffer_heap) == 24);
++    assert!(std::mem::offset_of!(ExecuteParams, jitter) == 48);
++    assert!(std::mem::offset_of!(ExecuteParams, input) == 64);
++    assert!(std::mem::offset_of!(ExecuteParams, descriptor_heap) == 120);
++    assert!(std::mem::size_of::<ExecuteParams>() == 136);
++};
++
++/// `xess_result_t`: success, and the warnings (above 0) that are not
++/// failures.
++const SUCCESS: i32 = 0;
++
++/// `xess_init_flags_t`.
++const HIGH_RES_MV: u32 = 1 << 0;
++const INVERTED_DEPTH: u32 = 1 << 1;
++const EXPOSURE_SCALE_TEXTURE: u32 = 1 << 2;
++const LDR_INPUT_COLOR: u32 = 1 << 6;
++const JITTERED_MV: u32 = 1 << 7;
++const ENABLE_AUTOEXPOSURE: u32 = 1 << 8;
++
++/// `FFX_UPSCALE_ENABLE_*` create flags of the title's description.
++const FFX_HDR: u32 = 1 << 0;
++const FFX_DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
++const FFX_MV_JITTERED: u32 = 1 << 2;
++const FFX_DEPTH_INVERTED: u32 = 1 << 3;
++const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
++
++/// `ffxReturnCode_t` values the title is answered with.
++const FFX_OK: u32 = 0;
++const FFX_ERROR: u32 = 1;
++
++type GetVersion = unsafe extern "C" fn(*mut Version) -> i32;
++type CreateContext = unsafe extern "C" fn(device: *mut c_void, context: *mut Handle) -> i32;
++type BuildPipelines =
++    unsafe extern "C" fn(Handle, library: *mut c_void, blocking: bool, flags: u32) -> i32;
++type Init = unsafe extern "C" fn(Handle, *const InitParams) -> i32;
++type Execute = unsafe extern "C" fn(Handle, list: *mut c_void, *const ExecuteParams) -> i32;
++type DestroyContext = unsafe extern "C" fn(Handle) -> i32;
++type GetResolution = unsafe extern "C" fn(
++    Handle,
++    *const [u32; 2],
++    i32,
++    *mut [u32; 2],
++    *mut [u32; 2],
++    *mut [u32; 2],
++) -> i32;
++type SetPair = unsafe extern "C" fn(Handle, f32, f32) -> i32;
++type SetOne = unsafe extern "C" fn(Handle, f32) -> i32;
++type LogCallback = unsafe extern "C" fn(message: *const std::ffi::c_char, level: i32);
++type SetLogging = unsafe extern "C" fn(Handle, level: i32, Option<LogCallback>) -> i32;
++
++/// The runtime's exports.
++struct Api {
++    create: CreateContext,
++    build: BuildPipelines,
++    init: Init,
++    execute: Execute,
++    destroy: DestroyContext,
++    resolution: GetResolution,
++    velocity_scale: SetPair,
++    exposure_multiplier: SetOne,
++    logging: SetLogging,
++}
++
++static API: OnceLock<Api> = OnceLock::new();
++static DISABLED: AtomicBool = AtomicBool::new(false);
++
++/// The runtime's version, as `xessGetVersion` names it.
++static VERSION: OnceLock<String> = OnceLock::new();
++
++/// The version of the runtime [`prepare`] loaded, where it is ready.
++pub fn version() -> Option<String> {
++    if ready() {
++        VERSION.get().cloned()
++    } else {
++        None
++    }
++}
++
++/// Since the start: contexts made, refused, released; since the last
++/// report: executions, failed ones, ones with nothing recorded.
++static CREATED: AtomicU64 = AtomicU64::new(0);
++static REFUSED: AtomicU64 = AtomicU64::new(0);
++static DESTROYED: AtomicU64 = AtomicU64::new(0);
++static EVALUATED: AtomicU64 = AtomicU64::new(0);
++static FAILED: AtomicU64 = AtomicU64::new(0);
++static SKIPPED: AtomicU64 = AtomicU64::new(0);
++
++/// The library's file name.
++const LIBRARY: &str = "libxess.dll";
++
++/// The library to load: in the folder `LARP_XESS_PATH` names; without it,
++/// the first of `xess\` beside `larp.exe` and `larp.exe`'s own folder that
++/// holds one.
++fn library_path() -> Result<String, String> {
++    if let Some(folder) = std::env::var("LARP_XESS_PATH")
++        .ok()
++        .filter(|p| !p.trim().is_empty())
++    {
++        return Ok(format!(
++            r"{}\{LIBRARY}",
++            folder.trim_end_matches(['\\', '/'])
++        ));
++    }
++    let program = std::env::current_exe()
++        .ok()
++        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
++    [program.as_ref().map(|p| p.join("xess")), program]
++        .into_iter()
++        .flatten()
++        .map(|folder| folder.join(LIBRARY))
++        .find(|file| file.is_file())
++        .map(|file| file.display().to_string())
++        .ok_or_else(|| format!("no {LIBRARY} in xess\\ beside larp.exe or beside larp.exe, and LARP_XESS_PATH unset"))
++}
++
++fn wide(s: &str) -> Vec<u16> {
++    s.encode_utf16().chain(Some(0)).collect()
++}
++
++fn export(module: usize, name: &std::ffi::CStr) -> Result<usize, String> {
++    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
++    // SAFETY: a loaded module and a terminated name.
++    match unsafe { GetProcAddress(module as _, name.as_ptr().cast()) } {
++        Some(f) => Ok(f as usize),
++        None => Err(format!("{LIBRARY} has no {}", name.to_string_lossy())),
++    }
++}
++
++/// Loads the runtime once the host device is made and makes a context on
++/// it to see that the card takes XeSS. Ok: the line to print; Err: why
++/// XeSS is not used. Calling again returns the first answer.
++pub fn prepare() -> Result<String, String> {
++    static ANSWER: OnceLock<Result<String, String>> = OnceLock::new();
++    // (asked before the host device is made: not answered for good, as
++    // the next ask may come once it is)
++    if ANSWER.get().is_none() && crate::host::host().is_none() {
++        return Err("no host D3D12 device yet".to_owned());
++    }
++    ANSWER.get_or_init(load).clone()
++}
++
++/// XeSS can answer: [`prepare`] found the runtime and the card takes it.
++/// The first call loads it (larp loads XeSS only once it is asked for, so
++/// a run that never picks it never touches Intel's runtime).
++pub fn ready() -> bool {
++    if DISABLED.load(Relaxed) {
++        return false;
++    }
++    if API.get().is_some() {
++        return true;
++    }
++    if crate::host::host().is_none() {
++        return false;
++    }
++    match prepare() {
++        Ok(_) => true,
++        Err(why) => {
++            disable(&why);
++            false
++        }
++    }
++}
++
++fn disable(why: &str) {
++    crate::dlss::missing(crate::dlss::XESS, why);
++    DISABLED.store(true, Relaxed);
++}
++
++struct Module(usize);
++
++impl Drop for Module {
++    fn drop(&mut self) {
++        unsafe { windows_sys::Win32::Foundation::FreeLibrary(self.0 as _) };
++    }
++}
++
++fn load() -> Result<String, String> {
++    use windows_sys::Win32::System::LibraryLoader::{
++        LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
++    };
++    let host = crate::host::host().ok_or("no host D3D12 device")?;
++    let path = library_path()?;
++    let w = wide(&path);
++    // SAFETY: a terminated path.
++    let module = unsafe {
++        LoadLibraryExW(
++            w.as_ptr(),
++            std::ptr::null_mut(),
++            LOAD_WITH_ALTERED_SEARCH_PATH,
++        )
++    };
++    if module.is_null() {
++        return Err(format!("{LIBRARY} at {path} did not load"));
++    }
++    let guard = Module(module as usize);
++    let module = guard.0;
++    let get_version = export(module, c"xessGetVersion")?;
++    // SAFETY: the library's exports, of these signatures (`xess.h`,
++    // `xess_d3d12.h`).
++    let api = unsafe {
++        Api {
++            create: std::mem::transmute::<usize, CreateContext>(export(
++                module,
++                c"xessD3D12CreateContext",
++            )?),
++            build: std::mem::transmute::<usize, BuildPipelines>(export(
++                module,
++                c"xessD3D12BuildPipelines",
++            )?),
++            init: std::mem::transmute::<usize, Init>(export(module, c"xessD3D12Init")?),
++            execute: std::mem::transmute::<usize, Execute>(export(module, c"xessD3D12Execute")?),
++            destroy: std::mem::transmute::<usize, DestroyContext>(export(
++                module,
++                c"xessDestroyContext",
++            )?),
++            resolution: std::mem::transmute::<usize, GetResolution>(export(
++                module,
++                c"xessGetOptimalInputResolution",
++            )?),
++            velocity_scale: std::mem::transmute::<usize, SetPair>(export(
++                module,
++                c"xessSetVelocityScale",
++            )?),
++            exposure_multiplier: std::mem::transmute::<usize, SetOne>(export(
++                module,
++                c"xessSetExposureMultiplier",
++            )?),
++            logging: std::mem::transmute::<usize, SetLogging>(export(
++                module,
++                c"xessSetLoggingCallback",
++            )?),
++        }
++    };
++    let mut version = Version::default();
++    // SAFETY: the export, of this signature; it writes the version.
++    let result = unsafe { std::mem::transmute::<usize, GetVersion>(get_version)(&mut version) };
++    let version = if result == SUCCESS {
++        format!("{}.{}.{}", version.major, version.minor, version.patch)
++    } else {
++        "?".to_owned()
++    };
++    // A context made and dropped: the runtime says here whether the card
++    // takes XeSS (an unsupported device or driver is refused at once).
++    let mut probe: Handle = std::ptr::null_mut();
++    // SAFETY: the host device and an out pointer.
++    let result = unsafe { (api.create)(host.device.as_raw(), &mut probe) };
++    if result < SUCCESS || probe.is_null() {
++        return Err(format!(
++            "XeSS {version} at {path} takes no context on this card ({})",
++            result_name(result)
++        ));
++    }
++    // SAFETY: the context just made.
++    unsafe { (api.destroy)(probe) };
++    std::mem::forget(guard);
++    let _ = API.set(api);
++    let _ = VERSION.set(version.clone());
++    Ok(format!("XeSS {version} at {path}"))
++}
++
++fn result_name(result: i32) -> String {
++    let name = match result {
++        1 => "warning: nonexisting folder",
++        2 => "warning: old driver",
++        0 => "success",
++        -1 => "unsupported device",
++        -2 => "unsupported driver",
++        -3 => "uninitialized",
++        -4 => "invalid argument",
++        -5 => "device out of memory",
++        -6 => "device error",
++        -7 => "not implemented",
++        -8 => "invalid context",
++        -9 => "operation in progress",
++        -10 => "unsupported",
++        -11 => "cannot load library",
++        -12 => "wrong call order",
++        _ => "unknown",
++    };
++    format!("{result}, {name}")
++}
++
++/// The runtime's messages, warnings and errors, into the log.
++unsafe extern "C" fn log(message: *const std::ffi::c_char, level: i32) {
++    if message.is_null() {
++        return;
++    }
++    // SAFETY: a terminated string the runtime passes for the call.
++    let text = unsafe { std::ffi::CStr::from_ptr(message) }.to_string_lossy();
++    if level >= 3 {
++        tracing::error!("XeSS: {text}");
++    } else {
++        tracing::warn!("XeSS: {text}");
++    }
++}
++
++mod policy;
++use policy::{fits_range, select_preset};
++
++/// A context of the runtime's, destroyed when the last list that recorded
++/// with it has run (each holds a share).
++struct Runtime {
++    handle: Handle,
++    /// What the context runs with, once initialised: its init flags, and
++    /// the last velocity scale and exposure multiplier set.
++    state: Mutex<State>,
++}
++
++#[derive(Default)]
++struct State {
++    initialised: Option<u32>,
++    range: Option<([u32; 2], [u32; 2])>,
++    failed: bool,
++    velocity_scale: [f32; 2],
++    exposure_multiplier: f32,
++    history: crate::fsr::history::History,
++}
++
++// SAFETY: the runtime's context is used under `state`'s lock alone.
++unsafe impl Send for Runtime {}
++unsafe impl Sync for Runtime {}
++
++impl Drop for Runtime {
++    fn drop(&mut self) {
++        if let Some(api) = API.get() {
++            // SAFETY: a context the runtime made; no list that recorded
++            // with it is still to run (each held a share).
++            unsafe { (api.destroy)(self.handle) };
++            DESTROYED.fetch_add(1, Relaxed);
++        }
++    }
++}
++
++/// The XeSS side of a context the title made: none where the runtime
++/// refused it.
++pub(crate) struct Context {
++    runtime: Option<Arc<Runtime>>,
++    /// The title's create flags, largest render size and output size.
++    flags: u32,
++    max_render: [u32; 2],
++    output: [u32; 2],
++}
++
++/// The init flags for the title's create flags, with or without the
++/// title's exposure texture.
++fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
++    let mut flags = 0;
++    if ffx_flags & FFX_HDR == 0 {
++        flags |= LDR_INPUT_COLOR;
++    }
++    if ffx_flags & FFX_DISPLAY_RESOLUTION_MV != 0 {
++        flags |= HIGH_RES_MV;
++    }
++    if ffx_flags & FFX_MV_JITTERED != 0 {
++        flags |= JITTERED_MV;
++    }
++    if ffx_flags & FFX_DEPTH_INVERTED != 0 {
++        flags |= INVERTED_DEPTH;
++    }
++    if exposure_texture && ffx_flags & FFX_AUTO_EXPOSURE == 0 {
++        flags |= EXPOSURE_SCALE_TEXTURE;
++    } else {
++        flags |= ENABLE_AUTOEXPOSURE;
++    }
++    flags
++}
++
++/// `ffxCreateContext` for XeSS: a runtime context for the title's flags and
++/// sizes (`ffxCreateContextDescUpscale`: flags at 0x10, the largest render
++/// size at 0x14, the output size at 0x1C).
++pub(crate) fn create(desc: *const u8) -> (Context, u32) {
++    let read = |offset: usize| -> u32 {
++        // SAFETY: a field of the title's description.
++        unsafe { desc.add(offset).cast::<u32>().read_unaligned() }
++    };
++    let flags = read(0x10);
++    let max_render = [read(0x14), read(0x18)];
++    let output = [read(0x1C), read(0x20)];
++    let mut ctx = Context {
++        runtime: None,
++        flags,
++        max_render,
++        output,
++    };
++    let refused = |why: String| {
++        REFUSED.fetch_add(1, Relaxed);
++        tracing::error!(
++            "XeSS: the title's upscaler context was not made: {why}; its dispatches record nothing"
++        );
++    };
++    let (Some(api), Some(host)) = (API.get(), crate::host::host()) else {
++        refused("no XeSS runtime or host device".to_owned());
++        return (ctx, FFX_ERROR);
++    };
++    if max_render.contains(&0) || output.contains(&0) {
++        refused("invalid context dimensions".to_owned());
++        return (ctx, FFX_ERROR);
++    }
++    let mut handle: Handle = std::ptr::null_mut();
++    // SAFETY: the host device and an out pointer.
++    let result = unsafe { (api.create)(host.device.as_raw(), &mut handle) };
++    if result < SUCCESS || handle.is_null() {
++        refused(format!("the runtime refused it ({})", result_name(result)));
++        disable("XeSS context creation failed");
++        return (ctx, FFX_ERROR);
++    }
++    // SAFETY: the context just made; a callback that lives for the program.
++    unsafe { (api.logging)(handle, 2, Some(log)) };
++    let runtime = Arc::new(Runtime {
++        handle,
++        state: Mutex::new(State::default()),
++    });
++    CREATED.fetch_add(1, Relaxed);
++    ctx.runtime = Some(runtime);
++    (ctx, FFX_OK)
++}
++
++fn once_failed(what: &str, result: i32) {
++    FAILED.fetch_add(1, Relaxed);
++    static SAID: AtomicBool = AtomicBool::new(false);
++    if !SAID.swap(true, Relaxed) {
++        tracing::error!(
++            what,
++            result = %result_name(result),
++            "XeSS: a call failed; the title's upscaled picture is not written (said once; counted)"
++        );
++    }
++}
++
++/// What a dispatch hands XeSS, read from the title's description by
++/// [`crate::dlss::dispatch`].
++pub(crate) struct Dispatch {
++    pub color: This,
++    pub depth: This,
++    pub vectors: This,
++    pub exposure: This,
++    pub output: This,
++    pub jitter: [f32; 2],
++    pub vectors_scale: [f32; 2],
++    pub render: [u32; 2],
++    pub upscale: [u32; 2],
++    pub pre_exposure: f32,
++    pub reset: bool,
++}
++
++/// Records XeSS into the title's host list where its dispatch stands. Ok:
++/// recorded (the list then holds the context's share); the caller does the
++/// rest a recorded upscale is followed by.
++pub(crate) fn dispatch(
++    ctx: &Context,
++    list: &crate::host::HostList,
++    state: &mut crate::draw::State,
++    d: &Dispatch,
++) -> Result<bool, ()> {
++    let _zone = larp_tracy::zone!("upscaler: XeSS execute");
++    let (Some(api), Some(runtime)) = (API.get(), ctx.runtime.as_ref()) else {
++        SKIPPED.fetch_add(1, Relaxed);
++        return Err(());
++    };
++    let mut s = runtime.state.lock().unwrap_or_else(|e| e.into_inner());
++    if s.failed || DISABLED.load(Relaxed) {
++        return Err(());
++    }
++    if d.upscale != ctx.output
++        || !crate::fsr::history::valid_dispatch(
++            d.render,
++            d.upscale,
++            ctx.max_render,
++            ctx.output,
++            d.jitter,
++            d.vectors_scale,
++        )
++        || d.jitter.iter().any(|v| v.abs() > 0.5)
++    {
++        s.history.invalidate();
++        SKIPPED.fetch_add(1, Relaxed);
++        static SAID: AtomicBool = AtomicBool::new(false);
++        if !SAID.swap(true, Relaxed) {
++            tracing::warn!(
++                render = format_args!("{}x{}", d.render[0], d.render[1]),
++                upscale = format_args!("{}x{}", d.upscale[0], d.upscale[1]),
++                made_for = format_args!(
++                    "{}x{} to {}x{}",
++                    ctx.max_render[0], ctx.max_render[1], ctx.output[0], ctx.output[1]
++                ),
++                "XeSS: a dispatch asks sizes the context was not made for; nothing recorded (said once; counted)"
++            );
++        }
++        return Err(());
++    }
++    let found = (
++        crate::dlss::input_resource(list, d.color),
++        crate::dlss::input_resource(list, d.depth),
++        crate::dlss::input_resource(list, d.vectors),
++        crate::dlss::output_resource(list, d.output),
++    );
++    let (Some(color), Some(depth), Some(vectors), Some(output)) = found else {
++        SKIPPED.fetch_add(1, Relaxed);
++        static SAID: AtomicBool = AtomicBool::new(false);
++        if !SAID.swap(true, Relaxed) {
++            tracing::warn!(
++                colour = found.0.is_some(),
++                depth = found.1.is_some(),
++                motion_vectors = found.2.is_some(),
++                output = found.3.is_some(),
++                "XeSS: a dispatch recorded nothing; a resource the title named has no host copy (false), and the \
++                 output keeps what it had (said once; counted)"
++            );
++        }
++        s.history.invalidate();
++        return Err(());
++    };
++    let motion = if ctx.flags & FFX_DISPLAY_RESOLUTION_MV != 0 {
++        d.upscale
++    } else {
++        d.render
++    };
++    if ![
++        (color, d.render),
++        (depth, d.render),
++        (vectors, motion),
++        (output, d.upscale),
++    ]
++    .into_iter()
++    .all(|(tex, size)| crate::fsr::resource_fits(tex, size))
++    {
++        s.history.invalidate();
++        SKIPPED.fetch_add(1, Relaxed);
++        return Err(());
++    }
++    let exposure = crate::dlss::input_resource(list, d.exposure).filter(|r| {
++        let desc = unsafe { r.GetDesc() };
++        crate::fsr::resource_fits(r, [1, 1]) && desc.Width == 1 && desc.Height == 1
++    });
++    let flags = match s.initialised {
++        Some(flags) => flags,
++        None => {
++            let flags = init_flags(ctx.flags, exposure.is_some());
++            let Some((quality, min, max)) = select_preset(d.render, |quality| {
++                let (mut optimal, mut min, mut max) = ([0; 2], [0; 2], [0; 2]);
++                let result = unsafe {
++                    (api.resolution)(
++                        runtime.handle,
++                        &ctx.output,
++                        quality,
++                        &mut optimal,
++                        &mut min,
++                        &mut max,
++                    )
++                };
++                (result >= SUCCESS).then_some((optimal, min, max))
++            }) else {
++                s.failed = true;
++                disable("XeSS: no SDK quality preset supports the render dimensions");
++                return Err(());
++            };
++            let built = unsafe { (api.build)(runtime.handle, std::ptr::null_mut(), true, flags) };
++            if built < SUCCESS {
++                s.failed = true;
++                once_failed("building pipelines", built);
++                disable("XeSS pipeline creation failed");
++                return Err(());
++            }
++            let params = InitParams {
++                output: ctx.output,
++                quality,
++                flags,
++                creation_node_mask: 1,
++                visible_node_mask: 1,
++                temp_buffer_heap: std::ptr::null_mut(),
++                buffer_heap_offset: 0,
++                temp_texture_heap: std::ptr::null_mut(),
++                texture_heap_offset: 0,
++                pipeline_library: std::ptr::null_mut(),
++            };
++            let memory = |when| {
++                if let Some(host) = crate::host::host() {
++                    host.log_video_memory(when);
++                }
++            };
++            memory("right before the XeSS context is initialised");
++            // SAFETY: a context the runtime made and parameters alive for
++            // the call.
++            let result = unsafe { (api.init)(runtime.handle, &params) };
++            memory("right after the XeSS context is initialised");
++            if result < SUCCESS {
++                s.failed = true;
++                once_failed("initialising", result);
++                disable("XeSS initialization failed");
++                return Err(());
++            }
++            tracing::info!(
++                init_flags = format_args!("{flags:#x}"),
++                exposure_texture = flags & EXPOSURE_SCALE_TEXTURE != 0,
++                auto_exposure = flags & ENABLE_AUTOEXPOSURE != 0,
++                result = %result_name(result),
++                "XeSS: context initialised"
++            );
++            s.initialised = Some(flags);
++            s.range = Some((min, max));
++            flags
++        }
++    };
++    if !s
++        .range
++        .is_some_and(|(min, max)| fits_range(d.render, min, max))
++    {
++        s.history.invalidate();
++        SKIPPED.fetch_add(1, Relaxed);
++        return Err(());
++    }
++    let scale = [
++        if d.vectors_scale[0] == 0.0 {
++            1.0
++        } else {
++            d.vectors_scale[0]
++        },
++        if d.vectors_scale[1] == 0.0 {
++            1.0
++        } else {
++            d.vectors_scale[1]
++        },
++    ];
++    if s.velocity_scale != scale {
++        // SAFETY: an initialised context.
++        let result = unsafe { (api.velocity_scale)(runtime.handle, scale[0], scale[1]) };
++        if result < SUCCESS {
++            s.history.invalidate();
++            once_failed("setting velocity scale", result);
++            return Err(());
++        }
++        s.velocity_scale = scale;
++    }
++    let multiplier = 1.0 / crate::fsr::valid_pre_exposure(d.pre_exposure);
++    let multiplier = if multiplier.is_finite() && multiplier > 0.0 {
++        multiplier
++    } else {
++        1.0
++    };
++    if s.exposure_multiplier != multiplier {
++        // SAFETY: an initialised context.
++        let result = unsafe { (api.exposure_multiplier)(runtime.handle, multiplier) };
++        if result < SUCCESS {
++            s.history.invalidate();
++            once_failed("setting exposure multiplier", result);
++            return Err(());
++        }
++        s.exposure_multiplier = multiplier;
++    }
++    let jitter = d.jitter;
++    let exposure_texture = if flags & EXPOSURE_SCALE_TEXTURE != 0 {
++        match exposure {
++            Some(e) => e.as_raw(),
++            None => {
++                SKIPPED.fetch_add(1, Relaxed);
++                static SAID: AtomicBool = AtomicBool::new(false);
++                if !SAID.swap(true, Relaxed) {
++                    tracing::warn!(
++                        "XeSS: a dispatch without the exposure texture the context was initialised for recorded \
++                         nothing (said once; counted)"
++                    );
++                }
++                s.history.invalidate();
++                return Err(());
++            }
++        }
++    } else {
++        std::ptr::null_mut()
++    };
++    let frame = crate::frame::current();
++    s.history.begin_epoch(crate::dlss::temporal_epoch());
++    let reset = s.history.reset(d.render, d.upscale, frame, d.reset);
++    let params = ExecuteParams {
++        color: color.as_raw(),
++        velocity: vectors.as_raw(),
++        depth: depth.as_raw(),
++        exposure_scale: exposure_texture,
++        responsive_mask: std::ptr::null_mut(),
++        output: output.as_raw(),
++        jitter,
++        exposure: 1.0,
++        reset_history: u32::from(reset),
++        input: d.render,
++        color_base: [0, 0],
++        velocity_base: [0, 0],
++        depth_base: [0, 0],
++        responsive_mask_base: [0, 0],
++        reserved0: [0, 0],
++        output_base: [0, 0],
++        descriptor_heap: std::ptr::null_mut(),
++        descriptor_heap_offset: 0,
++    };
++    crate::cardzones::own(list, "layer: upscaler (XeSS)");
++    // SAFETY: an initialised context, an open host list and live host
++    // resources in the states the runtime asks.
++    let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
++    s.history
++        .record(d.render, d.upscale, frame, result >= SUCCESS);
++    drop(s);
++    // The runtime set its own heaps, root signature and pipeline.
++    state.after_foreign(list);
++    // The list's run needs the context: destroyed only after it.
++    list.hold(Box::new(runtime.clone()));
++    list.hold(Box::new([
++        color.clone(),
++        depth.clone(),
++        vectors.clone(),
++        output.clone(),
++    ]));
++    if let Some(exposure) = exposure {
++        list.hold(Box::new(exposure.clone()));
++    }
++    if result < SUCCESS {
++        if matches!(
++            result,
++            -1 | -2 | -3 | -5 | -6 | -8 | -10 | -11 | -12 | -1000
++        ) {
++            runtime
++                .state
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .failed = true;
++            disable("XeSS runtime execution failed");
++        }
++        once_failed("executing", result);
++        return Err(());
++    }
++    EVALUATED.fetch_add(1, Relaxed);
++    Ok(reset)
++}
++
++/// The XeSS part of the upscaler's report line (diagnostics builds).
++#[cfg(feature = "diagnostics")]
++pub(crate) fn report(frames: f64) -> String {
++    let per = |v: &AtomicU64| v.swap(0, Relaxed) as f64 / frames;
++    format!(
++        "XeSS {:.2} executed, {:.2} failed, {:.2} with nothing recorded; since the start {} contexts made, {} \
++         destroyed, {} refused",
++        per(&EVALUATED),
++        per(&FAILED),
++        per(&SKIPPED),
++        CREATED.load(Relaxed),
++        DESTROYED.load(Relaxed),
++        REFUSED.load(Relaxed),
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn flags_follow_the_title() {
++        // The title's 0x29: HDR, inverted depth, auto exposure.
++        assert_eq!(
++            init_flags(0x29, false),
++            INVERTED_DEPTH | ENABLE_AUTOEXPOSURE
++        );
++        assert_eq!(init_flags(0x29, true), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
++        assert_eq!(
++            init_flags(FFX_DEPTH_INVERTED, true),
++            LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE
++        );
++    }
++}
+diff --git a/crates/larp-gpu/src/xess/policy.rs b/crates/larp-gpu/src/xess/policy.rs
+new file mode 100644
+index 0000000..803fea1
+--- /dev/null
++++ b/crates/larp-gpu/src/xess/policy.rs
+@@ -0,0 +1,47 @@
++pub(crate) fn fits_range(render: [u32; 2], min: [u32; 2], max: [u32; 2]) -> bool {
++    !render.contains(&0) && (0..2).all(|i| min[i] <= render[i] && render[i] <= max[i])
++}
++
++pub(crate) fn select_preset(
++    render: [u32; 2],
++    mut resolution: impl FnMut(i32) -> Option<([u32; 2], [u32; 2], [u32; 2])>,
++) -> Option<(i32, [u32; 2], [u32; 2])> {
++    (100..=106)
++        .filter_map(|quality| {
++            let (optimal, min, max) = resolution(quality)?;
++            if !fits_range(render, min, max) || optimal.contains(&0) {
++                return None;
++            }
++            let distance = (0..2)
++                .map(|i| (f64::from(render[i]) / f64::from(optimal[i]) - 1.0).abs())
++                .sum::<f64>();
++            Some((quality, min, max, distance))
++        })
++        .min_by(|a, b| a.3.total_cmp(&b.3))
++        .map(|(quality, min, max, _)| (quality, min, max))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn presets_use_driver_ranges() {
++        let driver = |q| match q {
++            101 => Some(([960, 540], [800, 450], [1100, 620])),
++            102 => Some(([1120, 630], [1000, 560], [1280, 720])),
++            _ => None,
++        };
++        assert_eq!(select_preset([960, 540], driver).unwrap().0, 101);
++        assert_eq!(select_preset([1120, 630], driver).unwrap().0, 102);
++        assert!(select_preset([1920, 1080], driver).is_none());
++        assert!(select_preset([0, 540], driver).is_none());
++    }
++
++    #[test]
++    fn ranges_require_both_axes_and_nonzero() {
++        assert!(fits_range([960, 540], [800, 450], [1000, 600]));
++        assert!(!fits_range([960, 700], [800, 450], [1000, 600]));
++        assert!(!fits_range([0, 540], [0, 450], [1000, 600]));
++    }
++}
+diff --git a/crates/larp-hle/src/lib.rs b/crates/larp-hle/src/lib.rs
+index 8116f4e..84bfaa4 100644
+--- a/crates/larp-hle/src/lib.rs
++++ b/crates/larp-hle/src/lib.rs
+@@ -54,6 +54,7 @@ pub use larp_gpu::dlssfg;
+ pub use larp_gpu::mfg;
+ pub use larp_gpu::ffx;
+ pub use larp_gpu::fsr;
++pub use larp_gpu::xess;
+ pub use larp_gpu::sharpen;
+ pub use larp_gpu::slfg;
+ pub use larp_gpu::console;
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 21e981d..5bfa6ed 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -274,7 +274,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
+             "1" => Some(1.0),
+             "2" => Some(2.0),
+             "3" => Some(3.0),
+-            "4" if s.target == Target::FrameGenerator => Some(4.0),
++            "4" => Some(4.0),
+             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
+         },
+         // A strength from 0 to 1, or off.
+@@ -423,6 +423,7 @@ fn display_choice(target: Target, text: &str) -> String {
+         "1 level down" => Some("menu.choice.1_level_down"),
+         "2 levels down" => Some("menu.choice.2_levels_down"),
+         "auto" => Some("menu.choice.auto"),
++        "xess" => return "XeSS".to_owned(),
+         _ => None,
+     };
+     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
+diff --git a/docs/environment-variables.md b/docs/environment-variables.md
+index a208a28..9615fbe 100644
+--- a/docs/environment-variables.md
++++ b/docs/environment-variables.md
+@@ -64,10 +64,10 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_DLSS_LOG` | `0`, `1` | `0` | For `1`, include NVIDIA NGX library log messages in `play.log` at info level (also works in ordinary release builds). |
+ | `LARP_MFG_UNLOCKER_DLL` | `<path>` | unset | Explicit path to an external MFG Unlocker DLL (`winmm.dll` or `MFGUnlocker.dll`). Setting this alone enables loading even without `LARP_MFG_UNLOCKER=1` and warns if the path is missing. |
+ | `LARP_CVV` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in NVIDIA NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50; also toggleable in `F10` -> `nvapi_cvv`, applies on next start). |
+-| `LARP_UPSCALER` | `off`, `dlss`, `fsr`, `dittosr` (or `0`..`3`, in that order) | unset: DLSS where ready, else FSR where ready, else the title's own | What answers the title's upscaler (wins over `settings.ini`). `off`/`0` leaves the title's own upscaler unhooked. |
+-| `LARP_UPSCALER_SCALE` | `native`, `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance`, or `0.33` .. `1.0` | `performance` (`0.5`) | Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: `native` 1, `ultra quality` 0.77, `quality` 0.667, `balanced` 0.58, `performance` 0.5, `ultra performance` 0.333 (any case). Wins over `upscaler_mode` in `settings.ini` (the `F10` row is then fixed). A value it cannot read is warned about in the log and not used. |
++| `LARP_UPSCALER` | `off`, `dlss`, `fsr`, `dittosr`, `xess` (or `0`..`4`, in that order) | unset: DLSS where ready, else FSR where ready, else the title's own | What answers the title's upscaler (wins over `settings.ini`). `off`/`0` leaves the title's own upscaler unhooked. |
++| `LARP_UPSCALER_SCALE` | `native`, `ultra quality`, `quality`, `balanced`, `performance`, `ultra performance`, or `0.33` .. `1.0` | `performance` (`0.5`) | Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: `native` 1, `ultra quality` 0.77, `quality` 0.667, `balanced` 0.58, `performance` 0.5, `ultra performance` 0.333 (any case). Wins over `upscaler_mode` in `settings.ini` (the `F10` row is then fixed). A value it cannot read is warned about in the log and not used. |
+ | `LARP_SHARPENING` | `off`, or `<0..1>` | `off` (`0`) | Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. |
+-| `LARP_FRAME_GENERATION` | `off`, `2x`..`6x` (or `0`..`6`) | `off` | Pictures generated between the title's frames: the numbers map `0` off, `1`/`2` → 2x, `3` → 3x, `4` → 4x, `5` → 5x, `6` → 6x. Needs DLSS, FSR or DittoSR upscaling (and see `LARP_FRAME_GENERATOR` for what generates them). |
++| `LARP_FRAME_GENERATION` | `off`, `2x`..`6x` (or `0`..`6`) | `off` | Pictures generated between the title's frames: the numbers map `0` off, `1`/`2` → 2x, `3` → 3x, `4` → 4x, `5` → 5x, `6` → 6x. Needs DLSS, FSR, DittoSR or XeSS upscaling (and see `LARP_FRAME_GENERATOR` for what generates them). |
+ | `LARP_REFLEX` | `off`, `on`, `boost` | `on` | NVIDIA Reflex low-latency mode: the driver starts each frame's game tick as late as the card can take the frame; `boost` also holds the card at its highest clock. (Distinct from `LARP_REFLEX_SLEEP` below.) |
+ | `LARP_TEXTURE_DETAIL` | `full`, `1 level down`, `2 levels down` (or `0`, `1`, `2`) | `full` (`0`) | Streamed textures one or two levels coarser than the title asks for, at every distance — for a card whose memory fills. |
+ | `LARP_HUD_PLACEMENT` | `centered`, `screen edges` | `centered` | Experimental radar placement on native ultrawide output. |
+@@ -88,6 +88,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
+ | `LARP_DLSS_PRESET` | `A`..`O` (or `0`..`15`; `0` is NGX's default) | `M` | The DLSS model preset asked of NGX (its render-preset hint), e.g. `K`, `L` or `M` for the transformer models (with a recent `nvngx_dlss.dll`). NVIDIA's SDK header marks `A`..`I`, `N` and `O` as removed, deprecated or reverting to the DLL's default, so `J`..`M` are the useful ones. Applies to every quality mode (DLAA to Ultra Performance). Read once at startup, so a change needs a restart. Unset or blank asks `M`; any other value (an unknown letter, a negative number, a number above `15`) also asks `M`, with one warning in the log naming the value. |
+ | `LARP_FSR_PATH` | `<folder>` | unset (`fsr\` beside `larp.exe`) | Folder holding FSR's `amd_fidelityfx_loader_dx12.dll` for AMD FSR upscaling/frame generation. Unset with no `fsr\` folder beside `larp.exe`, FSR is unavailable. |
+ | `LARP_REFLEX_SLEEP` | `0`, `off`, `false`, `no` to disable | `1` (on) | Controls whether `reflex::tick_begin()` calls the driver's pre-tick Reflex CPU sleep. Setting `0` skips only the pre-tick sleep while keeping Streamline Reflex and PCL frame markers active for DLSS Frame Generation. Not a free throughput switch: skipping the pre-tick sleep can keep ~1 additional frame queued on the host, trading input-to-photon latency for copy/graphics queue overlap (observed under Linux Proton / vkd3d-proton; native Windows untested). |
++| `LARP_XESS_PATH` | folder | `xess\` beside larp.exe | Intel XeSS SR runtime folder containing `libxess.dll`. Select `xess` in the upscaler settings. |
+ | `LARP_DITTOSR_PATH` | `<folder>` | `dittosr\` beside `larp.exe` | Folder holding DittoSR's `amd_fidelityfx_dx12.dll` (and its `dittosr.ini`): the upscaler `dittosr` and the frame generator `ditto` in the `F10` menu. Its own frame generation requires `enabled=1` and `frame_gen=1` in `[dittosr]`; restart after editing the INI. DittoSR's frame generation is given the frame without the interface and the interface is put back over its frames unmoved (off with `LARP_FG_HUDLESS=0`). |
+ | `LARP_MOUSE_CAMERA` | `direct`, `1`, `native` / `stick`, `0`, `off` | `direct` (when MnK is on) | Direct 1:1 mouse camera (no stick deadzone/smoothing, automatic fallback in menus/wheels/non-1.0.2.1 builds), ported from Darner. Set to `stick` or `0` to restore right-stick mouse emulation; `LARP_MOUSE_CAMERA_SENS` sets radians per mouse count (default `0.0015`). |
+ | `LARP_WALK_KEY` | key name(s), e.g. `G` | unset (no walk key) | Hold to walk: the left stick is shortened to `LARP_WALK_SCALE`. `walk` in `controls.ini` wins. |
+diff --git a/locales/de.json b/locales/de.json
+index bb05607..aad26f2 100644
+--- a/locales/de.json
++++ b/locales/de.json
+@@ -533,6 +533,8 @@
+         "share.import_failed": "Nicht importiert: {0}",
+         "share.imported": "Importiert: {0} angewendet, {1} übersprungen, {2} ignoriert.",
+         "share.restart": "Einiges braucht einen Neustart.",
++        "status.xess_answers": "XeSS answers.",
++        "status.xess_version_answers": "XeSS {0} answers.",
+         "status.ditto_answers": "DittoSR antwortet.",
+         "status.ditto_version_answers": "{0} antwortet.",
+         "status.dlss_answers": "DLSS aktiv.",
+diff --git a/locales/en.json b/locales/en.json
+index 90ea7ef..622cce4 100644
+--- a/locales/en.json
++++ b/locales/en.json
+@@ -326,7 +326,7 @@
+         "setting.fov_third_on_foot.label": "FOV: third person, on foot",
+         "setting.fov_third_vehicle.about": "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.",
+         "setting.fov_third_vehicle.label": "FOV: third person, vehicle",
+-        "setting.frame_generation.about": "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR or DittoSR upscaling.",
++        "setting.frame_generation.about": "Pictures generated between the title's frames: one to five to each (2x to 6x; FSR and DittoSR make one). Needs DLSS, FSR, DittoSR or XeSS upscaling.",
+         "setting.frame_generation.label": "Frame generation",
+         "setting.frame_generator.about": "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
+         "setting.frame_generator.label": "Frame generator",
+@@ -479,9 +479,9 @@
+         "setting.tree_quality.label": "Tree quality",
+         "setting.tree_tessellation_enabled.about": "Tessellation of trees.",
+         "setting.tree_tessellation_enabled.label": "Tree tessellation",
+-        "setting.upscaler.about": "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) or DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
++        "setting.upscaler.about": "What upscales the picture: NVIDIA DLSS, AMD FSR (FSR 4 on the AMD cards that have it, else FSR 3.1) DittoSR (its folder dittosr beside larp.exe, or LARP_DITTOSR_PATH), or Intel XeSS (its xess folder or LARP_XESS_PATH), in place of the title's own, which renders at two thirds of the output size (off).",
+         "setting.upscaler.label": "Upscaler",
+-        "setting.upscaler_mode.about": "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
++        "setting.upscaler_mode.about": "Render size while DLSS, FSR, DittoSR or XeSS upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
+         "setting.upscaler_mode.label": "Upscaler mode",
+         "setting.upscaler_sharpening.about": "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+         "setting.upscaler_sharpening.label": "Upscaler sharpening",
+@@ -530,6 +530,8 @@
+         "share.import_failed": "Not imported: {0}",
+         "share.imported": "Imported: {0} applied, {1} skipped, {2} ignored.",
+         "share.restart": "Some need a restart.",
++        "status.xess_answers": "XeSS answers.",
++        "status.xess_version_answers": "XeSS {0} answers.",
+         "status.ditto_answers": "DittoSR answers.",
+         "status.ditto_version_answers": "{0} answers.",
+         "status.dlss_answers": "DLSS answers.",
+@@ -539,7 +541,7 @@
+         "status.fg_fsr_active": "FSR generates {0} to each frame ({1}x), by {2}.",
+         "status.fg_most": "Its most is {0}x.",
+         "status.fg_mvfg_active": "MVFG generates {0} to each frame ({1}x).",
+-        "status.fg_needs_upscaler": "Needs the layer's upscaler (DLSS, FSR or DittoSR) on.",
++        "status.fg_needs_upscaler": "Needs the layer's upscaler (DLSS, FSR, DittoSR or XeSS) on.",
+         "status.fg_next_present": "{0}: taken at the title's next present.",
+         "status.fsr_answers": "FSR answers.",
+         "status.fsr_version_answers": "FSR {0} answers.",
+diff --git a/locales/es.json b/locales/es.json
+index c74df94..bc0fc71 100644
+--- a/locales/es.json
++++ b/locales/es.json
+@@ -531,6 +531,8 @@
+         "share.import_failed": "No se importó: {0}",
+         "share.imported": "Importado: {0} aplicados, {1} omitidos, {2} ignorados.",
+         "share.restart": "Algunos necesitan reiniciar.",
++        "status.xess_answers": "XeSS answers.",
++        "status.xess_version_answers": "XeSS {0} answers.",
+         "status.ditto_answers": "DittoSR responde.",
+         "status.ditto_version_answers": "{0} responde.",
+         "status.dlss_answers": "DLSS responde.",
+diff --git a/locales/fr.json b/locales/fr.json
+index 986f627..1107eea 100644
+--- a/locales/fr.json
++++ b/locales/fr.json
+@@ -533,6 +533,8 @@
+         "share.import_failed": "Non importé : {0}",
+         "share.imported": "Importé : {0} appliqués, {1} ignorés, {2} inconnus.",
+         "share.restart": "Certains demandent un redémarrage.",
++        "status.xess_answers": "XeSS answers.",
++        "status.xess_version_answers": "XeSS {0} answers.",
+         "status.ditto_answers": "DittoSR répond.",
+         "status.ditto_version_answers": "{0} répond.",
+         "status.dlss_answers": "DLSS actif.",
+diff --git a/locales/it.json b/locales/it.json
+index 51962cf..b4290c5 100644
+--- a/locales/it.json
++++ b/locales/it.json
+@@ -530,6 +530,8 @@
+         "share.import_failed": "Non importato: {0}",
+         "share.imported": "Importato: {0} applicate, {1} saltate, {2} ignorate.",
+         "share.restart": "Alcune richiedono un riavvio.",
++        "status.xess_answers": "XeSS answers.",
++        "status.xess_version_answers": "XeSS {0} answers.",
+         "status.ditto_answers": "DittoSR risponde.",
+         "status.ditto_version_answers": "{0} risponde.",
+         "status.dlss_answers": "DLSS risponde.",
+diff --git a/locales/pl.json b/locales/pl.json
+index d042040..2c8dc9c 100644
+--- a/locales/pl.json
++++ b/locales/pl.json
+@@ -529,6 +529,8 @@
+         "share.import_failed": "Nie zaimportowano: {0}",
+         "share.imported": "Zaimportowano: zastosowano {0}, pominięto {1}, zignorowano {2}.",
+         "share.restart": "Niektóre wymagają ponownego uruchomienia gry.",
++        "status.xess_answers": "XeSS answers.",
++        "status.xess_version_answers": "XeSS {0} answers.",
+         "status.ditto_answers": "DittoSR aktywny.",
+         "status.ditto_version_answers": "{0} aktywny.",
+         "status.dlss_answers": "DLSS aktywny.",
+diff --git a/locales/pt-BR.json b/locales/pt-BR.json
+index 41ce588..b683348 100644
+--- a/locales/pt-BR.json
++++ b/locales/pt-BR.json
+@@ -529,6 +529,8 @@
+         "share.import_failed": "Não importado: {0}",
+         "share.imported": "Importado: {0} aplicados, {1} pulados, {2} ignorados.",
+         "share.restart": "Alguns precisam de reinício.",
++        "status.xess_answers": "XeSS answers.",
++        "status.xess_version_answers": "XeSS {0} answers.",
+         "status.ditto_answers": "DittoSR responde.",
+         "status.ditto_version_answers": "{0} responde.",
+         "status.dlss_answers": "DLSS responde.",
+diff --git a/locales/ru.json b/locales/ru.json
+index cef0fc3..77805a4 100644
+--- a/locales/ru.json
++++ b/locales/ru.json
+@@ -527,6 +527,8 @@
+     "share.import_failed": "Не импортировано: {0}",
+     "share.imported": "Импорт: применено {0}, пропущено {1}, проигнорировано {2}.",
+     "share.restart": "Часть настроек требует перезапуска.",
++    "status.xess_answers": "XeSS answers.",
++    "status.xess_version_answers": "XeSS {0} answers.",
+     "status.ditto_answers": "DittoSR активен.",
+     "status.ditto_version_answers": "{0} активен.",
+     "status.dlss_answers": "DLSS активен.",
+diff --git a/locales/tr.json b/locales/tr.json
+index 3b0d65b..4afca90 100644
+--- a/locales/tr.json
++++ b/locales/tr.json
+@@ -530,6 +530,8 @@
+         "share.import_failed": "İçe aktarılamadı: {0}",
+         "share.imported": "İçe aktarıldı: {0} uygulandı, {1} atlandı, {2} yok sayıldı.",
+         "share.restart": "Bazıları için yeniden başlatma gerekir.",
++        "status.xess_answers": "XeSS answers.",
++        "status.xess_version_answers": "XeSS {0} answers.",
+         "status.ditto_answers": "DittoSR yanıt veriyor.",
+         "status.ditto_version_answers": "{0} yanıt veriyor.",
+         "status.dlss_answers": "DLSS etkin.",
+diff --git a/locales/zh-CN.json b/locales/zh-CN.json
+index 212ac25..a9cbea2 100644
+--- a/locales/zh-CN.json
++++ b/locales/zh-CN.json
+@@ -329,7 +329,7 @@
+         "setting.fov_third_on_foot.label": "视野：第三人称，步行",
+         "setting.fov_third_vehicle.about": "所乘载具身后视角的宽度（16:9 下的水平角度）。默认值为游戏原值。仅限游戏版本 1.0.2.1。该数值对应游戏的常规视角；游戏镜头本身更宽或更窄时，实际视角也随之变化。",
+         "setting.fov_third_vehicle.label": "视野：第三人称，载具",
+-        "setting.frame_generation.about": "在游戏帧之间生成 1 到 3 帧（2x 到 4x，FSR 固定生成 1 帧）。需开启 DLSS 或 FSR 超分。",
++        "setting.frame_generation.about": "在游戏帧之间生成 1 到 3 帧（2x 到 4x，FSR 固定生成 1 帧）。需开启 DLSS 或 FSR 超分。 (XeSS)",
+         "setting.frame_generation.label": "帧生成",
+         "setting.frame_generator.about": "选择生成中间帧的技术：NVIDIA DLSS 帧生成或 AMD FSR。两者可与任意超分搭配。",
+         "setting.frame_generator.label": "帧生成器",
+@@ -482,9 +482,9 @@
+         "setting.tree_quality.label": "树木品质",
+         "setting.tree_tessellation_enabled.about": "树木曲面细分。",
+         "setting.tree_tessellation_enabled.label": "树木曲面细分",
+-        "setting.upscaler.about": "画面超分辨率技术：NVIDIA DLSS 或 AMD FSR（支持 FSR 4 则用 FSR 4，否则 FSR 3.1），替代游戏自带超分（关闭）。",
++        "setting.upscaler.about": "画面超分辨率技术：NVIDIA DLSS 或 AMD FSR（支持 FSR 4 则用 FSR 4，否则 FSR 3.1），替代游戏自带超分（关闭）。 (XeSS)",
+         "setting.upscaler.label": "超分辨率",
+-        "setting.upscaler_mode.about": "开启 DLSS/FSR 时的渲染比例：质量 0.667、平衡 0.58、性能 0.5、超级性能 0.333（按 16 像素对齐）。",
++        "setting.upscaler_mode.about": "开启 DLSS/FSR 时的渲染比例：质量 0.667、平衡 0.58、性能 0.5、超级性能 0.333（按 16 像素对齐）。 (XeSS)",
+         "setting.upscaler_mode.label": "超分模式",
+         "setting.upscaler_sharpening.about": "超分画面的锐化：FSR 使用自带 RCAS，DLSS 使用 NVIDIA Image Scaling，游戏自带超分下不启用。",
+         "setting.upscaler_sharpening.label": "超分锐化",
+@@ -533,6 +533,8 @@
+         "share.import_failed": "未导入：{0}",
+         "share.imported": "已导入：应用 {0} 项，跳过 {1} 项，忽略 {2} 项。",
+         "share.restart": "部分设置需要重启。",
++        "status.xess_answers": "XeSS 已响应。",
++        "status.xess_version_answers": "XeSS {0} 已响应。",
+         "status.ditto_answers": "DittoSR 已响应。",
+         "status.ditto_version_answers": "{0} 已响应。",
+         "status.dlss_answers": "DLSS 运行中。",
+@@ -542,7 +544,7 @@
+         "status.fg_fsr_active": "FSR 正在为每帧生成 {0} 帧（{1}x），版本 {2}。",
+         "status.fg_most": "最高支持 {0}x。",
+         "status.fg_mvfg_active": "MVFG 正在为每帧生成 {0} 帧（{1}x）。",
+-        "status.fg_needs_upscaler": "需要开启兼容层超分（DLSS 或 FSR）。",
++        "status.fg_needs_upscaler": "需要开启兼容层超分（DLSS 或 FSR）。 (XeSS)",
+         "status.fg_next_present": "{0}：将在游戏下一帧生效。",
+         "status.fsr_answers": "FSR 运行中。",
+         "status.fsr_version_answers": "FSR {0} 运行中。",
+diff --git a/locales/zh-TW.json b/locales/zh-TW.json
+index 8057ace..bbe24cf 100644
+--- a/locales/zh-TW.json
++++ b/locales/zh-TW.json
+@@ -328,7 +328,7 @@
+         "setting.fov_third_on_foot.label": "視野：第三人稱，步行",
+         "setting.fov_third_vehicle.about": "所乘載具身後視角的寬度（16:9 下的水平角度）。預設值為遊戲原值。僅限遊戲版本 1.0.2.1。此數值對應遊戲的一般視角；遊戲鏡頭本身較寬或較窄時，實際視角也隨之變化。",
+         "setting.fov_third_vehicle.label": "視野：第三人稱，載具",
+-        "setting.frame_generation.about": "在遊戲幀之間生成 1 到 3 幀（2x 到 4x，FSR 固定生成 1 幀）。需開啟 DLSS 或 FSR 超分。",
++        "setting.frame_generation.about": "在遊戲幀之間生成 1 到 3 幀（2x 到 4x，FSR 固定生成 1 幀）。需開啟 DLSS 或 FSR 超分。 (XeSS)",
+         "setting.frame_generation.label": "幀生成",
+         "setting.frame_generator.about": "選擇生成中間幀的技術：NVIDIA DLSS 幀生成或 AMD FSR。兩者可與任意超分搭配。",
+         "setting.frame_generator.label": "幀生成器",
+@@ -481,9 +481,9 @@
+         "setting.tree_quality.label": "樹木品質",
+         "setting.tree_tessellation_enabled.about": "樹木曲面細分。",
+         "setting.tree_tessellation_enabled.label": "樹木曲面細分",
+-        "setting.upscaler.about": "畫面超解析度技術：NVIDIA DLSS 或 AMD FSR（支援 FSR 4 則用 FSR 4，否則 FSR 3.1），取代遊戲內建超分（關閉）。",
++        "setting.upscaler.about": "畫面超解析度技術：NVIDIA DLSS 或 AMD FSR（支援 FSR 4 則用 FSR 4，否則 FSR 3.1），取代遊戲內建超分（關閉）。 (XeSS)",
+         "setting.upscaler.label": "超解析度",
+-        "setting.upscaler_mode.about": "開啟 DLSS/FSR 時的算圖比例：品質 0.667、平衡 0.58、效能 0.5、超級效能 0.333（依 16 像素對齊）。",
++        "setting.upscaler_mode.about": "開啟 DLSS/FSR 時的算圖比例：品質 0.667、平衡 0.58、效能 0.5、超級效能 0.333（依 16 像素對齊）。 (XeSS)",
+         "setting.upscaler_mode.label": "超分模式",
+         "setting.upscaler_sharpening.about": "超分畫面的銳化：FSR 使用內建 RCAS，DLSS 使用 NVIDIA Image Scaling，遊戲內建超分下不啟用。",
+         "setting.upscaler_sharpening.label": "超分銳化",
+@@ -532,6 +532,8 @@
+         "share.import_failed": "未匯入：{0}",
+         "share.imported": "已匯入：套用 {0} 項，略過 {1} 項，忽略 {2} 項。",
+         "share.restart": "部分設定需要重新啟動。",
++        "status.xess_answers": "XeSS 已回應。",
++        "status.xess_version_answers": "XeSS {0} 已回應。",
+         "status.ditto_answers": "DittoSR 已回應。",
+         "status.ditto_version_answers": "{0} 已回應。",
+         "status.dlss_answers": "DLSS 運作中。",
+@@ -541,7 +543,7 @@
+         "status.fg_fsr_active": "FSR 正在為每幀生成 {0} 幀（{1}x），版本 {2}。",
+         "status.fg_most": "最高支援 {0}x。",
+         "status.fg_mvfg_active": "MVFG 正在為每幀生成 {0} 幀（{1}x）。",
+-        "status.fg_needs_upscaler": "需要開啟相容層超分（DLSS 或 FSR）。",
++        "status.fg_needs_upscaler": "需要開啟相容層超分（DLSS 或 FSR）。 (XeSS)",
+         "status.fg_next_present": "{0}：將在遊戲下一幀生效。",
+         "status.fsr_answers": "FSR 運作中。",
+         "status.fsr_version_answers": "FSR {0} 運作中。",
