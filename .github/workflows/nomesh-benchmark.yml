@@ -1,7 +1,7 @@
 name: NoMesh benchmark system tests
 on:
   push:
-    branches: [test, fsr-fg-fixes, ff7-fast-benchmark]
+    branches: [test, fsr-fg-fixes, ff7-fast-benchmark, v061-stability-followup]
   workflow_dispatch:
 permissions:
   contents: read

@@ -199,6 +199,33 @@ static CEILING: AtomicU64 = AtomicU64::new(0);
 /// The count of looks at the card ([`crate::cardmem::room`]) that
 /// [`CEILING`] was last set at.
 static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
+static CEILING_ROOM: AtomicU64 = AtomicU64::new(0);
+static CEILING_USED: AtomicU64 = AtomicU64::new(0);
+
+fn pause_recovery_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_STREAM_PAUSE_RECOVER"))
+}
+
+fn recover_ceiling(previous: u64, fresh: u64, used: u64, previous_used: u64, room: u64, previous_room: u64, enabled: bool) -> u64 {
+    if previous == 0 {
+        return fresh;
+    }
+    if enabled && used == previous_used && room > previous_room {
+        return fresh.min(previous.saturating_add(room - previous_room)).max(used);
+    }
+    previous.min(fresh).max(used)
+}
+
+#[test]
+fn recovery_only_credits_new_room_without_pool_growth() {
+    assert_eq!(recover_ceiling(200, 300, 200, 200, 100, 0, true), 300);
+    assert_eq!(recover_ceiling(200, 350, 250, 200, 100, 0, true), 250);
+    assert_eq!(recover_ceiling(250, 220, 200, 200, 20, 50, true), 220);
+    assert_eq!(recover_ceiling(200, 300, 200, 200, 100, 0, false), 200);
+    assert_eq!(recover_ceiling(200, 220, 200, 200, 100, 0, true), 220);
+    assert_eq!(recover_ceiling(200, 300, 200, 200, 100, 100, true), 200);
+}
 /// Loans made since the start ([`Locked::lend`]).
 static LOANS: AtomicU64 = AtomicU64::new(0);
 /// What was said in the streaming pause held now ([`SAID_LENT`],
@@ -529,11 +556,12 @@ impl Locked {
     /// ([`crate::cardmem::room`]): set at the pause's first hand-out or
     /// release with figures of the card, then at every new look lowered to
     /// what that look gives with the use then, never raised and never under
-    /// the use. A ceiling of one look would not see the room fall as the
+    /// the use by default. With opt-in pause recovery, newly reported room
+    /// may restore the ceiling when the pool use has not changed. A ceiling of one look would not see the room fall as the
     /// card's other memory grows over a long pause. Taking a look's room
     /// again with the use grown since would count that growth twice before
     /// the card shows it, so only a new look moves the ceiling, and only
-    /// down: the pool's own loads, once on the card, take from the room what
+    /// down by default: the pool's own loads, once on the card, take from the room what
     /// they add to the use, and leave the sum where it was.
     fn pause_ceiling(&self, look: u64, room: u64) -> u64 {
         let ceiling = CEILING.load(Relaxed);
@@ -542,7 +570,11 @@ impl Locked {
         }
         let used = self.used();
         let fresh = loan_ceiling(used, OWN.load(Relaxed), Some(room));
-        let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(used) };
+        let ceiling = recover_ceiling(
+            ceiling, fresh, used, CEILING_USED.load(Relaxed), room, CEILING_ROOM.load(Relaxed), pause_recovery_enabled(),
+        );
+        CEILING_ROOM.store(room, Relaxed);
+        CEILING_USED.store(used, Relaxed);
         CEILING.store(ceiling, Relaxed);
         CEILING_LOOK.store(look, Relaxed);
         ceiling
@@ -623,6 +655,10 @@ impl Locked {
         let used = self.used();
         // In 64 KiB, as every budget: the ceiling down to one, the use up.
         let held = (ceiling & !0xFFFF).max(used.saturating_add(0xFFFF) & !0xFFFF);
+        if pause_recovery_enabled() && budget < held.min(lowered) {
+            self.set_budget(held.min(lowered));
+            tracing::debug!(budget_mb = mb(budget), new_budget_mb = mb(held.min(lowered)), card_room_mb = mb(room), "streaming pause: recovered budget");
+        }
         if budget > held {
             self.set_budget(held);
             if held < lowered && PAUSE_SAID.fetch_or(SAID_HELD, Relaxed) & SAID_HELD == 0 {

@@ -6057,7 +6057,7 @@ impl State {
                     gfx_srv_param: emu.gfx_srv_param,
                     gfx_bindings,
                     pre_om: Vec::new(),
-                    dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                    dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
                 });
             } else {
                 let mut base = 0u32;
@@ -6084,7 +6084,7 @@ impl State {
                         gfx_srv_param: emu.gfx_srv_param,
                         gfx_bindings: gfx_bindings.clone(),
                         pre_om: Vec::new(),
-                        dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                        dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
                     });
                     base += count;
                 }
@@ -6506,7 +6506,7 @@ impl State {
                 gfx_srv_param: emu.gfx_srv_param,
                 gfx_bindings,
                 pre_om: Vec::new(),
-                dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
             });
             if batching {
                 crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
@@ -8408,6 +8408,7 @@ impl State {
         list: &HostList,
         (kind, stride, max): (u32, u32, u32),
         arguments: u64,
+        available: u64,
         count: Option<u64>,
     ) -> bool {
         if max == 0 {
@@ -8493,7 +8494,7 @@ impl State {
             if max == 0 {
                 return true;
             }
-            crate::mesh_emu::safe_indirect_count(u64::MAX, stride, max, 12)
+            crate::mesh_emu::safe_indirect_count(available, stride, max, 12)
         } else {
             max.max(1)
         };
@@ -8505,6 +8506,10 @@ impl State {
         } else {
             u64::from(stride) * u64::from(records)
         };
+        if len > available {
+            why("arguments outside declared indirect resource");
+            return false;
+        }
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
@@ -8527,7 +8532,7 @@ impl State {
                     return true;
                 }
                 return self.execute_indirect_mesh_emulated(
-                    list, p, stride, max, &args, arguments, counter,
+                    list, p, stride, records, &args, arguments, counter,
                 );
             }
         }

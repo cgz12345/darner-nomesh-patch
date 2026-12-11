@@ -15,3 +15,4 @@ larp-nomesh-release-0.6.1-guards.patch
 larp-nomesh-dittosr-runtime.patch
 larp-nomesh-preview-regression.patch
 larp-nomesh-shader-source-test.patch
+larp-nomesh-stability-followup.patch

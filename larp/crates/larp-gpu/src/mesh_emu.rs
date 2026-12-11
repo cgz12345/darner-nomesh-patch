@@ -363,6 +363,7 @@ pub(crate) struct PendingMeshDraw {
 #[inline]
 pub(crate) fn note_dred(list: &crate::host::HostList, what: impl FnOnce() -> String) {
     if !crate::host::dred_on() {
+        list.trace_close(what);
         return;
     }
     #[cfg(not(feature = "diagnostics"))]

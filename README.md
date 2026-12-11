@@ -143,7 +143,8 @@ Extract the full matching release package into a clean folder and use its launch
 | **NVIDIA Volta (`sm_70`)** | Tesla V100, Titan V | **Tested & Verified** (`LARP_D3D12_DEBUG=1` + live gameplay) |
 | **NVIDIA Pascal (`sm_61`)** | GTX 1060 / 1070 / 1080 / 1080 Ti | **Verified Working** (GTX 1070 8GB: 16 FPS native / 32 FPS FG [#8](https://github.com/cgz12345/larp-nomesh-patch/issues/8); GTX 1080: ~20 FPS with `far` shadows, 0/11 crashes) |
 | **AMD RDNA 1 (`gfx1010`)** | RX 5600 XT / 5700 / 5700 XT | **Community-tested (v0.6.0)**: RX 5700 XT 8 GB reported 40 minutes without crashes, 15–20 FPS outdoors / 20–25 FPS indoors with FG off ([#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14)); another report reached ~1 hour ([#13](https://github.com/cgz12345/larp-nomesh-patch/issues/13)). RX 5600 XT 6 GB reported 20–30 FPS without FG, but progression issues remain on that setup ([#11](https://github.com/cgz12345/larp-nomesh-patch/issues/11)); a separate v0.6.0 test reported four runs with zero GPU crashes, including 80 continuous minutes in the open world at 720p FSR Performance + 2x FG, 17.2 base FPS median, and a manual 2400 MB streaming budget ([#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6#issuecomment-7595279486)). Frequent stutters and VRAM pressure remain. |
-| **AMD Polaris (GCN 4)** | RX 580 8 GB | **Community-reported working** ([#24](https://github.com/cgz12345/larp-nomesh-patch/issues/24)); exact release, driver, FPS, gameplay extent and stability still unconfirmed. |
+| **NVIDIA Maxwell** | GTX 960 4 GB | **Community-reported v0.6.1 gameplay**, 9–14 FPS ([#30](https://github.com/cgz12345/larp-nomesh-patch/issues/30)); not independently verified. |
+| **AMD Polaris (GCN 4)** | RX 580 8 GB | **Unverified** ([#24](https://github.com/cgz12345/larp-nomesh-patch/issues/24)); the author clarified that this was a compatibility question, not a successful test. |
 
 ### AMD RDNA 1 (and Other Untested GPUs): Fix Locally & PRs Welcome
 
@@ -230,6 +231,8 @@ cargo build --locked --release -p larp
 | `LARP_ALLOW_NO_RT` | `0` | Allow running without hardware DXR Tier 1.1 (`1`) |
 | `LARP_RT_MISS` | Auto (`1` on non-DXR-1.1 GPUs) | Lower ray-query sites as clean misses without DXR Tier 1.1 (`0` to disable). Explicit `1` also disables the host RT builder on capable GPUs for same-GPU A/B testing. Eliminates 61 `0x80070057` pipeline refusals and uninitialized VRAM blue/white/rainbow specks (credited to [`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10), GPL-3.0) |
 | `LARP_MESH_EMU_BATCH` | `1` | Enable 3-phase batched mesh emulation (`1` / `0`) |
+| `LARP_STREAM_PAUSE_RECOVER` | `0` | Development-only experiment: recover a paused streaming budget from new VRAM headroom with unchanged pool use. No overcommit; does not help when headroom remains zero. |
+| `LARP_CLOSE_TRACE` | `0` | Development-only bounded CPU trace (last 32 events per list); printed on command-list Close failure. Also enabled by DRED, works without the debug layer. |
 | `LARP_MESH_EMU_COMPACT` | `0` | Opt-in GPU stream compaction → `DrawIndexedInstanced` (`1`); eligible single draws also work when batching is off |
 | `LARP_MESH_ROOT_DELTA` | `0` | Experimental per-root argument updates for batched meshes. Enable for controlled A/B testing; off preserves all-or-nothing rebinding. |
 | `LARP_FOCUS_MASK_CLEAR` | `0` | Experimental focus corruption diagnostic: zeroes discarded 1920x1080 RGBA8/RG8 masks before shader reads. It does not reconstruct focus highlights. |

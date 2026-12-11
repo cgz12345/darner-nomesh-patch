@@ -3739,6 +3739,7 @@ pub(crate) struct HostList {
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
     notes: Mutex<Vec<Note>>,
+    close_trace: Mutex<(u64, std::collections::VecDeque<(u64, String)>)>,
     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
     pix_depth: std::sync::atomic::AtomicU32,
     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
@@ -8296,6 +8297,7 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 notes: Mutex::default(),
+                close_trace: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
                 stamps: OnceLock::new(),
@@ -12369,6 +12371,11 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            let trace = self.close_trace.lock().unwrap_or_else(|e| e.into_inner());
+            for (index, op) in &trace.1 {
+                tracing::error!(list = self.id(), event = *index, operation = %op, "close trace");
+            }
+            drop(trace);
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid (list={}, mesh_used={}, mesh_flushes={}, mesh_batch={}, mesh_compact={})",
                 self.id(), self.mesh_emu_used.load(Ordering::Relaxed), self.mesh_emu_flush_gen(),
@@ -12405,7 +12412,8 @@ impl HostList {
             d.mesh_emu_batch_mask = 0;
             drop(d);
             if !items.is_empty() || !tail.is_empty() {
-                crate::mesh_emu::flush_batch(self, &items, &tail);
+                self.trace_close(|| format!("mesh batch flush={} items={} tail={}", self.mesh_emu_flush_gen(), items.len(), tail.len()));
+            crate::mesh_emu::flush_batch(self, &items, &tail);
                 self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
             }
             items.clear();
@@ -12450,6 +12458,7 @@ impl HostList {
             )
         };
         if !items.is_empty() || !tail.is_empty() {
+            self.trace_close(|| format!("mesh batch flush={} items={} tail={}", self.mesh_emu_flush_gen(), items.len(), tail.len()));
             crate::mesh_emu::flush_batch(self, &items, &tail);
             self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
         }
@@ -12693,6 +12702,7 @@ impl HostList {
             (c.1, c.2) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        *self.close_trace.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
         self.pix_depth.store(0, Ordering::Relaxed);
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -13056,10 +13066,38 @@ impl HostList {
         self.note(what, Some(range));
     }
 
+    pub(crate) fn close_trace_enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| larp_core::switch::on("LARP_CLOSE_TRACE")) || dred_on()
+    }
+
+    pub(crate) fn trace_close(&self, what: impl FnOnce() -> String) {
+        if !Self::close_trace_enabled() {
+            return;
+        }
+        let mut trace = self.close_trace.lock().unwrap_or_else(|e| e.into_inner());
+        let index = trace.0;
+        trace.0 = index.saturating_add(1);
+        if trace.1.len() >= 32 {
+            trace.1.pop_front();
+        }
+        let mut text = what();
+        if let Some((at, _)) = text.char_indices().nth(512) {
+            text.truncate(at);
+        }
+        trace.1.push_back((index, text));
+    }
+
     #[cfg(feature = "diagnostics")]
     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
         if !dred_on() {
-            crate::capture::op(std::ptr::from_ref(self) as usize, what);
+            if Self::close_trace_enabled() {
+                let what = what();
+                self.trace_close(|| what.clone());
+                crate::capture::op(std::ptr::from_ref(self) as usize, || what);
+            } else {
+                crate::capture::op(std::ptr::from_ref(self) as usize, what);
+            }
             return;
         }
         {
@@ -13070,6 +13108,7 @@ impl HostList {
                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
             }
             let what = what();
+            self.trace_close(|| what.clone());
             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
             self.marker(what, range);
             crate::copystat::add(crate::copystat::C::NoteNs, started.elapsed().as_nanos() as u64);
@@ -13085,7 +13124,11 @@ impl HostList {
     #[cfg(not(feature = "diagnostics"))]
     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
         if dred_on() {
-            self.marker(what(), None);
+            let what = what();
+            self.trace_close(|| what.clone());
+            self.marker(what, None);
+        } else {
+            self.trace_close(what);
         }
     }
 
@@ -20229,6 +20272,7 @@ pub(crate) mod pix_test_support {
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
             notes: Mutex::default(),
+            close_trace: Mutex::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]
             stamps: OnceLock::new(),

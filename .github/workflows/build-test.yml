@@ -1,7 +1,7 @@
 name: Build RDNA1 test package
 on:
   push:
-    branches: [test, fsr-fg-fixes]
+    branches: [test, fsr-fg-fixes, v061-stability-followup]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    if: github.ref == 'refs/heads/test' || github.ref == 'refs/heads/fsr-fg-fixes'
+    if: github.ref == 'refs/heads/test' || github.ref == 'refs/heads/fsr-fg-fixes' || github.ref == 'refs/heads/v061-stability-followup'
     runs-on: windows-2025
     timeout-minutes: 45
     env:

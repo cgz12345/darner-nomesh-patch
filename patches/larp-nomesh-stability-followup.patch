@@ -1,0 +1,394 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 8e6afb6..8e9cb7d 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -145,9 +145,10 @@ struct Look {
+     at: Option<Instant>,
+     figures: Option<Figures>,
+     heaps: u64,
++    placed: u64,
+ }
+ 
+-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
++static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
+ 
+ /// The card's room under the target at the last look, with the count of
+ /// looks it is from, in one word ([`room`]): the count in the high 32 bits,
+@@ -219,7 +220,7 @@ fn look() -> (Option<Figures>, u64) {
+     });
+     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
+     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
+-    PLACED_SINCE.store(0, Relaxed);
++    l.placed = 0;
+     (l.frame, l.at) = (frame, Some(Instant::now()));
+     add(LOOKS, 1);
+     if l.figures.is_some_and(|f| f.used > f.target()) {
+@@ -441,12 +442,10 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
+ /// With no figures, it may. What was allowed since the frame's look is
+ /// counted with the use: a load makes many copies between two looks.
+ pub(crate) fn may_place(bytes: u64) -> bool {
+-    let Some(f) = figures() else { return true };
+-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+-    if may {
+-        PLACED_SINCE.fetch_add(bytes, Relaxed);
+-    }
+-    may
++    if figures().is_none() { return true; }
++    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
++    let Some(f) = l.figures else { return true };
++    reserve_placement(&mut l.placed, f, bytes)
+ }
+ 
+ /// Whether the host copies of the title's alias pool share memory as the
+@@ -510,8 +509,26 @@ fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
+ /// size: a card of 10 GB has about 9.)
+ const SHARE_UNDER: u64 = 10 << 30;
+ 
+-/// The bytes [`may_place`] allowed since the last look at the system.
+-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
++fn reserve_placement(placed: &mut u64, f: Figures, bytes: u64) -> bool {
++    let remaining = (f.budget / 10 * 8).saturating_sub(f.used);
++    let Some(next) = placed.checked_add(bytes) else { return false };
++    if next > remaining {
++        return false;
++    }
++    *placed = next;
++    true
++}
++
++#[test]
++fn placement_reservations_do_not_exceed_remaining_memory() {
++    let f = Figures { budget: 1000, system: 1000, used: 700 };
++    let mut placed = 0;
++    assert!(reserve_placement(&mut placed, f, 60));
++    assert!(!reserve_placement(&mut placed, f, 41));
++    assert!(reserve_placement(&mut placed, f, 40));
++    assert_eq!(placed, 100);
++    assert!(!reserve_placement(&mut placed, f, u64::MAX));
++}
+ 
+ // What was given up and what went past the target, since the last line.
+ const LOOKS: usize = 0;
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e4e3711..5686097 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -6057,7 +6057,7 @@ impl State {
+                     gfx_srv_param: emu.gfx_srv_param,
+                     gfx_bindings,
+                     pre_om: Vec::new(),
+-                    dred_label: crate::host::dred_on().then(|| p.name.clone()),
++                    dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
+                 });
+             } else {
+                 let mut base = 0u32;
+@@ -6084,7 +6084,7 @@ impl State {
+                         gfx_srv_param: emu.gfx_srv_param,
+                         gfx_bindings: gfx_bindings.clone(),
+                         pre_om: Vec::new(),
+-                        dred_label: crate::host::dred_on().then(|| p.name.clone()),
++                        dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
+                     });
+                     base += count;
+                 }
+@@ -6506,7 +6506,7 @@ impl State {
+                 gfx_srv_param: emu.gfx_srv_param,
+                 gfx_bindings,
+                 pre_om: Vec::new(),
+-                dred_label: crate::host::dred_on().then(|| p.name.clone()),
++                dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
+             });
+             if batching {
+                 crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+@@ -8408,6 +8408,7 @@ impl State {
+         list: &HostList,
+         (kind, stride, max): (u32, u32, u32),
+         arguments: u64,
++        available: u64,
+         count: Option<u64>,
+     ) -> bool {
+         if max == 0 {
+@@ -8493,7 +8494,7 @@ impl State {
+             if max == 0 {
+                 return true;
+             }
+-            crate::mesh_emu::safe_indirect_count(u64::MAX, stride, max, 12)
++            crate::mesh_emu::safe_indirect_count(available, stride, max, 12)
+         } else {
+             max.max(1)
+         };
+@@ -8505,6 +8506,10 @@ impl State {
+         } else {
+             u64::from(stride) * u64::from(records)
+         };
++        if len > available {
++            why("arguments outside declared indirect resource");
++            return false;
++        }
+         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+             why("arguments outside title buffers");
+             return false;
+@@ -8527,7 +8532,7 @@ impl State {
+                     return true;
+                 }
+                 return self.execute_indirect_mesh_emulated(
+-                    list, p, stride, max, &args, arguments, counter,
++                    list, p, stride, records, &args, arguments, counter,
+                 );
+             }
+         }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 57dd999..aec7738 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3739,6 +3739,7 @@ pub(crate) struct HostList {
+     /// (for device-removed data without marker texts), with the host GPU
+     /// range a copy reads.
+     notes: Mutex<Vec<Note>>,
++    close_trace: Mutex<(u64, std::collections::VecDeque<(u64, String)>)>,
+     /// Open PIX `BeginEvent` depth currently recorded into `list` (for balanced `close`).
+     pix_depth: std::sync::atomic::AtomicU32,
+     /// With `LARP_GPU_TIMING`: a GPU timestamp before each noted command
+@@ -8296,6 +8297,7 @@ impl Host {
+                 queries: crate::query::OnList::default(),
+                 zones: crate::cardzones::OnList::default(),
+                 notes: Mutex::default(),
++                close_trace: Mutex::default(),
+                 pix_depth: std::sync::atomic::AtomicU32::new(0),
+                 #[cfg(feature = "diagnostics")]
+                 stamps: OnceLock::new(),
+@@ -12369,6 +12371,11 @@ impl HostList {
+         }
+         // SAFETY: our list.
+         if let Err(e) = unsafe { self.list.Close() } {
++            let trace = self.close_trace.lock().unwrap_or_else(|e| e.into_inner());
++            for (index, op) in &trace.1 {
++                tracing::error!(list = self.id(), event = *index, operation = %op, "close trace");
++            }
++            drop(trace);
+             fail(format_args!(
+                 "a host command list did not close ({e}): a command recorded into it was invalid (list={}, mesh_used={}, mesh_flushes={}, mesh_batch={}, mesh_compact={})",
+                 self.id(), self.mesh_emu_used.load(Ordering::Relaxed), self.mesh_emu_flush_gen(),
+@@ -12405,7 +12412,8 @@ impl HostList {
+             d.mesh_emu_batch_mask = 0;
+             drop(d);
+             if !items.is_empty() || !tail.is_empty() {
+-                crate::mesh_emu::flush_batch(self, &items, &tail);
++                self.trace_close(|| format!("mesh batch flush={} items={} tail={}", self.mesh_emu_flush_gen(), items.len(), tail.len()));
++            crate::mesh_emu::flush_batch(self, &items, &tail);
+                 self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+             }
+             items.clear();
+@@ -12450,6 +12458,7 @@ impl HostList {
+             )
+         };
+         if !items.is_empty() || !tail.is_empty() {
++            self.trace_close(|| format!("mesh batch flush={} items={} tail={}", self.mesh_emu_flush_gen(), items.len(), tail.len()));
+             crate::mesh_emu::flush_batch(self, &items, &tail);
+             self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+         }
+@@ -12693,6 +12702,7 @@ impl HostList {
+             (c.1, c.2) = (0, false);
+         }
+         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
++        *self.close_trace.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
+         self.pix_depth.store(0, Ordering::Relaxed);
+         {
+             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+@@ -13056,10 +13066,38 @@ impl HostList {
+         self.note(what, Some(range));
+     }
+ 
++    pub(crate) fn close_trace_enabled() -> bool {
++        static ON: OnceLock<bool> = OnceLock::new();
++        *ON.get_or_init(|| larp_core::switch::on("LARP_CLOSE_TRACE")) || dred_on()
++    }
++
++    pub(crate) fn trace_close(&self, what: impl FnOnce() -> String) {
++        if !Self::close_trace_enabled() {
++            return;
++        }
++        let mut trace = self.close_trace.lock().unwrap_or_else(|e| e.into_inner());
++        let index = trace.0;
++        trace.0 = index.saturating_add(1);
++        if trace.1.len() >= 32 {
++            trace.1.pop_front();
++        }
++        let mut text = what();
++        if let Some((at, _)) = text.char_indices().nth(512) {
++            text.truncate(at);
++        }
++        trace.1.push_back((index, text));
++    }
++
+     #[cfg(feature = "diagnostics")]
+     fn note(&self, what: impl FnOnce() -> String, range: Option<(u64, u64)>) {
+         if !dred_on() {
+-            crate::capture::op(std::ptr::from_ref(self) as usize, what);
++            if Self::close_trace_enabled() {
++                let what = what();
++                self.trace_close(|| what.clone());
++                crate::capture::op(std::ptr::from_ref(self) as usize, || what);
++            } else {
++                crate::capture::op(std::ptr::from_ref(self) as usize, what);
++            }
+             return;
+         }
+         {
+@@ -13070,6 +13108,7 @@ impl HostList {
+                 unsafe { self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
+             }
+             let what = what();
++            self.trace_close(|| what.clone());
+             crate::capture::op(std::ptr::from_ref(self) as usize, || what.clone());
+             self.marker(what, range);
+             crate::copystat::add(crate::copystat::C::NoteNs, started.elapsed().as_nanos() as u64);
+@@ -13085,7 +13124,11 @@ impl HostList {
+     #[cfg(not(feature = "diagnostics"))]
+     pub(crate) fn note_program(&self, what: impl FnOnce() -> String) {
+         if dred_on() {
+-            self.marker(what(), None);
++            let what = what();
++            self.trace_close(|| what.clone());
++            self.marker(what, None);
++        } else {
++            self.trace_close(what);
+         }
+     }
+ 
+@@ -20229,6 +20272,7 @@ pub(crate) mod pix_test_support {
+             queries: crate::query::OnList::default(),
+             zones: crate::cardzones::OnList::default(),
+             notes: Mutex::default(),
++            close_trace: Mutex::default(),
+             pix_depth: AtomicU32::new(0),
+             #[cfg(feature = "diagnostics")]
+             stamps: OnceLock::new(),
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 9c7b0f8..592c8d2 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -2430,20 +2430,22 @@ extern "system" fn execute_indirect(
+     let Some((stride, args)) = crate::signature::layout(signature) else {
+         return;
+     };
+-    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, len)| indirect_address(p as u64, len, offset));
++    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, len)| indirect_address(p as u64, len, offset).map(|address| (address, len - offset)));
+     let counter = crate::resource::buffer_bytes(count).and_then(|(p, len)| indirect_address(p as u64, len, count_offset));
+     let mut ran = false;
+     let mut recording = None;
+-    if let ([[kind, ..]], Some(address)) = (args, address)
++    if let ([[kind, ..]], Some((address, available))) = (args, address)
+         && (count.is_null() || counter.is_some())
+     {
+         const DISPATCH: u32 = 2;
+         const DISPATCH_SINGLE: u32 = 105;
+         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+         with_state_mesh_emu(this, |list, s| {
+-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
++            list.trace_close(|| format!("indirect kind={kind} stride={stride} max={max} available={available} binding={:?}", s.indirect_binding()));
++            ran = s.execute_indirect(list, (kind, stride, max), address, available, counter);
+             if !ran {
+                 recording = Some((list.id(), s.indirect_binding()));
++                list.trace_close(|| format!("indirect rejected kind={kind} stride={stride} max={max} available={available} binding={:?}", s.indirect_binding()));
+             }
+             if kind != DISPATCH {
+                 s.queried(list, ran);
+@@ -2470,7 +2472,7 @@ extern "system" fn execute_indirect(
+             stride,
+             ?args,
+             max,
+-            address = ?address.map(|a| format!("{a:#x}")),
++            address = ?address.map(|(a, _)| format!("{a:#x}")),
+             counted = !count.is_null(),
+             ?recording,
+             offset,
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index d656da7..4f82fc9 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -363,6 +363,7 @@ pub(crate) struct PendingMeshDraw {
+ #[inline]
+ pub(crate) fn note_dred(list: &crate::host::HostList, what: impl FnOnce() -> String) {
+     if !crate::host::dred_on() {
++        list.trace_close(what);
+         return;
+     }
+     #[cfg(not(feature = "diagnostics"))]
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 3bbe47f..56c717b 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -199,6 +199,33 @@ static CEILING: AtomicU64 = AtomicU64::new(0);
+ /// The count of looks at the card ([`crate::cardmem::room`]) that
+ /// [`CEILING`] was last set at.
+ static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
++static CEILING_ROOM: AtomicU64 = AtomicU64::new(0);
++static CEILING_USED: AtomicU64 = AtomicU64::new(0);
++
++fn pause_recovery_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| larp_core::switch::on("LARP_STREAM_PAUSE_RECOVER"))
++}
++
++fn recover_ceiling(previous: u64, fresh: u64, used: u64, previous_used: u64, room: u64, previous_room: u64, enabled: bool) -> u64 {
++    if previous == 0 {
++        return fresh;
++    }
++    if enabled && used == previous_used && room > previous_room {
++        return fresh.min(previous.saturating_add(room - previous_room)).max(used);
++    }
++    previous.min(fresh).max(used)
++}
++
++#[test]
++fn recovery_only_credits_new_room_without_pool_growth() {
++    assert_eq!(recover_ceiling(200, 300, 200, 200, 100, 0, true), 300);
++    assert_eq!(recover_ceiling(200, 350, 250, 200, 100, 0, true), 250);
++    assert_eq!(recover_ceiling(250, 220, 200, 200, 20, 50, true), 220);
++    assert_eq!(recover_ceiling(200, 300, 200, 200, 100, 0, false), 200);
++    assert_eq!(recover_ceiling(200, 220, 200, 200, 100, 0, true), 220);
++    assert_eq!(recover_ceiling(200, 300, 200, 200, 100, 100, true), 200);
++}
+ /// Loans made since the start ([`Locked::lend`]).
+ static LOANS: AtomicU64 = AtomicU64::new(0);
+ /// What was said in the streaming pause held now ([`SAID_LENT`],
+@@ -529,11 +556,12 @@ impl Locked {
+     /// ([`crate::cardmem::room`]): set at the pause's first hand-out or
+     /// release with figures of the card, then at every new look lowered to
+     /// what that look gives with the use then, never raised and never under
+-    /// the use. A ceiling of one look would not see the room fall as the
++    /// the use by default. With opt-in pause recovery, newly reported room
++    /// may restore the ceiling when the pool use has not changed. A ceiling of one look would not see the room fall as the
+     /// card's other memory grows over a long pause. Taking a look's room
+     /// again with the use grown since would count that growth twice before
+     /// the card shows it, so only a new look moves the ceiling, and only
+-    /// down: the pool's own loads, once on the card, take from the room what
++    /// down by default: the pool's own loads, once on the card, take from the room what
+     /// they add to the use, and leave the sum where it was.
+     fn pause_ceiling(&self, look: u64, room: u64) -> u64 {
+         let ceiling = CEILING.load(Relaxed);
+@@ -542,7 +570,11 @@ impl Locked {
+         }
+         let used = self.used();
+         let fresh = loan_ceiling(used, OWN.load(Relaxed), Some(room));
+-        let ceiling = if ceiling == 0 { fresh } else { ceiling.min(fresh).max(used) };
++        let ceiling = recover_ceiling(
++            ceiling, fresh, used, CEILING_USED.load(Relaxed), room, CEILING_ROOM.load(Relaxed), pause_recovery_enabled(),
++        );
++        CEILING_ROOM.store(room, Relaxed);
++        CEILING_USED.store(used, Relaxed);
+         CEILING.store(ceiling, Relaxed);
+         CEILING_LOOK.store(look, Relaxed);
+         ceiling
+@@ -623,6 +655,10 @@ impl Locked {
+         let used = self.used();
+         // In 64 KiB, as every budget: the ceiling down to one, the use up.
+         let held = (ceiling & !0xFFFF).max(used.saturating_add(0xFFFF) & !0xFFFF);
++        if pause_recovery_enabled() && budget < held.min(lowered) {
++            self.set_budget(held.min(lowered));
++            tracing::debug!(budget_mb = mb(budget), new_budget_mb = mb(held.min(lowered)), card_room_mb = mb(room), "streaming pause: recovered budget");
++        }
+         if budget > held {
+             self.set_budget(held);
+             if held < lowered && PAUSE_SAID.fetch_or(SAID_HELD, Relaxed) & SAID_HELD == 0 {

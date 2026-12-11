@@ -145,9 +145,10 @@ struct Look {
     at: Option<Instant>,
     figures: Option<Figures>,
     heaps: u64,
+    placed: u64,
 }
 
-static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0 });
+static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, heaps: 0, placed: 0 });
 
 /// The card's room under the target at the last look, with the count of
 /// looks it is from, in one word ([`room`]): the count in the high 32 bits,
@@ -219,7 +220,7 @@ fn look() -> (Option<Figures>, u64) {
     });
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     publish_room(&ROOM_LOOK, l.figures.map(|f| f.target().saturating_sub(f.used)));
-    PLACED_SINCE.store(0, Relaxed);
+    l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
     if l.figures.is_some_and(|f| f.used > f.target()) {
@@ -441,12 +442,10 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    if figures().is_none() { return true; }
+    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(f) = l.figures else { return true };
+    reserve_placement(&mut l.placed, f, bytes)
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -510,8 +509,26 @@ fn packs_on(amd: bool, wine: bool, budget: u64) -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
-/// The bytes [`may_place`] allowed since the last look at the system.
-static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+fn reserve_placement(placed: &mut u64, f: Figures, bytes: u64) -> bool {
+    let remaining = (f.budget / 10 * 8).saturating_sub(f.used);
+    let Some(next) = placed.checked_add(bytes) else { return false };
+    if next > remaining {
+        return false;
+    }
+    *placed = next;
+    true
+}
+
+#[test]
+fn placement_reservations_do_not_exceed_remaining_memory() {
+    let f = Figures { budget: 1000, system: 1000, used: 700 };
+    let mut placed = 0;
+    assert!(reserve_placement(&mut placed, f, 60));
+    assert!(!reserve_placement(&mut placed, f, 41));
+    assert!(reserve_placement(&mut placed, f, 40));
+    assert_eq!(placed, 100);
+    assert!(!reserve_placement(&mut placed, f, u64::MAX));
+}
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;

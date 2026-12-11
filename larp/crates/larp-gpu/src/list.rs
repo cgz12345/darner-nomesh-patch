@@ -2430,20 +2430,22 @@ extern "system" fn execute_indirect(
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
     };
-    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, len)| indirect_address(p as u64, len, offset));
+    let address = crate::resource::buffer_bytes(arguments).and_then(|(p, len)| indirect_address(p as u64, len, offset).map(|address| (address, len - offset)));
     let counter = crate::resource::buffer_bytes(count).and_then(|(p, len)| indirect_address(p as u64, len, count_offset));
     let mut ran = false;
     let mut recording = None;
-    if let ([[kind, ..]], Some(address)) = (args, address)
+    if let ([[kind, ..]], Some((address, available))) = (args, address)
         && (count.is_null() || counter.is_some())
     {
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         with_state_mesh_emu(this, |list, s| {
-            ran = s.execute_indirect(list, (kind, stride, max), address, counter);
+            list.trace_close(|| format!("indirect kind={kind} stride={stride} max={max} available={available} binding={:?}", s.indirect_binding()));
+            ran = s.execute_indirect(list, (kind, stride, max), address, available, counter);
             if !ran {
                 recording = Some((list.id(), s.indirect_binding()));
+                list.trace_close(|| format!("indirect rejected kind={kind} stride={stride} max={max} available={available} binding={:?}", s.indirect_binding()));
             }
             if kind != DISPATCH {
                 s.queried(list, ran);
@@ -2470,7 +2472,7 @@ extern "system" fn execute_indirect(
             stride,
             ?args,
             max,
-            address = ?address.map(|a| format!("{a:#x}")),
+            address = ?address.map(|(a, _)| format!("{a:#x}")),
             counted = !count.is_null(),
             ?recording,
             offset,
