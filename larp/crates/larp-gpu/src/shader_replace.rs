@@ -156,6 +156,7 @@ struct File {
     /// validation) and was set.
     digest_set: bool,
     bindings: Vec<Binding>,
+    fixed_wave: Option<u32>,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -281,8 +282,16 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 }
 
 /// The usable file for program `hash` of `stage`.
+fn wave_compatible(required: Option<u32>, wave64_only: bool) -> bool {
+    !wave64_only || required.is_none_or(|n| n == 64)
+}
+
+fn compatible_wave(file: &File) -> bool {
+    wave_compatible(file.fixed_wave, larp_shader::emit::host_wave64_only())
+}
+
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(|file| pick_rt_variant(file, larp_shader::emit::sites::missed())).and_then(pick_heap_variant)
+    entry(hash, stage).and_then(|file| pick_rt_variant(file, larp_shader::emit::sites::missed())).and_then(pick_heap_variant).filter(|file| compatible_wave(file))
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -791,6 +800,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
     }
     let bindings = bindings(&c)?;
+    let fixed_wave = c.part(FourCC::PSV0).and_then(|part| fixed_wave_requirement(part.data));
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -801,6 +811,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         bytes,
         digest_set,
         bindings,
+        fixed_wave,
         views: Vec::new(),
         heap: false,
         interface: None,
@@ -809,6 +820,17 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         no_ray: None,
     };
     Ok(((hash, stage), file))
+}
+
+fn fixed_wave_requirement(psv: &[u8]) -> Option<u32> {
+    let word = |at: usize| Some(u32::from_le_bytes(psv.get(at..at + 4)?.try_into().ok()?));
+    let info = usize::try_from(word(0)?).ok()?;
+    if info < 24 || info > psv.len().saturating_sub(4) {
+        return None;
+    }
+    let min = word(20)?;
+    let max = word(24)?;
+    (min == max && matches!(min, 4 | 8 | 16 | 32 | 64 | 128)).then_some(min)
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1077,6 +1099,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    if !compatible_wave(file) {
+        tracing::warn!(hash, stage, required = ?file.fixed_wave, "shader replacement refused: fixed wave width unsupported by this Wave64-only host; using translation");
+        return None;
+    }
     // `LARP_RT_MISS` (auto-enabled on cards below DXR Tier 1.1): a replacement that
     // traces acceleration structures would be refused by the host (`0x80070057`) and
     // its dispatches dropped, leaving uninitialized VRAM garbage (rainbow/blue/white
@@ -1330,6 +1356,28 @@ mod tests {
     use super::{NvidiaShadowPolicy, nvidia_shadow_policy};
 
     #[test]
+    fn fixed_wave_sidecars_respect_wave64_only_hosts() {
+        let psv = |min: u32, max: u32| {
+            let mut bytes = [0u8; 28];
+            bytes[..4].copy_from_slice(&24u32.to_le_bytes());
+            bytes[20..24].copy_from_slice(&min.to_le_bytes());
+            bytes[24..28].copy_from_slice(&max.to_le_bytes());
+            bytes
+        };
+        use super::{fixed_wave_requirement as wave, wave_compatible as compatible};
+        assert_eq!(wave(&psv(32, 32)), Some(32));
+        assert_eq!(wave(&psv(64, 64)), Some(64));
+        assert_eq!(wave(&psv(0, u32::MAX)), None);
+        assert_eq!(wave(&psv(32, 64)), None);
+        assert_eq!(wave(&psv(32, 32)[..24]), None);
+        assert_eq!(wave(&psv(0, 0)), None);
+        assert!(!compatible(Some(32), true));
+        assert!(compatible(Some(64), true));
+        assert!(compatible(None, true));
+        assert!(compatible(Some(32), false));
+    }
+
+    #[test]
     fn no_ray_variant_is_only_selected_for_clean_miss_hosts() {
         use super::{File, pick_rt_variant};
         let make = |heap| File {
@@ -1337,6 +1385,7 @@ mod tests {
             bytes: vec![],
             digest_set: false,
             bindings: vec![],
+            fixed_wave: None,
             views: vec![],
             heap,
             interface: None,

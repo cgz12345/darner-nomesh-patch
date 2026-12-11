@@ -123,7 +123,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/d3d12-repro/shadow_no_ray.py $dxc.FullName
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $dxc.FullName -T cs_6_6 -E main -HV 2021 -O3 -D LARP_NO_RAY_TRACING=1 -Fo irradiance_shadow_no_ray.dxil larp/shaders/replace/f607780aa8e502d0.compute.hlsl
+          & $dxc.FullName -T cs_6_6 -E main -HV 2021 -O3 -D LARP_NO_RAY_TRACING=1 -Fo irradiance_shadow_no_ray_native.dxil larp/shaders/replace/f607780aa8e502d0.compute.hlsl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/d3d12-repro/irradiance_miss_test.py --warp-source irradiance_shadow_warp.hlsl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $dxc.FullName -T cs_6_6 -E main -HV 2021 -O3 -D LARP_NO_RAY_TRACING=1 -I larp/shaders/replace -Fo irradiance_shadow_no_ray.dxil irradiance_shadow_warp.hlsl
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify compact prefix ranks
         shell: pwsh
@@ -187,6 +191,10 @@ jobs:
         working-directory: larp
         shell: pwsh
         run: |
+          cargo test --locked -p larp-gpu --lib deferred_close
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib two_way_shape_cache_checks_identity_and_promotes_recent_shape
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'descriptor::stage::range_filter::tests'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib host::copy_stream::tests
@@ -211,7 +219,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'fsr::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked -p larp-gpu --lib 'shader_replace::tests::no_ray_variant'
+          cargo test --locked -p larp-gpu --lib 'shader_replace::tests::'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'dlssfg::frame_inputs_reject'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

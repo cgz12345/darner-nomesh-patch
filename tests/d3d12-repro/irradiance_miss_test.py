@@ -1,11 +1,19 @@
 from pathlib import Path
 import re
+import sys
 import struct
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
 REPLACE = ROOT / "larp/shaders/replace"
+
+
+def warp_source():
+    source = (REPLACE / "f607780aa8e502d0.compute.hlsl").read_text()
+    assert source.count("[WaveSize(32)]\n[numthreads(32, 1, 1)]") == 1
+    assert source.count("WaveGetLaneIndex()") == 3
+    return source.replace("[WaveSize(32)]\n[numthreads(32, 1, 1)]", "[numthreads(32, 1, 1)]").replace("WaveGetLaneIndex()", "gl_LocalInvocationIndex")
 
 
 class IrradianceMiss(unittest.TestCase):
@@ -34,6 +42,13 @@ class IrradianceMiss(unittest.TestCase):
                 result[16 * volume + cell] = .5
             self.assertEqual([i for i, v in enumerate(result) if v == .5], items)
 
+    def test_warp_logical_lanes(self):
+        source = warp_source()
+        self.assertNotIn("WaveGetLaneIndex()", source)
+        self.assertIn("[numthreads(32, 1, 1)]", source)
+        for width in (4, 8, 16, 32):
+            self.assertEqual([((lane // width * width) & ~31) + lane for lane in range(32)], list(range(32)))
+
     def test_regression_scope_is_three_passes_not_every_ray_shader(self):
         sources = {"f22a76fcb967ee59": 5, "b58eb3ca6ee46427": 8, "f607780aa8e502d0": 2}
         for name, count in sources.items():
@@ -48,4 +63,7 @@ class IrradianceMiss(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if len(sys.argv) == 3 and sys.argv[1] == "--warp-source":
+        Path(sys.argv[2]).write_text(warp_source(), encoding="utf-8")
+    else:
+        unittest.main()

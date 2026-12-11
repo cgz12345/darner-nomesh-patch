@@ -1,7 +1,7 @@
 name: Build RDNA1 test package
 on:
   push:
-    branches: [test, fsr-fg-fixes, v061-stability-followup, v063-legacy-barriers]
+    branches: [test, fsr-fg-fixes, v061-stability-followup, v063-legacy-barriers, vodka-perf]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,12 +10,13 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    if: github.ref == 'refs/heads/test' || github.ref == 'refs/heads/fsr-fg-fixes' || github.ref == 'refs/heads/v061-stability-followup' || github.ref == 'refs/heads/v063-legacy-barriers'
+    if: github.ref == 'refs/heads/test' || github.ref == 'refs/heads/fsr-fg-fixes' || github.ref == 'refs/heads/v061-stability-followup' || github.ref == 'refs/heads/v063-legacy-barriers' || github.ref == 'refs/heads/vodka-perf'
     runs-on: windows-2025
     timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
       LARP_COMMIT: ${{ github.sha }}
+      BUILD_PROFILE: ${{ github.ref == 'refs/heads/vodka-perf' && 'vodka-perf' || 'release' }}
     steps:
       - uses: actions/checkout@v4
       - name: Fetch pinned FidelityFX shader sources
@@ -27,9 +28,9 @@ jobs:
         working-directory: larp
         shell: pwsh
         run: |
-          cargo build --locked --release -p larp
+          cargo build --locked --profile $env:BUILD_PROFILE -p larp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path target/release/larp.exe)) { throw 'Executable not produced' }
+          if (-not (Test-Path "target/$env:BUILD_PROFILE/larp.exe")) { throw 'Executable not produced' }
           if (-not (Test-Path target/shader-replace/no-ray)) { throw 'No-ray replacements missing' }
           if (-not (Test-Path target/shader-replace/heap-2097152)) { throw 'Heap variants missing' }
       - name: Obtain verified redistributable runtime from previous package
@@ -66,7 +67,7 @@ jobs:
         run: |
           $stage = 'dist/package'
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
-          Copy-Item larp/target/release/larp.exe $stage
+          Copy-Item "larp/target/$env:BUILD_PROFILE/larp.exe" $stage
           Copy-Item larp/target/shader-replace $stage -Recurse
           Copy-Item previous/unpacked/D3D12, previous/unpacked/fidelityfx $stage -Recurse
           Copy-Item examples/Play-LARP-NoMesh.cmd, examples/Launch-LARP-NoMesh.ps1, README.md, apply.ps1, larp/LICENSE $stage
@@ -96,7 +97,7 @@ jobs:
           Write-Host "Verified $($sourceFiles.Count) package files; SHA256 $sha"
       - uses: actions/upload-artifact@v4
         with:
-          name: larp-nomesh-test-win64
+          name: ${{ github.ref == 'refs/heads/vodka-perf' && 'larp-nomesh-vodka-perf-win64' || 'larp-nomesh-test-win64' }}
           path: |
             dist/larp-nomesh-test-win64.zip
             dist/SHA256SUMS.txt

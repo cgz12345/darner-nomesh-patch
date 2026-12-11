@@ -659,11 +659,38 @@ pub(crate) fn shapes_line(frames: f64) {
     );
 }
 
+#[derive(Clone, Copy)]
+struct CachedShape {
+    hash: u64,
+    number: u32,
+    shape: Shape,
+}
+
+fn cached_shape(ways: &mut [Option<CachedShape>; 2], hash: u64, shape: &Shape) -> Option<u32> {
+    let i = ways.iter().position(|v| v.as_ref().is_some_and(|c| c.hash == hash && &c.shape == shape))?;
+    let n = ways[i]?.number;
+    if i == 1 { ways.swap(0, 1); }
+    Some(n)
+}
+
 thread_local! {
-    /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[test]
+fn two_way_shape_cache_checks_identity_and_promotes_recent_shape() {
+    let a = (false, [1; 14], [2; 14]);
+    let b = (false, [3; 14], [4; 14]);
+    let c = (true, [1; 14], [2; 14]);
+    let mut ways = [Some(CachedShape { hash: 7, number: 1, shape: a }),
+        Some(CachedShape { hash: 7, number: 2, shape: b })];
+    for _ in 0..100 {
+        assert_eq!(cached_shape(&mut ways, 7, &a), Some(1));
+        assert_eq!(cached_shape(&mut ways, 7, &b), Some(2));
+    }
+    assert_eq!(ways[0].unwrap().number, 2);
+    assert_eq!(cached_shape(&mut ways, 7, &c), None);
+    assert_eq!(cached_shape(&mut ways, 8, &a), None);
 }
 
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
@@ -674,10 +701,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let h = shape_hash(&shape);
     let at = h as usize % SHAPE_NUMBERS_KEPT;
-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
-        _ => None,
-    });
+    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| cached_shape(kept.get_mut(at)?, h, &shape));
     if known.is_some() {
         #[cfg(feature = "diagnostics")]
         had(0);
@@ -697,9 +721,11 @@ fn shape_number(shape: Shape) -> Option<u32> {
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+            kept.resize(SHAPE_NUMBERS_KEPT, [None, None]);
         }
-        kept[at] = Some((shape, n));
+        let ways = &mut kept[at];
+        ways[1] = ways[0];
+        ways[0] = Some(CachedShape { hash: h, number: n, shape });
     });
     Some(n)
 }

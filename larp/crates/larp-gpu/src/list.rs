@@ -164,6 +164,7 @@ impl List {
 
 impl Drop for List {
     fn drop(&mut self) {
+        if let Some(host) = &self.host { host.wait_close(); }
         self.discard_hudless();
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
     }
@@ -243,7 +244,9 @@ fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let host = unsafe { (*this.cast::<List>()).host.as_ref() }?;
+    host.wait_close();
+    Some(host)
 }
 
 /// The host list behind a title list, if there is a host GPU. Flushes any
@@ -266,6 +269,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
+    if let Some(host) = &list.host { host.wait_close(); }
     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
 }
 
@@ -288,6 +292,7 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    host.wait_close();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     Some(f(host, &mut state))
 }
@@ -742,6 +747,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if let Some(host) = &list.host { host.wait_close(); }
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -837,6 +843,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if let Some(host) = &list.host { host.wait_close(); }
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -997,7 +1004,7 @@ extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.close();
+        host.close_title();
     }
     S_OK
 }
@@ -1007,6 +1014,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     larp_tracy::title_thread_name("title: records lists");
     let _zone = larp_tracy::zone!("list: reset");
+    let _ = host_list_raw(this);
     crate::dlssfg::discard_recording(this);
     // Every submission of the list has run (submissions are waited for).
     // SAFETY: the title passes one of our lists.

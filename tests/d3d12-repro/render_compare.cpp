@@ -456,7 +456,18 @@ static int irradiance_miss_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature=root.Get(); desc.CS={code.data(),code.size()};
     ComPtr<ID3D12PipelineState> pso;
-    check(dev->CreateComputePipelineState(&desc,IID_PPV_ARGS(&pso)),"irradiance no-ray PSO");
+    D3D12_FEATURE_DATA_D3D12_OPTIONS1 waves{};
+    check(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1,&waves,sizeof(waves)),"irradiance wave capabilities");
+    std::printf("WARP irradiance: wave lanes %u-%u\n",waves.WaveLaneCountMin,waves.WaveLaneCountMax);
+    const HRESULT pso_hr=dev->CreateComputePipelineState(&desc,IID_PPV_ARGS(&pso));
+    if (FAILED(pso_hr)) {
+        for (UINT64 i=0;i<info->GetNumStoredMessages();++i) {
+            SIZE_T n=0; info->GetMessage(i,nullptr,&n);
+            std::vector<char> raw(n); auto* msg=reinterpret_cast<D3D12_MESSAGE*>(raw.data());
+            if (SUCCEEDED(info->GetMessage(i,msg,&n))) std::fprintf(stderr,"%s\n",msg->pDescription);
+        }
+    }
+    check(pso_hr,"irradiance no-ray PSO");
     auto upload=[&](const void* data,UINT64 bytes) {
         auto r=make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(bytes),D3D12_RESOURCE_STATE_GENERIC_READ);
         void* mapped=nullptr;
@@ -464,12 +475,13 @@ static int irradiance_miss_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
         std::memcpy(mapped,data,size_t(bytes)); r->Unmap(0,nullptr);
         return r;
     };
-    std::array<UINT,64> tables{}, shifts{}, regular{}, alternate{}, counts{};
+    std::array<UINT,64> tables{}, shifts{};
+    std::array<UINT,256> regular{}, alternate{}, counts{};
     tables[20]=0; tables[32]=1; tables[33]=2; tables[34]=3;
     tables[37]=4; tables[38]=5; tables[39]=6;
-    for (UINT i=0;i<35;++i) regular[i]=i;
-    alternate[0]=0; alternate[1]=17; alternate[2]=34;
-    counts[0]=35; counts[16]=3;
+    for (UINT i=0;i<35;++i) regular[4*i]=i;
+    alternate[0]=0; alternate[4]=17; alternate[8]=34;
+    counts[0]=35; counts[64]=3;
     std::array<UINT,512> volume{};
     volume[1420/4]=8; volume[1424/4]=8;
     auto bits=[](float x) { UINT u; std::memcpy(&u,&x,4); return u; };
@@ -485,7 +497,7 @@ static int irradiance_miss_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     auto vol=upload(volume.data(),sizeof(volume)), list0=upload(regular.data(),sizeof(regular));
     auto light=upload(sun.data(),sizeof(sun)), count=upload(counts.data(),sizeof(counts));
     auto list1=upload(alternate.data(),sizeof(alternate)), cfg=upload(config.data(),sizeof(config));
-    std::array<float,64> sentinel{}; sentinel.fill(-7.f);
+    std::array<float,256> sentinel{}; sentinel.fill(-7.f);
     auto initial=upload(sentinel.data(),sizeof(sentinel));
     auto outdesc=buffer(sizeof(sentinel)); outdesc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     auto out=make(dev,D3D12_HEAP_TYPE_DEFAULT,outdesc,D3D12_RESOURCE_STATE_COPY_DEST);
@@ -497,16 +509,16 @@ static int irradiance_miss_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     auto handle=[&](UINT i) { auto h=heap->GetCPUDescriptorHandleForHeapStart(); h.ptr+=SIZE_T(i)*step; return h; };
     auto srv=[&](UINT i,ID3D12Resource* r,bool raw) {
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-        d.Format=raw?DXGI_FORMAT_R32_TYPELESS:DXGI_FORMAT_R32_FLOAT;
+        d.Format=raw?DXGI_FORMAT_R32_TYPELESS:DXGI_FORMAT_R32G32B32A32_FLOAT;
         d.ViewDimension=D3D12_SRV_DIMENSION_BUFFER; d.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        d.Buffer.NumElements=UINT(r->GetDesc().Width/4);
+        d.Buffer.NumElements=UINT(r->GetDesc().Width/(raw?4:16));
         d.Buffer.Flags=raw?D3D12_BUFFER_SRV_FLAG_RAW:D3D12_BUFFER_SRV_FLAG_NONE;
         dev->CreateShaderResourceView(r,&d,handle(i));
     };
     srv(0,vol.Get(),true); srv(1,list0.Get(),false); srv(2,light.Get(),true);
     srv(3,count.Get(),false); srv(4,list1.Get(),false); srv(6,cfg.Get(),true);
     D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-    u.Format=DXGI_FORMAT_R32_FLOAT; u.ViewDimension=D3D12_UAV_DIMENSION_BUFFER; u.Buffer.NumElements=64;
+    u.Format=DXGI_FORMAT_R32G32B32A32_FLOAT; u.ViewDimension=D3D12_UAV_DIMENSION_BUFFER; u.Buffer.NumElements=64;
     dev->CreateUnorderedAccessView(out.Get(),nullptr,&u,handle(5));
     D3D12_COMMAND_QUEUE_DESC qd{}; qd.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
     ComPtr<ID3D12CommandQueue> queue;
@@ -547,9 +559,12 @@ static int irradiance_miss_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     const auto* data=static_cast<const float*>(mapped);
     for (UINT mode=0;mode<2;++mode) for (UINT i=0;i<64;++i) {
         const bool active=mode==0?i<35:(i==0||i==17||i==34);
-        if (data[mode*64+i]!=(active?.5f:-7.f)) {
-            std::fprintf(stderr,"irradiance mode=%u probe=%u value=%g\n",mode,i,double(data[mode*64+i]));
-            throw std::runtime_error("irradiance miss or inactive probe output");
+        for (UINT c=0;c<4;++c) {
+            const float value=data[(mode*64+i)*4+c];
+            if (value!=(active?.5f:-7.f)) {
+                std::fprintf(stderr,"irradiance mode=%u probe=%u channel=%u value=%g\n",mode,i,c,double(value));
+                throw std::runtime_error("irradiance miss or inactive probe output");
+            }
         }
     }
     result->Unmap(0,nullptr);

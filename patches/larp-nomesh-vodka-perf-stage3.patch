@@ -1,0 +1,556 @@
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index 9e7bd36..1f44d7e 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -659,11 +659,38 @@ pub(crate) fn shapes_line(frames: f64) {
+     );
+ }
+ 
++#[derive(Clone, Copy)]
++struct CachedShape {
++    hash: u64,
++    number: u32,
++    shape: Shape,
++}
++
++fn cached_shape(ways: &mut [Option<CachedShape>; 2], hash: u64, shape: &Shape) -> Option<u32> {
++    let i = ways.iter().position(|v| v.as_ref().is_some_and(|c| c.hash == hash && &c.shape == shape))?;
++    let n = ways[i]?.number;
++    if i == 1 { ways.swap(0, 1); }
++    Some(n)
++}
++
+ thread_local! {
+-    /// The numbers of the shapes the thread named last, each at the place
+-    /// its words hash to: a shape's number never changes, so the title's
+-    /// creates of placed views mostly find it here, with no lock.
+-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
++    static SHAPE_NUMBERS: std::cell::RefCell<Vec<[Option<CachedShape>; 2]>> = const { std::cell::RefCell::new(Vec::new()) };
++}
++
++#[test]
++fn two_way_shape_cache_checks_identity_and_promotes_recent_shape() {
++    let a = (false, [1; 14], [2; 14]);
++    let b = (false, [3; 14], [4; 14]);
++    let c = (true, [1; 14], [2; 14]);
++    let mut ways = [Some(CachedShape { hash: 7, number: 1, shape: a }),
++        Some(CachedShape { hash: 7, number: 2, shape: b })];
++    for _ in 0..100 {
++        assert_eq!(cached_shape(&mut ways, 7, &a), Some(1));
++        assert_eq!(cached_shape(&mut ways, 7, &b), Some(2));
++    }
++    assert_eq!(ways[0].unwrap().number, 2);
++    assert_eq!(cached_shape(&mut ways, 7, &c), None);
++    assert_eq!(cached_shape(&mut ways, 8, &a), None);
+ }
+ 
+ /// The number of `shape` ([`Views::shape`]): from the thread's own list
+@@ -674,10 +701,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
+     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     let h = shape_hash(&shape);
+     let at = h as usize % SHAPE_NUMBERS_KEPT;
+-    let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
+-        Some(Some((s, n))) if *s == shape => Some(*n),
+-        _ => None,
+-    });
++    let known = SHAPE_NUMBERS.with_borrow_mut(|kept| cached_shape(kept.get_mut(at)?, h, &shape));
+     if known.is_some() {
+         #[cfg(feature = "diagnostics")]
+         had(0);
+@@ -697,9 +721,11 @@ fn shape_number(shape: Shape) -> Option<u32> {
+     };
+     SHAPE_NUMBERS.with_borrow_mut(|kept| {
+         if kept.is_empty() {
+-            kept.resize(SHAPE_NUMBERS_KEPT, None);
++            kept.resize(SHAPE_NUMBERS_KEPT, [None, None]);
+         }
+-        kept[at] = Some((shape, n));
++        let ways = &mut kept[at];
++        ways[1] = ways[0];
++        ways[0] = Some(CachedShape { hash: h, number: n, shape });
+     });
+     Some(n)
+ }
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index 6238fb8..e7b6d22 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
+ use std::hash::{BuildHasherDefault, Hasher};
+ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
+ use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
+-use std::sync::{Arc, Mutex, OnceLock, Weak};
++use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+ 
+ mod range_filter;
+ use range_filter::RangeFilter;
+@@ -1067,7 +1067,7 @@ pub(crate) fn left(start: u64, end: u64) {
+ /// once.
+ const SHARDS: usize = 64;
+ type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
+-static SHARED: [Mutex<Option<Map<Arc<Kept>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
++static SHARED: [RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { RwLock::new(None) }; SHARDS];
+ /// The views of [`SHARED`] with a range: by the record's words, with the
+ /// view. A view is put here and taken out with its map locked, where it is
+ /// put into and taken out of the map (the map's lock first, then this one;
+@@ -1082,7 +1082,7 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
+ }
+ 
+ /// The map of [`SHARED`] the record `key` is in.
+-fn shard(key: u64) -> &'static Mutex<Option<Map<Arc<Kept>>>> {
++fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
+     let mut h = KeyHasher::default();
+     h.write_u64(key);
+     &SHARED[(h.finish() >> 40) as usize % SHARDS]
+@@ -1679,7 +1679,16 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
+     // (A placed texture, or a view that runs past the heap: kept across
+     // frames, by address.)
+     let now = now();
+-    let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
++    {
++        let shared = shard(key).read().unwrap_or_else(|e| e.into_inner());
++        if let Some(found) = shared.as_ref().and_then(|m| m.get(&key))
++            && !found.met.load(Acquire)
++        {
++            touch(&found.used, now);
++            return Got::Staged(Taken::kept(found, Found::Fallback, false));
++        }
++    }
++    let mut shared = shard(key).write().unwrap_or_else(|e| e.into_inner());
+     let shared = shared.get_or_insert_with(Map::default);
+     if let Some(found) = shared.get(&key) {
+         // (A change that met its range said so on it, [`changed`].)
+@@ -2226,7 +2235,7 @@ pub(crate) fn sweep() {
+         // (Retired and let go after the locks, batched with table sweeps.)
+         let mut gone: Vec<Arc<Kept>> = Vec::new();
+         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
+-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
++        if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+             let idle: Vec<u64> = shared
+                 .iter()
+                 .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+@@ -2491,7 +2500,7 @@ pub(crate) fn line(frames: f64) {
+         let mut views: Vec<(bool, bool, Option<u64>, [bool; 3])> = Vec::new();
+         let mut in_pieces = 0u32;
+         for shared in &SHARED {
+-            if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
++            if let Some(shared) = shared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                 views.extend(shared.values().map(|k| {
+                     let texture = super::host::is_texture_view(&k.view);
+                     let unordered = matches!(k.view, View::Placed(true, ..));
+@@ -2523,7 +2532,7 @@ pub(crate) fn line(frames: f64) {
+     let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
+     let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
+     let placed: usize =
+-        SHARED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
++        SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
+     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
+         (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
+     });
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 48678ef..11da68b 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -3652,10 +3652,13 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
+ /// Places of a list's `held_lately`.
+ const HELD_LATELY: usize = 8;
+ 
++mod deferred_close;
++
+ /// A host command list, recorded from allocators of the threads that open
+ /// it (`crate::allocators`).
+ pub(crate) struct HostList {
+     pub(crate) list: ID3D12GraphicsCommandList,
++    close_job: deferred_close::DeferredClose,
+     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
+     /// (`crate::barriers`): cast once when the list is made.
+     pub(crate) list7: ID3D12GraphicsCommandList7,
+@@ -8311,6 +8314,7 @@ impl Host {
+             Ok(HostList {
+                 list,
+                 list7,
++                close_job: Default::default(),
+                 legacy_buffers: Mutex::default(),
+                 deferred: Mutex::default(),
+                 held_lately: Default::default(),
+@@ -12302,6 +12306,12 @@ impl Host {
+     }
+ }
+ 
++impl Drop for HostList {
++    fn drop(&mut self) {
++        self.wait_close();
++    }
++}
++
+ impl HostList {
+     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
+     #[cfg(feature = "diagnostics")]
+@@ -12398,6 +12408,17 @@ impl HostList {
+     }
+ 
+     pub(crate) fn close(&self) {
++        self.close_recording(false);
++    }
++
++    pub(crate) fn close_title(&self) {
++        static ENABLED: OnceLock<bool> = OnceLock::new();
++        let enabled = *ENABLED.get_or_init(|| std::env::var("LARP_DEFER_LISTS").ok().as_deref() == Some("1"));
++        self.close_recording(enabled && self.title);
++    }
++
++    fn close_recording(&self, defer: bool) {
++        self.wait_close();
+         // Flush any deferred emulated mesh draws and return their ring
+         // slots to `COMMON` in one batched barrier before the list's close.
+         self.flush_mesh_emu();
+@@ -12427,8 +12448,23 @@ impl HostList {
+                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+             }
+         }
+-        // SAFETY: our list.
+-        if let Err(e) = unsafe { self.list.Close() } {
++        if defer {
++            let list = self.list.clone();
++            self.close_job.start(move || unsafe { list.Close() }.map_or_else(|e| e.code().0, |_| 0));
++        } else {
++            self.finish_close(unsafe { self.list.Close() });
++        }
++    }
++
++    pub(crate) fn wait_close(&self) {
++        self.close_job.finish(|result| {
++            let code = result.unwrap_or_else(|_| fail(format_args!("deferred command list close worker stopped")));
++            self.finish_close(windows::core::HRESULT(code).ok());
++        });
++    }
++
++    fn finish_close(&self, result: windows::core::Result<()>) {
++        if let Err(e) = result {
+             let trace = self.close_trace.lock().unwrap_or_else(|e| e.into_inner());
+             for (index, op) in &trace.1 {
+                 tracing::error!(list = self.id(), event = *index, operation = %op, "close trace");
+@@ -12656,6 +12692,7 @@ impl HostList {
+     /// submission finished (a host list is submitted again only after
+     /// that), and with the list closed.
+     pub(crate) fn reset(&self) {
++        self.wait_close();
+         #[cfg(feature = "diagnostics")]
+         let started = std::time::Instant::now();
+         self._alive.used();
+@@ -12671,6 +12708,7 @@ impl HostList {
+     /// with nothing recorded since: it is opened, and holds nothing of what
+     /// it held before.
+     pub(crate) fn open(&self) {
++        self.wait_close();
+         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
+             fail(format_args!("a host command list did not reset ({e})"));
+         }
+@@ -12718,6 +12756,7 @@ impl HostList {
+     /// What the list kept for its last recording goes. Only after the
+     /// list's last submission finished.
+     fn clear(&self) {
++        self.wait_close();
+         self._alive.used();
+         self.id.store(fresh_id(), Ordering::Relaxed);
+         self.mesh_emu_holding.store(false, Ordering::Relaxed);
+@@ -20301,6 +20340,7 @@ pub(crate) mod pix_test_support {
+         let host_list = HostList {
+             list,
+             list7,
++            close_job: Default::default(),
+             legacy_buffers: Mutex::default(),
+             deferred: Mutex::default(),
+             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+@@ -20390,6 +20430,23 @@ pub(crate) mod pix_test_support {
+         );
+     }
+ 
++    #[test]
++    fn deferred_close_preserves_command_order_and_joins_before_drop() {
++        let (host, log) = mock_host_list();
++        host.pix_begin_event("pending");
++        host.close_recording(true);
++        host.wait_close();
++        host.wait_close();
++        assert_eq!(*log.ops.lock().unwrap(), vec![MockListPixOp::BeginEvent("pending".to_owned()), MockListPixOp::EndEvent, MockListPixOp::Close]);
++        log.assert_no_failures();
++        drop(host);
++        let (host, log) = mock_host_list();
++        host.close_recording(true);
++        drop(host);
++        assert_eq!(*log.ops.lock().unwrap(), vec![MockListPixOp::Close]);
++        log.assert_no_failures();
++    }
++
+     #[test]
+     fn skippable_after_steps_guards_barriers_queries_and_preserves_untouched() {
+         let (mut host_list, _log) = mock_host_list();
+diff --git a/crates/larp-gpu/src/host/deferred_close.rs b/crates/larp-gpu/src/host/deferred_close.rs
+new file mode 100644
+index 0000000..c9ac606
+--- /dev/null
++++ b/crates/larp-gpu/src/host/deferred_close.rs
+@@ -0,0 +1,190 @@
++use std::sync::{Arc, Mutex, OnceLock, mpsc};
++use std::sync::atomic::{AtomicBool, Ordering::{Acquire, Release}};
++
++type Job = Box<dyn FnOnce() + Send>;
++const MAX_QUEUED: usize = 8;
++
++fn sender() -> &'static mpsc::SyncSender<Job> {
++    static SENDER: OnceLock<mpsc::SyncSender<Job>> = OnceLock::new();
++    SENDER.get_or_init(|| {
++        let (tx, rx) = mpsc::sync_channel::<Job>(MAX_QUEUED);
++        let rx = Arc::new(Mutex::new(rx));
++        let workers = std::thread::available_parallelism().map_or(1, |n| (n.get() / 4).clamp(1, 2));
++        for i in 0..workers {
++            let rx = rx.clone();
++            let _ = std::thread::Builder::new().name(format!("larp-close-{i}")).spawn(move || {
++                loop {
++                    let job = rx.lock().unwrap_or_else(|e| e.into_inner()).recv();
++                    match job {
++                        Ok(run) => run(),
++                        Err(_) => break,
++                    }
++                }
++            });
++        }
++        tx
++    })
++}
++
++#[derive(Default)]
++pub(super) struct DeferredClose {
++    pending: AtomicBool,
++    ticket: Mutex<Option<mpsc::Receiver<i32>>>,
++}
++
++impl DeferredClose {
++    pub(super) fn start(&self, run: impl FnOnce() -> i32 + Send + 'static) {
++        let mut slot = self.ticket.lock().unwrap_or_else(|e| e.into_inner());
++        assert!(!self.pending.load(Acquire));
++        let (tx, rx) = mpsc::sync_channel(1);
++        let job: Job = Box::new(move || { let _ = tx.send(run()); });
++        *slot = Some(rx);
++        self.pending.store(true, Release);
++        match sender().try_send(job) {
++            Ok(()) => {}
++            Err(mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job)) => job(),
++        }
++    }
++
++    pub(super) fn finish(&self, done: impl FnOnce(Result<i32, mpsc::RecvError>)) {
++        if !self.pending.load(Acquire) { return; }
++        let mut slot = self.ticket.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(rx) = slot.take() {
++            done(rx.recv());
++            self.pending.store(false, Release);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
++
++    #[test]
++    fn completion_is_joined_once_before_reuse() {
++        let d = DeferredClose::default();
++        let run = Arc::new(AtomicUsize::new(0));
++        let called = AtomicUsize::new(0);
++        let (release, gate) = mpsc::channel();
++        let releaser = std::thread::spawn(move || {
++            std::thread::sleep(std::time::Duration::from_millis(2));
++            release.send(()).unwrap();
++        });
++        let r = run.clone();
++        d.start(move || { gate.recv().unwrap(); r.fetch_add(1, SeqCst); 37 });
++        std::thread::scope(|scope| {
++            for _ in 0..4 {
++                scope.spawn(|| d.finish(|result| {
++                    assert_eq!(result.unwrap(), 37);
++                    assert_eq!(run.load(SeqCst), 1);
++                    called.fetch_add(1, SeqCst);
++                }));
++            }
++        });
++        releaser.join().unwrap();
++        assert_eq!(called.load(SeqCst), 1);
++        d.start(|| 91);
++        d.finish(|r| assert_eq!(r.unwrap(), 91));
++    }
++
++    #[test]
++    fn bounded_queue_preserves_every_job() {
++        let jobs: Vec<_> = (0..64).map(|_| DeferredClose::default()).collect();
++        let count = Arc::new(AtomicUsize::new(0));
++        for (i, d) in jobs.iter().enumerate() {
++            let c = count.clone();
++            d.start(move || { c.fetch_add(1, SeqCst); i as i32 });
++        }
++        for (i, d) in jobs.iter().enumerate() {
++            d.finish(|r| assert_eq!(r.unwrap(), i as i32));
++        }
++        assert_eq!(count.load(SeqCst), jobs.len());
++    }
++}
++
++#[cfg(all(test, windows))]
++#[test]
++fn deferred_close_warp_readback_matches_sync() {
++    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++    use windows::Win32::Graphics::Direct3D12::*;
++    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
++    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
++    use windows::core::Interface;
++    unsafe {
++        let mut debug: Option<ID3D12Debug> = None;
++        if D3D12GetDebugInterface(&mut debug).is_ok() {
++            if let Some(debug) = debug { debug.EnableDebugLayer(); }
++        }
++        let adapter: IDXGIAdapter = CreateDXGIFactory1::<IDXGIFactory4>().unwrap().EnumWarpAdapter().unwrap();
++        let mut device: Option<ID3D12Device> = None;
++        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
++        let device = device.unwrap();
++        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
++            Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default()
++        }).unwrap();
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 256, Height: 1,
++            DepthOrArraySize: 1, MipLevels: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default()
++        };
++        let make = |heap_type, state| {
++            let heap = D3D12_HEAP_PROPERTIES { Type: heap_type, CreationNodeMask: 1, VisibleNodeMask: 1, ..Default::default() };
++            let mut resource: Option<ID3D12Resource> = None;
++            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut resource).unwrap();
++            resource.unwrap()
++        };
++        let upload = make(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
++        let mut p = std::ptr::null_mut();
++        upload.Map(0, None, Some(&mut p)).unwrap();
++        for i in 0..256usize { p.cast::<u8>().add(i).write((i ^ 0x5a) as u8); }
++        upload.Unmap(0, None);
++        let mut kept = Vec::new();
++        for asynchronous in [false, true, true, true] {
++            let back = make(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
++            let alloc: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
++            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
++            list.CopyBufferRegion(&back, 0, &upload, 0, 256);
++            let pending = DeferredClose::default();
++            if asynchronous {
++                let clone = list.clone();
++                pending.start(move || clone.Close().map_or_else(|e| e.code().0, |_| 0));
++            } else {
++                list.Close().unwrap();
++            }
++            kept.push((alloc, list, back, pending));
++        }
++        let mut commands = Vec::new();
++        for (_, list, _, pending) in &kept {
++            pending.finish(|r| windows::core::HRESULT(r.unwrap()).ok().unwrap());
++            commands.push(Some(list.cast::<ID3D12CommandList>().unwrap()));
++        }
++        queue.ExecuteCommandLists(&commands);
++        let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
++        queue.Signal(&fence, 1).unwrap();
++        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
++        while fence.GetCompletedValue() < 1 {
++            device.GetDeviceRemovedReason().unwrap();
++            assert!(std::time::Instant::now() < deadline);
++            std::thread::yield_now();
++        }
++        device.GetDeviceRemovedReason().unwrap();
++        for (_, _, back, _) in &kept {
++            let mut p = std::ptr::null_mut();
++            back.Map(0, None, Some(&mut p)).unwrap();
++            let bytes = std::slice::from_raw_parts(p.cast::<u8>(), 256);
++            assert!(bytes.iter().enumerate().all(|(i,&v)| v == (i ^ 0x5a) as u8));
++            back.Unmap(0, None);
++        }
++        if let Ok(info) = device.cast::<ID3D12InfoQueue>() {
++            for i in 0..info.GetNumStoredMessages() {
++                let mut size = 0;
++                if info.GetMessage(i, None, &mut size).is_err() || size == 0 { continue; }
++                let mut storage = vec![0u64; size.div_ceil(8)];
++                let message = storage.as_mut_ptr().cast::<D3D12_MESSAGE>();
++                info.GetMessage(i, Some(message), &mut size).unwrap();
++                assert!(!matches!((*message).Severity, D3D12_MESSAGE_SEVERITY_ERROR | D3D12_MESSAGE_SEVERITY_CORRUPTION));
++            }
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 16a4004..8389cd7 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -164,6 +164,7 @@ impl List {
+ 
+ impl Drop for List {
+     fn drop(&mut self) {
++        if let Some(host) = &self.host { host.wait_close(); }
+         self.discard_hudless();
+         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
+     }
+@@ -243,7 +244,9 @@ fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
+         return None;
+     }
+     // SAFETY: the title passes one of our lists.
+-    unsafe { (*this.cast::<List>()).host.as_ref() }
++    let host = unsafe { (*this.cast::<List>()).host.as_ref() }?;
++    host.wait_close();
++    Some(host)
+ }
+ 
+ /// The host list behind a title list, if there is a host GPU. Flushes any
+@@ -266,6 +269,7 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+     // SAFETY: the title passes one of our lists, closed: nothing records
+     // into it.
+     let list = unsafe { &*this.cast::<List>() };
++    if let Some(host) = &list.host { host.wait_close(); }
+     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+ }
+ 
+@@ -288,6 +292,7 @@ pub(crate) fn with_recording<R>(
+     // SAFETY: one of our lists, by its table.
+     let list = unsafe { &*this.cast::<List>() };
+     let host = list.host.as_ref()?;
++    host.wait_close();
+     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+     Some(f(host, &mut state))
+ }
+@@ -742,6 +747,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+         // SAFETY: one of our lists, closed and submitted: nothing records
+         // into it until the title resets it.
+         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
++        if let Some(host) = &list.host { host.wait_close(); }
+         let Some(host) = list.host.replace(fresh) else {
+             continue;
+         };
+@@ -837,6 +843,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+         // SAFETY: one of our lists, closed and submitted: nothing records
+         // into it until the title resets it.
+         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
++        if let Some(host) = &list.host { host.wait_close(); }
+         let Some(host) = list.host.replace(fresh) else {
+             continue;
+         };
+@@ -997,7 +1004,7 @@ extern "system" fn close(this: This) -> HRESULT {
+     let _zone = larp_tracy::zone!("list: close");
+     if let Some(host) = host_list(this) {
+         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+-        host.close();
++        host.close_title();
+     }
+     S_OK
+ }
+@@ -1007,6 +1014,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
+     }
+     larp_tracy::title_thread_name("title: records lists");
+     let _zone = larp_tracy::zone!("list: reset");
++    let _ = host_list_raw(this);
+     crate::dlssfg::discard_recording(this);
+     // Every submission of the list has run (submissions are waited for).
+     // SAFETY: the title passes one of our lists.
