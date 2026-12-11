@@ -16,7 +16,7 @@ class Visibility(unittest.TestCase):
         gather = source.split("void gather(", 1)[1].split("#ifdef AIR", 1)[0]
         before_last_barrier = gather.rsplit("GroupMemoryBarrierWithGroupSync();", 1)[0]
         self.assertNotIn("return", before_last_barrier)
-        self.assertIn("if (valid)", before_last_barrier)
+        self.assertIn("if (valid && tile<count)", before_last_barrier)
         self.assertIn("at.x < grid.x && at.y < grid.y", gather)
         self.assertEqual(gather.count("GroupMemoryBarrierWithGroupSync();"), 2)
 

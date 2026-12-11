@@ -47,3 +47,4 @@ larp-nomesh-spatial-lighting-fg-disocclusion.patch
 larp-nomesh-view-light-ao.patch
 larp-nomesh-world-light-coherent-gather.patch
 larp-nomesh-packed-light-gather.patch
+larp-nomesh-packed-gather-uniform-barrier.patch

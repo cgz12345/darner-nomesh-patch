@@ -54,18 +54,24 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/frame-pipeline-report.py --baseline baseline.csv --candidate candidate.csv --assert-reproduction --output frame-report.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $env:LARP_FIXTURE_COHERENT = '1'
-          & .\frame_pipeline.exe --frame candidate.hlsl coherent 256 144 warp
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/frame-pipeline-report.py --baseline candidate.csv --candidate coherent.csv --output coherent-report.json
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item Env:LARP_FIXTURE_COHERENT
           $env:LARP_FIXTURE_WORLD = '1'
           & .\frame_pipeline.exe --frame candidate.hlsl world 256 144 warp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/frame-pipeline-report.py --baseline candidate.csv --candidate world.csv --require-improvement --output world-report.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_FIXTURE_CUT = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl cut 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import csv; rows=list(csv.DictReader(open('cut.csv'))); assert all(abs(float(r['actual_red']))<.01 for r in rows[17:23]),'stale reflection after frame discontinuity'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:LARP_FIXTURE_CUT
+          Remove-Item Env:LARP_FIXTURE_WORLD
           $env:LARP_FIXTURE_COHERENT = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl coherent 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline candidate.csv --candidate coherent.csv --output coherent-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_FIXTURE_WORLD = '1'
           & .\frame_pipeline.exe --frame candidate.hlsl combined 256 144 warp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/frame-pipeline-report.py --baseline baseline.csv --candidate combined.csv --require-improvement --output combined-report.json
@@ -81,6 +87,7 @@ jobs:
             frame-report.json
             coherent.csv
             coherent-report.json
+            cut.csv
             world.csv
             world-report.json
             combined.csv

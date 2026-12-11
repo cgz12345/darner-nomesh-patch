@@ -1047,7 +1047,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
 #else
     uint count=CELLS;
 #endif
-    for (uint tile = 0; tile < count; tile += 128) {
+    for (uint tile = 0; tile < CELLS; tile += 128) {
         uint idx = tile + tid;
 #ifdef COHERENT_GATHER
         if(idx<count) {
@@ -1059,7 +1059,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
         sh_clight[tid] = cells[idx].rgb;
 #endif
         GroupMemoryBarrierWithGroupSync();
-        if (valid) {
+        if (valid && tile<count) {
             for (uint k = 0; k < min(128u,count-tile); k++) {
                 float4 c=sh_cpos[k];
                 float3 L=sh_clight[k];

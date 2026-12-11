@@ -93,7 +93,7 @@ static int frame_pipeline_test(ID3D12Device* dev, ID3D12InfoQueue* info, const c
         float pitch=angle*3.14159265358979323846f/180.f,sp=std::sin(pitch),cp=std::cos(pitch);
         UINT words[40]{};auto f=[&](UINT n,float v){std::memcpy(words+n,&v,4);};
         f(0,.72f);f(2,1.f);f(3,.6f);f(4,.1f);f(5,.45f);words[6]=w;words[7]=h;f(8,.04f);f(9,4.f);f(13,1.f);
-        words[15]=i+1;words[17]=1;f(18,.1f);f(19,.45f);f(20,co);f(22,-si);f(24,-si*sp);f(25,cp);f(26,-co*sp);f(28,si*cp);f(29,sp);f(30,co*cp);f(33,1.5f);f(35,1);f(36,1000);f(37,float(w)/h);words[38]=1;words[39]=i*100;
+        words[15]=i+1+(GetEnvironmentVariableA("LARP_FIXTURE_CUT",nullptr,0)!=0 && i>=17?5:0);words[17]=1;f(18,.1f);f(19,.45f);f(20,co);f(22,-si);f(24,-si*sp);f(25,cp);f(26,-co*sp);f(28,si*cp);f(29,sp);f(30,co*cp);f(33,1.5f);f(35,1);f(36,1000);f(37,float(w)/h);words[38]=1;words[39]=i*100;
         auto start=std::chrono::steady_clock::now();
         check(alloc->Reset(),"fixture reset allocator");check(list->Reset(alloc.Get(),nullptr),"fixture reset list");ID3D12DescriptorHeap* hs[]={heap.Get()};list->SetDescriptorHeaps(1,hs);
         list->SetComputeRootSignature(root.Get());list->SetComputeRoot32BitConstants(0,40,words,0);
