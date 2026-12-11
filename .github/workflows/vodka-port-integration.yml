@@ -100,7 +100,16 @@ jobs:
         working-directory: vodka-integration
         shell: pwsh
         run: |
+          cargo test --locked -p larp-gpu --lib texture_heap_tracking_warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib legacy_warp_copy_and_texture_transitions -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run emulated mesh indirect preparation regression
+        working-directory: vodka-integration
+        shell: pwsh
+        run: |
+          $env:LARP_D3D12_DEBUG = '1'
+          cargo test --locked -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build Vodka 0.7.1 candidate
         working-directory: vodka-integration
@@ -182,8 +191,14 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm tauri build --no-bundle
+          pnpm build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:VODKA_BUILD_ID = "$($env:GITHUB_SHA.Substring(0,12))-launcher"
+          Push-Location src-tauri
+          cargo build --locked --release
+          $result = $LASTEXITCODE
+          Pop-Location
+          if ($result -ne 0) { exit $result }
           if (-not (Test-Path src-tauri/target/release/larp-launcher.exe)) { throw 'Launcher executable not produced' }
           New-Item -ItemType Directory -Force ../../launcher-dist | Out-Null
           Copy-Item src-tauri/target/release/larp-launcher.exe ../../launcher-dist/vodka-launcher.exe

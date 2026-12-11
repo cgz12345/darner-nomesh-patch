@@ -1,0 +1,420 @@
+diff --git a/crates/larp-gpu/d3d12ma/shim.cpp b/crates/larp-gpu/d3d12ma/shim.cpp
+index e01f60f..6c10ea4 100644
+--- a/crates/larp-gpu/d3d12ma/shim.cpp
++++ b/crates/larp-gpu/d3d12ma/shim.cpp
+@@ -22,10 +22,65 @@
+ // The piece is the texture's private data, so it goes back to the allocator when the host destroys
+ // the texture, whoever held it last.
+ #include "D3D12MemAlloc.h"
++#include <atomic>
++#include <mutex>
++#include <new>
++#include <unordered_map>
+ 
+ // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
+ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
+ 
++static const GUID PIECE_SELF = { 0x7a1d2f60, 0x4c8b, 0x4e3a, { 0x9f, 0x5d, 0x6b, 0x8c, 0x1e, 0x0a, 0x2d, 0x73 } };
++
++static std::atomic<int> g_track{0};
++static std::mutex g_used_mutex;
++static std::unordered_map<ID3D12Heap*, UINT64> g_used;
++
++class Piece final : public IUnknown {
++public:
++    Piece(D3D12MA::Allocation* allocation, ID3D12Heap* heap, UINT64 bytes) : allocation_(allocation), heap_(heap), bytes_(bytes) {
++        if (heap_) {
++            std::lock_guard<std::mutex> lock(g_used_mutex);
++            g_used[heap_] += bytes_;
++        }
++    }
++    ~Piece() {
++        if (heap_) {
++            std::lock_guard<std::mutex> lock(g_used_mutex);
++            auto it = g_used.find(heap_);
++            if (it != g_used.end()) {
++                if (it->second <= bytes_) g_used.erase(it);
++                else it->second -= bytes_;
++            }
++        }
++        allocation_->Release();
++    }
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
++        if (!out) return E_POINTER;
++        if (IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, PIECE_SELF)) {
++            *out = static_cast<IUnknown*>(this);
++            AddRef();
++            return S_OK;
++        }
++        *out = nullptr;
++        return E_NOINTERFACE;
++    }
++    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
++    ULONG STDMETHODCALLTYPE Release() override {
++        ULONG refs = --refs_;
++        if (!refs) delete this;
++        return refs;
++    }
++    ID3D12Heap* heap() const { return heap_; }
++    UINT64 bytes() const { return bytes_; }
++
++private:
++    std::atomic<ULONG> refs_{1};
++    D3D12MA::Allocation* allocation_;
++    ID3D12Heap* heap_;
++    UINT64 bytes_;
++};
++
+ struct Heaps {
+     D3D12MA::Allocator* allocator;
+     // Size-segregated pools to bound external fragmentation:
+@@ -153,6 +208,18 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
+     }
+     if (FAILED(hr)) return hr;
+     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
++    if (SUCCEEDED(hr) && g_track.load(std::memory_order_relaxed)) {
++        Piece* held = new (std::nothrow) Piece(piece, *how == 2 ? nullptr : piece->GetHeap(), piece->GetSize());
++        if (held) {
++            hr = (*texture)->SetPrivateDataInterface(PIECE, held);
++            held->Release();
++            if (FAILED(hr)) {
++                (*texture)->Release();
++                *texture = nullptr;
++            }
++            return hr;
++        }
++    }
+     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+     // The texture holds the piece now; where it does not, this gives the piece back.
+     piece->Release();
+@@ -227,3 +294,29 @@ extern "C" void larp_d3d12ma_destroy(Heaps* heaps) {
+     heaps->allocator->Release();
+     delete heaps;
+ }
++
++extern "C" UINT64 larp_d3d12ma_texture_heap(ID3D12Resource* texture, UINT64* bytes) {
++    *bytes = 0;
++    IUnknown* data = nullptr;
++    UINT size = sizeof(data);
++    if (!texture || FAILED(texture->GetPrivateData(PIECE, &size, &data)) || !data) return 0;
++    UINT64 at = 0;
++    Piece* piece = nullptr;
++    if (SUCCEEDED(data->QueryInterface(PIECE_SELF, reinterpret_cast<void**>(&piece)))) {
++        at = reinterpret_cast<UINT64>(piece->heap());
++        *bytes = piece->bytes();
++        piece->Release();
++    }
++    data->Release();
++    return at;
++}
++
++extern "C" UINT64 larp_d3d12ma_heap_used(UINT64 heap) {
++    std::lock_guard<std::mutex> lock(g_used_mutex);
++    auto it = g_used.find(reinterpret_cast<ID3D12Heap*>(heap));
++    return it == g_used.end() ? 0 : it->second;
++}
++
++extern "C" void larp_d3d12ma_set_tracking(int enabled) {
++    g_track.store(enabled != 0, std::memory_order_relaxed);
++}
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 825bff1..2118fbc 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -6641,7 +6641,7 @@ impl State {
+         } else {
+             let map_before = list.mesh_emu_take_slot_map(slot.index);
+             crate::mesh_emu::transition(l, &slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-            (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
++            if safe_max == 1 { (0, bufs.dummy_srv_va) } else { (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va) }
+         };
+         unsafe {
+             if single {
+@@ -6792,7 +6792,7 @@ impl State {
+         } else {
+             (args_base, 0u32, 0u32)
+         };
+-        let split = safe_max == 1 && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
++        let split = safe_max == 1 && (!emu.info.reads_group_id || emu.cs_base_param.is_some()) && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
+         if !split
+             && let Some(fast) = emu.fast.as_ref()
+             && emu.fast_indirect_safe
+@@ -6982,7 +6982,7 @@ impl State {
+             unsafe {
+                 l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                 if let Some(base_param) = emu.cs_base_param {
+-                    let base_val = if single_fast {
++                    let base_val = if safe_max == 1 {
+                         first_group
+                     } else {
+                         larp_shader::emit::INDIRECT_SLOT_MAP_FLAG
+@@ -6990,7 +6990,7 @@ impl State {
+                     l.SetComputeRoot32BitConstant(base_param, base_val, 0);
+                 }
+                 if let Some(map_param) = emu.cs_map_param {
+-                    let map_va = if single_fast {
++                    let map_va = if safe_max == 1 {
+                         bufs.dummy_srv_va
+                     } else {
+                         slot.slot_map_va
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index 0e5d22b..cb6dfbf 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -1311,8 +1311,9 @@ void main() {
+     // Fast path for single-record indirect mesh dispatches without a count
+     // buffer (nearly 100% of GTA VI's indirect mesh draws): no loop and no
+     // slot_map writes 鈥?the mesh CS uses local_group directly (base_group = 0).
+-    if (max_cmds == 1u && has_count_buf == 0u) {
+-        uint gx = args_buf.Load(args_offset);
++    if (max_cmds == 1u) {
++        uint gx = 0;
++        if (has_count_buf == 0u || count_buf.Load(count_offset) != 0u) gx = args_buf.Load(args_offset);
+         uint emitted = (gx > first_group && gx <= 65535u) ? min(gx - first_group, group_cap) : 0u;
+         out_ind.Store3(0, uint3(emitted, 1, 1));
+         out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
+@@ -2491,10 +2492,10 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+         unsafe { h.device.CreateDepthStencilView(&dsv_tex, None, dsv_cpu) };
+ 
+         use crate::hostmem::Pool;
+-        let (args, args_data) = h.upload_buffer(Pool::Upload, 8).expect("args");
++        let (args, args_data) = h.upload_buffer(Pool::Upload, 12).expect("args");
+         let args_va = unsafe { args.GetGPUVirtualAddress() };
+         unsafe {
+-            std::ptr::copy_nonoverlapping([2u32, 3].as_ptr().cast::<u8>(), args_data, 8);
++            std::ptr::copy_nonoverlapping([2u32, 3, 0].as_ptr().cast::<u8>(), args_data, 12);
+         }
+         let group_bytes = emu.group_bytes();
+         let mut words = vec![0u32; (5 * group_bytes / 4) as usize];
+@@ -2573,7 +2574,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+         for i in 0..128u32 {
+             let slot = bufs.slot(i as usize % bufs.slot_count());
+             let direct = i % 4 == 0;
+-            let groups = if direct { 5 } else { 2 };
++            let counted_window = !compact && i % 16 == 0;
++            let counted_zero = !compact && i % 16 == 8;
++            let groups = if counted_window { 1 } else if counted_zero { 0 } else if direct { 5 } else { 2 };
+             transition(&list, &slot.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+             unsafe { list.CopyBufferRegion(&slot.output, 0, &output, 0, output_bytes) };
+             transition(&list, &slot.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+@@ -2640,7 +2643,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+                 unsafe {
+                     if direct {
+                         transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+-                        let c = [2u32, 4, 5, emu.max_primitives, 0, 0, u32::from(i % 8 == 0), 0];
++                        let c = if counted_window || counted_zero { [1u32, 4, 5, emu.max_primitives, 0, if counted_zero { 8 } else { 0 }, 1, 1] } else { [2u32, 4, 5, emu.max_primitives, 0, 0, u32::from(i % 8 == 0), 0] };
+                         list.SetComputeRootSignature(&bufs.prep_root);
+                         list.SetPipelineState(&bufs.prep_pso);
+                         list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
+@@ -2742,7 +2745,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+         unsafe { readback.Map(0, None, Some(&mut data)).expect("readback map") };
+         let results = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), (128 * read_stride / 4) as usize) };
+         for (i, result) in results.chunks_exact((read_stride / 4) as usize).enumerate() {
+-            let groups = if i % 4 == 0 { 5u32 } else { 2 };
++            let counted_window = !compact && i % 16 == 0;
++            let counted_zero = !compact && i % 16 == 8;
++            let groups = if counted_window { 1u32 } else if counted_zero { 0 } else if i % 4 == 0 { 5 } else { 2 };
+             if indexed {
+                 if i % 4 != 0 || !inline_indices {
+                     assert_eq!(&result[..6], &[groups * 64 * 3, 1, 0, 0, 0, groups * 64]);
+@@ -2768,13 +2773,13 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
+                 assert_eq!(&result[..3], &[groups, 1, 1]);
+                 assert_eq!(&result[4..8], &[groups * emu.max_primitives * 3, 1, 0, 0]);
+                 assert_eq!(result[8], 0, "indexed StartInstanceLocation for draw {i}");
+-                if i % 4 == 0 {
++                if i % 4 == 0 && !counted_window && !counted_zero {
+                     assert_eq!(&result[9..14], &[0, 1, 0, 1, 2], "group map for draw {i}");
+                 }
+             }
+         }
+         unsafe { readback.Unmap(0, None) };
+-        eprintln!("mesh E2E: 128 nonempty draws, indirect argument/readback assertions, compact={compact}: PASSED!");
++        eprintln!("mesh E2E: 128 draws (including counted/split/zero), indirect argument/readback assertions, compact={compact}: PASSED!");
+ 
+     }
+ }
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index cb310a5..5c8e154 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -1808,6 +1808,9 @@ impl Store {
+         }
+         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+         let mut free = heaps.saturating_sub(taken) + going;
++        if free < asked && crate::texheap::kept_by_heap() {
++            free += self.drop_by_heap(frame, asked - free);
++        }
+         while free < asked {
+             let Some(bytes) = self.drop_oldest(frame, asked - free) else { break };
+             free += bytes;
+@@ -1830,6 +1833,26 @@ impl Store {
+                 .filter_map(|(&since, name)| self.by_name.get(name).map(|s| (since, s.bytes)))
+                 .min_by_key(|&(since, bytes)| eviction_order(since, bytes, needed))?.0
+         };
++        self.drop_at(frame, since)
++    }
++
++    fn drop_by_heap(&mut self, frame: u64, need: u64) -> u64 {
++        let mut groups: HashMap<u64, (u64, Vec<(u64, u64)>)> = HashMap::new();
++        for (&since, name) in &self.kept {
++            let Some(s) = self.by_name.get(name) else { continue };
++            let Some((heap, allocated)) = s.hosted.made().and_then(crate::texheap::heap_of) else { continue };
++            let group = groups.entry(heap).or_default();
++            group.0 = group.0.saturating_add(allocated);
++            group.1.push((since, s.bytes));
++        }
++        let candidates = groups.into_iter().filter_map(|(heap, (allocated, ticks))| {
++            let used = crate::texheap::heap_used(heap);
++            (used != 0 && allocated <= used).then_some((used, allocated == used, ticks))
++        }).collect();
++        heap_plan(candidates, need).into_iter().filter_map(|since| self.drop_at(frame, since)).sum()
++    }
++
++    fn drop_at(&mut self, frame: u64, since: u64) -> Option<u64> {
+         let name = self.kept.remove(&since)?;
+         let s = self.by_name.remove(&name)?;
+         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+@@ -3063,3 +3086,29 @@ fn trim_due(last: Option<(u64, u64)>, frame: u64, now: u64) -> bool {
+ fn eviction_order(since: u64, bytes: u64, needed: u64) -> (bool, u64, u64) {
+     (bytes < needed, if bytes >= needed { bytes } else { u64::MAX - bytes }, since)
+ }
++
++fn heap_plan(mut heaps: Vec<(u64, bool, Vec<(u64, u64)>)>, mut need: u64) -> Vec<u64> {
++    heaps.sort_unstable_by_key(|h| (!h.1, h.0, h.2.first().map_or(u64::MAX, |t| t.0)));
++    let mut plan = Vec::new();
++    for (_, whole, ticks) in heaps {
++        if need == 0 {
++            break;
++        }
++        for (since, bytes) in ticks {
++            if need == 0 && !whole {
++                break;
++            }
++            plan.push(since);
++            need = need.saturating_sub(bytes);
++        }
++    }
++    plan
++}
++
++#[test]
++fn heap_eviction_prefers_releasable_heaps() {
++    let heaps = || vec![(3, false, vec![(1, 2)]), (10, true, vec![(2, 4), (3, 6)]), (30, false, vec![(5, 20)])];
++    assert_eq!(heap_plan(heaps(), 3), vec![2, 3]);
++    assert_eq!(heap_plan(heaps(), 15), vec![2, 3, 1, 5]);
++    assert!(heap_plan(heaps(), 0).is_empty());
++}
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 7dfa83f..8434002 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -52,7 +52,7 @@ const RECORD: usize = 32;
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging, UI/presentation toggles, stall and crash
+ /// diagnostics, and this switch itself.
+-const RUNTIME_ONLY: [&str; 26] = [
++const RUNTIME_ONLY: [&str; 33] = [
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+     "LARP_KEEP_DRAWN_PIPELINES",
+@@ -79,6 +79,13 @@ const RUNTIME_ONLY: [&str; 26] = [
+     "LARP_VSYNC",
+     "LARP_TEARING",
+     "LARP_MOUSE_RAW_THREAD",
++    "LARP_KEPT_BY_HEAP",
++    "LARP_MESH_INDIRECT_SPLIT",
++    "LARP_BENCH_CSV",
++    "LARP_BENCH_CPU",
++    "LARP_CARD_MESH_PIPELINES",
++    "LARP_MESH_SCOPED_BARRIERS",
++    "LARP_MESH_ROOT_DELTA",
+ ];
+ /// Nor do those with these prefixes.
+ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index ae07794..fdc7b2f 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -43,6 +43,9 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
+ use windows::core::{HRESULT, Interface};
+ 
+ unsafe extern "C" {
++    fn larp_d3d12ma_set_tracking(enabled: i32);
++    fn larp_d3d12ma_texture_heap(texture: *mut c_void, bytes: *mut u64) -> u64;
++    fn larp_d3d12ma_heap_used(heap: u64) -> u64;
+     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+     fn larp_d3d12ma_texture(
+         heaps: *mut c_void,
+@@ -106,6 +109,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                     let mut allocator = std::ptr::null_mut();
++                    larp_d3d12ma_set_tracking(i32::from(kept_by_heap()));
+                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                     Ok(Allocator { raw: allocator, block })
+                 })()
+@@ -233,3 +237,64 @@ mod tests {
+         assert_eq!(select_block_size(Some("257"), false), BLOCK);
+     }
+ }
++
++
++pub(crate) fn kept_by_heap() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_KEPT_BY_HEAP").is_some_and(|v| v == "1"))
++}
++
++pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<(u64, u64)> {
++    let mut bytes = 0;
++    let heap = unsafe { larp_d3d12ma_texture_heap(texture.as_raw(), &mut bytes) };
++    (heap != 0 && bytes != 0).then_some((heap, bytes))
++}
++
++pub(crate) fn heap_used(heap: u64) -> u64 {
++    unsafe { larp_d3d12ma_heap_used(heap) }
++}
++
++#[test]
++fn texture_heap_tracking_warp() {
++    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
++    use windows::Win32::Graphics::Direct3D12::*;
++    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
++    unsafe {
++        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
++        let adapter: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
++        let mut device: Option<ID3D12Device> = None;
++        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
++        let device = device.unwrap();
++        let mut allocator = std::ptr::null_mut();
++        larp_d3d12ma_set_tracking(1);
++        larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), 32 << 20, &mut allocator).ok().unwrap();
++        let desc = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1,
++            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++            ..Default::default()
++        };
++        let make = || {
++            let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
++            larp_d3d12ma_texture(allocator, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, &mut texture, &mut bytes, &mut how, &mut saved).ok().unwrap();
++            (ID3D12Resource::from_raw(texture), bytes)
++        };
++        let (a, ab) = make();
++        let (b, bb) = make();
++        let (heap, a_bytes) = heap_of(&a).unwrap();
++        let (b_heap, b_bytes) = heap_of(&b).unwrap();
++        assert_eq!(heap, b_heap);
++        assert_eq!([a_bytes, b_bytes], [ab, bb]);
++        assert_eq!(heap_used(heap), a_bytes + b_bytes);
++        drop(a);
++        assert_eq!(heap_used(heap), b_bytes);
++        assert_eq!(larp_d3d12ma_trim_empty(allocator), 0);
++        drop(b);
++        assert_eq!(heap_used(heap), 0);
++        assert!(larp_d3d12ma_trim_empty(allocator) > 0);
++        larp_d3d12ma_destroy(allocator);
++        larp_d3d12ma_set_tracking(0);
++    }
++}

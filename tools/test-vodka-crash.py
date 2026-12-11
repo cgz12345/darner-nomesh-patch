@@ -53,6 +53,7 @@ parts.extend([extract("fence.rs", name) for name in ["completed_fence", "device_
 parts.extend([extract("xess.rs", name, "const") for name in ["HIGH_RES_MV", "INVERTED_DEPTH", "EXPOSURE_SCALE_TEXTURE", "LDR_INPUT_COLOR", "JITTERED_MV", "ENABLE_AUTOEXPOSURE", "FFX_HDR", "FFX_DISPLAY_RESOLUTION_MV", "FFX_MV_JITTERED", "FFX_DEPTH_INVERTED", "FFX_AUTO_EXPOSURE"]])
 parts.extend([extract("xess.rs", name) for name in ["init_flags", "prebuild_flags", "prebuild_requires_identical_flags_for_either_exposure_input"]])
 parts.extend(["use std::sync::atomic::{AtomicU64, Ordering::Relaxed};", *(extract("benchmark.rs", n, "static") for n in ["NATIVE_PRESENT", "GENERATED_PRESENT", "FAILED_PRESENT"]), extract("benchmark.rs", "present_result"), extract("benchmark.rs", "successful_present_counts_exclude_nonzero_status")])
+parts.extend(extract("mips.rs", n) for n in ["heap_plan", "heap_eviction_prefers_releasable_heaps"])
 with tempfile.TemporaryDirectory(prefix="vodka-crash-") as tmp:
     harness = Path(tmp) / "tests.rs"
     binary = Path(tmp) / "tests"
