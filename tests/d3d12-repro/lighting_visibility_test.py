@@ -121,6 +121,17 @@ class Visibility(unittest.TestCase):
         new = v.production_hybrid(local,mean,op,sky,np.zeros_like(local),np.zeros_like(op))
         np.testing.assert_allclose(base,new,atol=1e-6)
 
+    def test_trace_respects_existing_scale_and_rejects_invalid_contributions(self):
+        raw = np.array([[[.8, .4, .2], [.6, .4, .2], [1., 1., 1.], [np.nan, 1., 1.]]])
+        confidence = np.array([[1., .5, 0., 1.]])
+        base = np.array([[[.8, .4, .2], [1.2, .8, .4], [.3,.2,.1], [.3,.2,.1]]])
+        scale = np.array([[.72*.55, .72*.55, .72, .72]])
+        found = base * scale[...,None]
+        np.testing.assert_allclose(v.blend_trace(found, raw, confidence, scale), found)
+        np.testing.assert_allclose(v.blend_trace(found*0, raw, confidence, scale*0), 0)
+        previous = found*(1-.5*confidence[...,None]) + .5*raw
+        self.assertGreater(previous[0,0,0], found[0,0,0])
+
     def test_production_layout_and_dispatch(self):
         root = Path(__file__).resolve().parents[2]
         source = (root/"larp/crates/larp-gpu/src/ambient.rs").read_text(encoding="utf-8")
@@ -140,7 +151,9 @@ class Visibility(unittest.TestCase):
                      "#define TRACE (HIST_DEPTH + HX * HY)",
                      "#define MEAN_META (TRACE + TX * TY)",
                      "2 * 320 * 180 + 80 * 45 + 2",
-                     "run(&pass.gather, 5, 6, 1)",
+                     "hybrid != 0 && history_valid() ? uint2(TX, TY) : uint2(PX, PY)",
+                     "found = blend_trace(found, traced, level * open)",
+                     "float compatible = 1.0 - smoothstep(0.03, 0.10, relative_depth)",
                      "run(&pass.gather, 10, 12, 1)",
                      "run(&h.trace, 10, 6, 1)",
                      "run(&h.snapshot, 40, 23, 1)",

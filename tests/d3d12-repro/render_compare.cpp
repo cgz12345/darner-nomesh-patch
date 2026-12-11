@@ -222,12 +222,28 @@ static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     auto trace = compile("TRACE_DIFFUSE","trace_diffuse"), place = compile("PLACE","place"), gather = compile("GATHER","gather");
     auto raise = compile("RAISE","raise");
     auto mean = compile("KEEP","mean");
+    body += R"(
+#ifdef TRACE_BLEND_TEST
+[RootSignature(RS)]
+[numthreads(1,1,1)]
+void trace_blend_test() {
+    float scale = 0.72 * 0.55;
+    float3 base = float3(0.8, 0.4, 0.2) * scale;
+    cells[TRACE] = float4(blend_trace(base, float4(0.8, 0.4, 0.2, 1.0), scale), 1);
+    cells[TRACE + 1] = float4(blend_trace(base, float4(10, 10, 10, 0), scale), 1);
+    cells[TRACE + 2] = float4(blend_trace(0, float4(0.8, 0.4, 0.2, 1), 0), 1);
+    cells[TRACE + 3] = float4(blend_trace(base, float4(asfloat(0x7fc00000u), 1, 1, 1), scale), 1);
+}
+#endif
+)";
+    auto blend = compile("TRACE_BLEND_TEST","trace_blend_test");
     auto uav = [](UINT64 n) { auto x = buffer(n); x.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; return x; };
     auto cells = make(dev,D3D12_HEAP_TYPE_DEFAULT,uav(bytes),D3D12_RESOURCE_STATE_COPY_DEST);
     auto points = make(dev,D3D12_HEAP_TYPE_DEFAULT,uav(pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
     auto input = make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(bytes+pbytes+16),D3D12_RESOURCE_STATE_GENERIC_READ);
-    auto output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(2*bytes+pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
+    auto output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(2*bytes+2*pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
     auto mean_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(4*32),D3D12_RESOURCE_STATE_COPY_DEST);
+    auto blend_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(64),D3D12_RESOURCE_STATE_COPY_DEST);
     void* mapped = nullptr;
     check(input->Map(0,nullptr,&mapped),"ambient input");
     std::memset(mapped,0,size_t(bytes+pbytes));
@@ -305,7 +321,7 @@ static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     };
     dispatch(snapshot.Get(),40,23); dispatch(link.Get(),40,23);
     words[15]=11;
-    dispatch(place.Get(),8,9); dispatch(gather.Get(),5,6); dispatch(trace.Get(),10,6); dispatch(raise.Get(),8,5);
+    dispatch(place.Get(),8,9); dispatch(gather.Get(),10,12); dispatch(trace.Get(),10,6); dispatch(raise.Get(),8,5);
     transition(light.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION light_from{}, light_to{};
     light_from.pResource=light.Get(); light_from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -320,7 +336,10 @@ static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     transition(cells.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(points.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     words[15]=13;
-    dispatch(trace.Get(),10,6); dispatch(link.Get(),1,1);
+    dispatch(trace.Get(),10,6); dispatch(link.Get(),1,1); dispatch(gather.Get(),10,12);
+    transition(points.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(output.Get(),2*bytes+pbytes,points.Get(),0,pbytes);
+    transition(points.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->CopyBufferRegion(output.Get(),bytes+pbytes,cells.Get(),0,bytes);
     transition(cells.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
@@ -340,12 +359,15 @@ static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     mean_sample(1);
     words[15]=15; f(32,20.f);
     mean_sample(2);
-    dispatch(gather.Get(),5,6);
+    dispatch(gather.Get(),10,12);
     transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST);
     list->CopyBufferRegion(cells.Get(),UINT64(cs)*16,input.Get(),bytes+pbytes,16);
     transition(cells.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     words[15]=17;
     mean_sample(3);
+    dispatch(blend.Get(),1,1);
+    transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(blend_output.Get(),0,cells.Get(),UINT64(traced)*16,64);
     check(list->Close(),"ambient close");
     ID3D12CommandList* lists[]={list.Get()}; queue->ExecuteCommandLists(1,lists);
     ComPtr<ID3D12Fence> fence; check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"ambient fence");
@@ -370,6 +392,12 @@ static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     if (hits==0) throw std::runtime_error("ambient trace no valid hit");
     const float* stale=data+(bytes+pbytes)/4;
     if (stale[hist*4+2]!=0.f) throw std::runtime_error("ambient stale link");
+    const float* full=data+(2*bytes+pbytes)/4;
+    if (full[ready*4]!=1.f || full[ready*4+1]!=160.f || full[ready*4+2]!=90.f)
+        throw std::runtime_error("ambient invalid history must restore full grid");
+    for (UINT i=0;i<ready;++i)
+        if (!std::isfinite(full[4*i+3]) || full[4*i+3]<=0.f)
+            throw std::runtime_error("ambient dense gather has missing probes");
     for (UINT i=0;i<tx*ty*4;++i)
         if (stale[traced*4+i]!=0.f) throw std::runtime_error("ambient stale trace");
     output->Unmap(0,nullptr);
@@ -384,6 +412,14 @@ static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
             throw std::runtime_error("ambient mean invalidated after cut or gap");
     }
     mean_output->Unmap(0,nullptr);
+    check(blend_output->Map(0,nullptr,&mapped),"ambient blend readback");
+    const auto* mixed=static_cast<const float*>(mapped);
+    const float expected[3]={.8f*.72f*.55f,.4f*.72f*.55f,.2f*.72f*.55f};
+    for (UINT i=0;i<4;++i)
+        for (UINT c=0;c<3;++c)
+            if (!std::isfinite(mixed[i*4+c]) || std::abs(mixed[i*4+c]-(i==2?0.f:expected[c]))>1e-5f)
+                throw std::runtime_error("ambient trace scaling or invalid-confidence fallback");
+    blend_output->Unmap(0,nullptr);
     check(light_readback->Map(0,nullptr,&mapped),"ambient light readback");
     for (UINT y=0;y<36;++y) for (UINT x=0;x<64;++x) {
         UINT packed_light=0;

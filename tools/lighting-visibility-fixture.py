@@ -158,10 +158,17 @@ def render_image(data):
     return Image.fromarray(np.uint8(np.clip(srgb * 255, 0, 255)))
 
 
+def blend_trace(found, trace, confidence, scale, share=.5):
+    valid = np.isfinite(trace).all(axis=-1) & np.isfinite(confidence) & (confidence > 0)
+    c = np.where(valid, np.clip(confidence, 0, 1), 0)
+    rgb = np.where(valid[...,None], np.maximum(trace, 0), 0)
+    return found*(1-share*c[...,None]) + share*rgb*np.asarray(scale)[...,None]
+
+
 def production_hybrid(local, mean, openness, sky, trace, confidence, share=.5):
     level,hold,cap,minimum = BASE
     found = ((1-hold)*local+hold*mean)*level*openness[...,None]
-    found = found*(1-share*np.clip(confidence[...,None],0,1)) + share*np.maximum(trace,0)
+    found = blend_trace(found, trace, confidence, level*openness, share)
     floor = physics.predict(np.zeros_like(local),mean,openness,sky*0,0,hold,cap,minimum)
     found = np.maximum(found,floor)
     top = np.maximum((found @ LUMA)*4,1e-6)

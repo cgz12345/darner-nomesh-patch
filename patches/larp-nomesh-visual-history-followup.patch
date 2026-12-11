@@ -1,0 +1,84 @@
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+index 5ba9e2c..125e1d8 100644
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -449,10 +449,6 @@ RWStructuredBuffer<float4> points : register(u2);
+ #define TRACE (HIST_DEPTH + HX * HY)
+ #define MEAN_META (TRACE + TX * TY)
+ 
+-uint2 probe_grid() {
+-    return hybrid != 0 ? uint2(TX, TY) : uint2(PX, PY);
+-}
+-
+ uint2 ready_grid() {
+     float2 g = points[POINTS_READY].yz;
+     return all(g == float2(TX, TY)) ? uint2(TX, TY) : uint2(PX, PY);
+@@ -527,6 +523,16 @@ bool history_valid() {
+         length(cells[HIST_META + 5].xyz - camera_at.xyz) < 15.0;
+ }
+ 
++uint2 probe_grid() {
++    return hybrid != 0 && history_valid() ? uint2(TX, TY) : uint2(PX, PY);
++}
++
++float3 blend_trace(float3 found, float4 traced, float scale) {
++    if (!finite4(traced) || traced.w <= 0.0) return found;
++    float confidence = saturate(traced.w);
++    return found * (1.0 - 0.5 * confidence) + 0.5 * max(traced.rgb, 0.0) * scale;
++}
++
+ #ifdef SNAPSHOT
+ [RootSignature(RS)]
+ [numthreads(8, 8, 1)]
+@@ -735,9 +741,10 @@ groupshared float4 sh_cpos[128];
+ groupshared float3 sh_clight[128];
+ [RootSignature(RS)]
+ [numthreads(16, 8, 1)]
+-void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
++void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex, uint3 group : SV_GroupID) {
+     // The CPU can record a keep ahead of a gather that executes first.
+     uint2 grid = probe_grid();
++    if (group.x * 16u >= grid.x || group.y * 8u >= grid.y) return;
+     bool valid = (cells[CELLS].a != 0.0) && (at.x < grid.x && at.y < grid.y);
+     float2 size = float2(width, height);
+     float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(grid)), size) : float3(0, 0, 1);
+@@ -971,7 +978,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
+         sr += w * points[at0];
+         sg += w * points[at0 + 1];
+         sb += w * points[at0 + 2];
+-        if (hybrid != 0 && all(grid == uint2(TX, TY))) traced += w * cells[TRACE + q.y * TX + q.x];
++        if (hybrid != 0 && all(grid == uint2(TX, TY))) {
++            float relative_depth = abs(z - c.z) / max(c.z, 1e-6);
++            float compatible = 1.0 - smoothstep(0.03, 0.10, relative_depth);
++            float4 ray = cells[TRACE + q.y * TX + q.x];
++            if (finite4(ray)) traced += w * compatible * ray;
++        }
+         sum += w;
+     }
+     float3 total_light = float3(sr.w, sg.w, sb.w) / sum;
+@@ -982,10 +994,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
+     found = lerp(found, room, MEAN_SHARE) * level * open;
+     if (hybrid != 0 && all(grid == uint2(TX, TY))) {
+         traced /= max(sum, 1e-6);
+-        if (finite4(traced)) {
+-            float confidence = saturate(traced.w);
+-            found = found * (1.0 - 0.5 * confidence) + 0.5 * max(traced.rgb, 0.0);
+-        }
++        found = blend_trace(found, traced, level * open);
+     }
+     // Indoor dark-scene safety floor: when no direct light/sun is visible on screen
+     // (e.g., interior cutscene close-ups), screen-space radiance decays toward 0.
+@@ -1688,11 +1697,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+             Role::Resolve => {
+                 if constant == 0.0 {
+                     run(&pass.place, 8, 9, 1);
+-                    if let Some(h) = hybrid {
+-                        run(&pass.gather, 5, 6, 1);
++                    run(&pass.gather, 10, 12, 1);
++                    if let Some(h) = hybrid.filter(|_| words[17] != 0) {
+                         run(&h.trace, 10, 6, 1);
+-                    } else {
+-                        run(&pass.gather, 10, 12, 1);
+                     }
+                 }
+                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
