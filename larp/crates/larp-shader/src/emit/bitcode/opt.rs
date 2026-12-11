@@ -56,6 +56,7 @@ pub const FOLD: u32 = 2;
 pub const REUSE: u32 = 4;
 /// What a branch taken says about its condition.
 pub const FACTS: u32 = 8;
+pub const PHI_FACTS: u32 = 128;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
@@ -67,9 +68,10 @@ pub const FIXED: u32 = 64;
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
-/// Every pass.
-pub const ALL: u32 = MODULE | FIRST;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | PHI_FACTS;
+/// Established default passes.
+pub const ALL: u32 = (MODULE & !PHI_FACTS) | FIRST;
+pub const AVAILABLE: u32 = ALL | PHI_FACTS;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -355,6 +357,7 @@ fn opposite(p: u8) -> u8 {
 /// comparisons (by their operands) with a known outcome, backed by flat undo
 /// stacks to avoid per-block heap allocations during the dominator-tree walk.
 struct Facts {
+    select_facts: bool,
     bits: Vec<u8>,
     bits_undo: Vec<u32>,
     compares: FxHashMap<(u8, V, V), bool>,
@@ -362,13 +365,60 @@ struct Facts {
 }
 
 impl Facts {
-    fn new(num_insts: usize) -> Self {
+    fn new(num_insts: usize, select_facts: bool) -> Self {
         Self {
+            select_facts,
             bits: vec![0; num_insts],
             bits_undo: Vec::new(),
             compares: FxHashMap::default(),
             compares_undo: Vec::new(),
         }
+    }
+}
+
+/// Facts about the control-flow graph used to rule out incoming edges at joins.
+struct EdgeCtx {
+    preds: Vec<Vec<usize>>,
+    block_of: Vec<Option<usize>>,
+    reach: std::cell::RefCell<FxHashMap<usize, Vec<bool>>>,
+}
+
+/// The integer comparison that holds of `(b, a)` exactly when `p` holds of
+/// `(a, b)`; none for a float one.
+fn swapped(p: u8) -> Option<u8> {
+    Some(match p {
+        pred::EQ => pred::EQ,
+        pred::NE => pred::NE,
+        pred::IUGT => pred::IULT,
+        pred::IULT => pred::IUGT,
+        pred::IUGE => pred::IULE,
+        pred::IULE => pred::IUGE,
+        pred::SGT => pred::SLT,
+        pred::SLT => pred::SGT,
+        pred::SGE => pred::SLE,
+        pred::SLE => pred::SGE,
+        _ => return None,
+    })
+}
+
+impl EdgeCtx {
+    fn reaches(&self, m: &Module, from: usize, to: usize) -> bool {
+        let mut cache = self.reach.borrow_mut();
+        if cache.len() >= 128 && !cache.contains_key(&from) {
+            return true;
+        }
+        let seen = cache.entry(from).or_insert_with(|| {
+            let mut seen = vec![false; m.blocks.len()];
+            let mut stack: Vec<usize> = successors(m.blocks[from].term).to_vec();
+            while let Some(b) = stack.pop() {
+                if !seen[b] {
+                    seen[b] = true;
+                    stack.extend(successors(m.blocks[b].term).iter().copied());
+                }
+            }
+            seen
+        });
+        seen[to]
     }
 }
 
@@ -455,8 +505,9 @@ pub(super) fn effect(f: &Func) -> Effect {
 }
 
 impl Module {
-    /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
+    /// Runs the clean-up passes named in `passes` ([`ALL`]: established defaults).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        let passes = if passes & PHI_FACTS != 0 { passes | FACTS } else { passes };
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -610,6 +661,20 @@ impl Module {
                 };
                 self.learn(x, holds != (k != 0), facts, depth - 1);
             }
+            Op::Select(c, a, b) if facts.select_facts => {
+                let bit = |v: V| self.int_k(v).filter(|&(bits, _)| bits == 1).map(|(_, k)| k != 0);
+                match (bit(a), bit(b)) {
+                    (_, Some(k)) if k != holds => {
+                        self.learn(c, true, facts, depth - 1);
+                        self.learn(a, holds, facts, depth - 1);
+                    }
+                    (Some(k), _) if k != holds => {
+                        self.learn(c, false, facts, depth - 1);
+                        self.learn(b, holds, facts, depth - 1);
+                    }
+                    _ => {}
+                }
+            }
             // The opposite comparison of the same operands.
             Op::Cmp(p, a, b) => {
                 let key = (opposite(p), a, b);
@@ -621,6 +686,76 @@ impl Module {
             _ => {}
         }
     }
+
+    /// [`FACTS`]: whether `facts` (what holds in the block being walked)
+    /// rule out that the last entry into block `j` came from block `from`.
+    /// The edge is decided by a branch: `from`'s own when one of its sides
+    /// is `j`, else that of `from`'s one predecessor. The facts must say
+    /// that branch's condition went the other way, and nothing that
+    /// computes the condition may run again after `j` (neither the
+    /// branching block nor the condition's own: `reach` is what `j` leads
+    /// to), so the condition the facts are about is the one that chose
+    /// the edge.
+    fn edge_ruled_out(&self, from: usize, j: usize, facts: &Facts, repl: &[Option<V>], ctx: &EdgeCtx) -> bool {
+        let (q, side) = match self.blocks[from].term {
+            Some(Term::CondBr(_, t, f)) if t != f && (t == j || f == j) => (from, t == j),
+            Some(Term::Br(t)) if t == j => match ctx.preds[from][..] {
+                [q] => match self.blocks[q].term {
+                    Some(Term::CondBr(_, t, f)) if t != f && (t == from || f == from) => (q, t == from),
+                    _ => return false,
+                },
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let Some(Term::CondBr(c, ..)) = self.blocks[q].term else {
+            return false;
+        };
+        let c = resolve(repl, c);
+        let V::Inst(ci) = c else { return false };
+        if ctx.reaches(self, j, q) || !self.settled(c, j, ctx) {
+            return false;
+        }
+        let ruled_out = if !side { 2 } else { 1 };
+        if facts.bits.get(ci as usize) == Some(&ruled_out) {
+            return true;
+        }
+        self.known_compare(c, j, facts, ctx) == Some(!side)
+    }
+
+    /// Whether nothing computes `v` again once block `j` is entered.
+    fn settled(&self, v: V, j: usize, ctx: &EdgeCtx) -> bool {
+        match v {
+            V::Inst(i) => ctx.block_of[i as usize].is_some_and(|d| !ctx.reaches(self, j, d)),
+            _ => true,
+        }
+    }
+
+    /// [`FACTS`] at joins: the outcome the facts give comparison `c`
+    /// through another comparison of the same values, its operands the
+    /// other way round. Every value compared must be settled at `j`.
+    fn known_compare(&self, c: V, j: usize, facts: &Facts, ctx: &EdgeCtx) -> Option<bool> {
+        let V::Inst(ci) = c else { return None };
+        let Op::Cmp(p, a, b) = self.insts[ci as usize].op else {
+            return None;
+        };
+        let p = swapped(p).map(|_| p)?;
+        let norm = |v: V| self.settled(v, j, ctx).then_some(v);
+        let (a, b) = (norm(a)?, norm(b)?);
+        for (&(fp, fa, fb), &holds) in &facts.compares {
+            let (Some(fa), Some(fb), Some(fs)) = (norm(fa), norm(fb), swapped(fp)) else {
+                continue;
+            };
+            if (fp, fa, fb) == (p, a, b) || (fs, fb, fa) == (p, a, b) {
+                return Some(holds);
+            }
+            if (opposite(fp), fa, fb) == (p, a, b) || (opposite(fs), fb, fa) == (p, a, b) {
+                return Some(!holds);
+            }
+        }
+        None
+    }
+
 
     fn int_bits(&self, ty: Ty) -> Option<u32> {
         match self.types[ty.0 as usize] {
@@ -1008,7 +1143,26 @@ impl Module {
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
-        let mut facts = Facts::new(self.insts.len());
+        let mut facts = Facts::new(self.insts.len(), passes & PHI_FACTS != 0);
+        let mut joins_at: FxHashMap<u32, usize> = FxHashMap::default();
+        let mut edges: FxHashMap<u32, u64> = FxHashMap::default();
+        let mut edge_ctx = None;
+        if passes & PHI_FACTS != 0 {
+            let mut block_of = vec![None; self.insts.len()];
+            for &b in &tree.order {
+                for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                    block_of[i as usize] = Some(b);
+                }
+                for &p in &self.blocks[b].phis {
+                    joins_at.insert(p, b);
+                }
+            }
+            edge_ctx = Some(EdgeCtx {
+                preds: tree.preds.clone(),
+                block_of,
+                reach: Default::default(),
+            });
+        }
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -1096,6 +1250,33 @@ impl Module {
                     changed |= bit != v;
                     bit
                 });
+                if let Some(ctx) = &edge_ctx {
+                    let mut read_joins = Vec::new();
+                    for_each_operand(&self.insts[i as usize].op, |v| {
+                        if let V::Inst(p) = v
+                            && let Some(&j) = joins_at.get(&p)
+                            && repl[p as usize].is_none()
+                        {
+                            read_joins.push((p, j));
+                        }
+                    });
+                    for (p, j) in read_joins {
+                        let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                            continue;
+                        };
+                        let mut open = 0u64;
+                        if incoming.len() > 64 {
+                            open = !0;
+                        } else {
+                            for (k, &(_, from)) in incoming.iter().enumerate() {
+                                if !self.edge_ruled_out(from, j, &facts, &repl, ctx) {
+                                    open |= 1 << k;
+                                }
+                            }
+                        }
+                        *edges.entry(p).or_insert(0) |= open;
+                    }
+                }
                 if !facts.compares.is_empty()
                     && let Op::Cmp(p, x, y) = self.insts[i as usize].op
                     && let Some(&holds) = facts.compares.get(&(p, x, y))
@@ -1154,6 +1335,47 @@ impl Module {
             steps.push(Step::Leave(known_mark, bits_mark, cmp_mark));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
+            }
+        }
+        if !edges.is_empty() {
+            // A join read by another join or by a branch keeps every edge.
+            for &b in &tree.order {
+                for &q in &self.blocks[b].phis {
+                    if let Op::Phi(incoming) = &self.insts[q as usize].op {
+                        for &(v, _) in incoming {
+                            if let V::Inst(p) = resolve(&repl, v) {
+                                edges.remove(&p);
+                            }
+                        }
+                    }
+                }
+                if let Some(Term::CondBr(c, ..)) = self.blocks[b].term
+                    && let V::Inst(p) = resolve(&repl, c)
+                {
+                    edges.remove(&p);
+                }
+            }
+            for (p, open) in edges {
+                let ty = self.insts[p as usize].ty;
+                let Op::Phi(incoming) = &self.insts[p as usize].op else {
+                    continue;
+                };
+                let n = incoming.len();
+                // Every edge ruled out at every read: those reads cannot run.
+                // Left as it is.
+                if n > 64 || open == 0 || open == mask(n as u32) {
+                    continue;
+                }
+                let undef = self.undef(ty);
+                let Op::Phi(incoming) = &mut self.insts[p as usize].op else {
+                    continue;
+                };
+                for (k, inc) in incoming.iter_mut().enumerate() {
+                    if open >> k & 1 == 0 && inc.0 != undef {
+                        inc.0 = undef;
+                        changed = true;
+                    }
+                }
             }
         }
         if !changed {
@@ -1575,6 +1797,73 @@ mod tests {
         }
         assert_eq!(set.len, 0);
         assert!(ref_map.is_empty());
+    }
+
+    fn branch_phi_fixture(read_both: bool) -> (Module, u32, V, V) {
+        let mut m = Module::default();
+        let ty = m.int(32);
+        let input = m.global("branch_input", ty, 0);
+        let output = m.global("branch_output", ty, 0);
+        let entry = m.new_block();
+        let a = m.new_block();
+        let b = m.new_block();
+        let join = m.new_block();
+        let yes = m.new_block();
+        let no = m.new_block();
+        let exit = m.new_block();
+        let x = m.load(entry, input);
+        let zero = m.i32(0);
+        let cond = m.cmp(entry, pred::NE, x, zero);
+        m.terminate(entry, Term::CondBr(cond, a, b));
+        m.terminate(a, Term::Br(join));
+        m.terminate(b, Term::Br(join));
+        let va = m.i32(7);
+        let vb = m.i32(9);
+        let phi = m.phi(join, ty);
+        m.set_phi(phi, vec![(va, a), (vb, b)]);
+        m.terminate(join, Term::CondBr(cond, yes, no));
+        m.store(yes, output, phi);
+        m.terminate(yes, Term::Br(exit));
+        m.store(no, output, if read_both { phi } else { zero });
+        m.terminate(no, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        let V::Inst(id) = phi else { unreachable!() };
+        (m, id, va, vb)
+    }
+
+    #[test]
+    fn phi_facts_only_eliminate_an_impossible_incoming_edge() {
+        let (mut m, id, a, b) = branch_phi_fixture(false);
+        m.merge(FACTS);
+        let Op::Phi(incoming) = &m.insts[id as usize].op else { panic!() };
+        assert_eq!((incoming[0].0, incoming[1].0), (a, b));
+
+        let (mut m, id, a, b) = branch_phi_fixture(false);
+        m.merge(FACTS | PHI_FACTS);
+        let ty = m.insts[id as usize].ty;
+        let undef = m.undef(ty);
+        let Op::Phi(incoming) = &m.insts[id as usize].op else { panic!() };
+        assert_eq!(incoming[0].0, a);
+        assert_ne!(incoming[1].0, b);
+        assert_eq!(incoming[1].0, undef);
+
+        let (mut m, id, a, b) = branch_phi_fixture(true);
+        m.merge(FACTS | PHI_FACTS);
+        let Op::Phi(incoming) = &m.insts[id as usize].op else { panic!() };
+        assert_eq!((incoming[0].0, incoming[1].0), (a, b));
+    }
+
+    #[test]
+    fn phi_facts_optimise_random_modules_deterministically() {
+        for seed in 0..50u64 {
+            let mut a = build_random_module(seed);
+            let mut b = build_random_module(seed);
+            a.optimise(AVAILABLE);
+            b.optimise(AVAILABLE);
+            a.single_latches();
+            b.single_latches();
+            assert_eq!(a.write(), b.write());
+        }
     }
 
     fn build_random_module(seed: u64) -> Module {

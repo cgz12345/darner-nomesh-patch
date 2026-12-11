@@ -36,7 +36,7 @@ Please download the latest release zip from GitHub Releases, extract it cleanly,
 > **Experimental / Work-in-Progress**: This project is **not yet at a "fully playable / bug-free" state**. Please keep realistic expectations and wait for future updates if you want a polished playthrough.
 
 - **Known Rendering Issues**:
-  - **Phone and lighting:** Some older builds showed a dark phone screen outdoors; the RX 5700 XT v0.6.0 report in [#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14) confirms normal outdoor phone visibility on that setup. Other non-RT lighting differences, excessive daylight on exiting buildings and a green concentration overlay remain reported ([#13](https://github.com/cgz12345/larp-nomesh-patch/issues/13)).
+  - **Phone and lighting:** Some older builds showed a dark phone screen outdoors; the RX 5700 XT v0.6.0 report in [#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14) confirms normal outdoor phone visibility on that setup, but the GTX 1070 report in [#18](https://github.com/cgz12345/larp-nomesh-patch/issues/18) still describes a dim phone in certain indoor/outdoor lighting. A universal fix has not been verified. Other non-RT lighting differences, excessive daylight on exiting buildings and a green concentration overlay remain reported ([#13](https://github.com/cgz12345/larp-nomesh-patch/issues/13)).
   - **FSR 3.1 upscaling & frame generation artifacts at low native FPS**: At ~15–20 base FPS, FSR 3.1 can produce noticeable character-edge shimmering and rectangular ghosting trails behind moving vehicles (upstream LARP + FSR 3.1 limitation; disabling FSR for native TAA or pairing native TAA with external Lossless Scaling looks cleaner).
   - **Non-RT lighting & reflections** still differ from hardware DXR in some scenes (the revised diffuse path uses depth-validated reprojected screen rays with a fallback), and **AMD RDNA 1** long-session stability is still under active investigation.
 - **Other reported issues:** Autosave, missing pause menu and incomplete outdoor streaming on RX 5600 XT ([#11](https://github.com/cgz12345/larp-nomesh-patch/issues/11)); worsening latency after repeated F10 quality changes and FG trails ([#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14)); vehicle-collision exits ([#12](https://github.com/cgz12345/larp-nomesh-patch/issues/12)) and GTX 1080 Ti device removal after 39 minutes ([#29](https://github.com/cgz12345/larp-nomesh-patch/issues/29)). The preview contains targeted streaming, save, ownership and temporal fixes; these specific symptoms still need physical GPU retesting.
@@ -236,6 +236,7 @@ cargo build --locked --release -p larp
 | `LARP_MESH_EMU_COMPACT` | `0` | Opt-in GPU stream compaction → `DrawIndexedInstanced` (`1`); eligible single draws also work when batching is off |
 | `LARP_MESH_ROOT_DELTA` | `0` | Experimental per-root argument updates for batched meshes. Enable for controlled A/B testing; off preserves all-or-nothing rebinding. |
 | `LARP_FOCUS_MASK_CLEAR` | `0` | Experimental focus corruption diagnostic: zeroes discarded 1920x1080 RGBA8/RG8 masks before shader reads. It does not reconstruct focus highlights. |
+| `LARP_SHADER_OPT` | `127` | Development-only: `255` additionally enables experimental control-flow fact propagation and PHI-edge pruning contributed by itszzshotz; uses independent shader and pipeline cache keys. |
 | `LARP_MESH_FAST` | `0` | Experimental direct and eligible counted or multi-record indirect mesh dispatch: index-only CS and recomputed vertex shader (Windows non-AMD only; requires DXIL validation; incompatible pipelines retain the original path). |
 | `LARP_MESH_EMU_MB` | `8` (per slot) | Intermediate buffer size per slot (2–1024 MiB). 32 slots on small budgets, up to 64 otherwise. Excessive settings are rejected before allocation; logs report the selected pool and any capacity reduction. |
 | `LARP_HEAP_FIRST_LANE` | `1` (Win AMD) / `0` (NVIDIA) | Scalarize uniform pixel-shader heap indices via `WaveReadLaneFirst` (fixes Windows `amdxc64.dll` view-heap page faults) |
@@ -297,7 +298,7 @@ Measured across the first **40,000** square depth-only shadow mesh draws in-worl
 
 ### 5. Technical Architecture & Key Fixes
 1. **Compute-Based Mesh Shader Emulation (`cs_6_6` + Unpack `vs_6_6`)**: Translates `HwStage::Ms` -> `cs_6_6` with explicit DXIL `WaveSize`, synthesized unpack `vs_6_6`, finite off-screen degenerate culling `(-2, -2, -2, 1)`, adaptive 32–64-slot ring buffer, deferred OM/RS state batching, `PREP_FAST` UAV barrier, `LARP_SKIP_PIPELINES` support, and DRED command markers.
-2. **No-Barycentrics Fallback & Perspective UV Fix**: Auto-disables `SV_Barycentrics` / `attributeAtVertex` and uses perspective interpolation (`mode = 2`) for `Eval::Weights` float inputs (fixing black in-game phone UI).
+2. **No-Barycentrics Fallback & Perspective UV Fix**: Auto-disables `SV_Barycentrics` / `attributeAtVertex` and uses perspective interpolation (`mode = 2`) for `Eval::Weights` float inputs (addresses one cause of black phone UI; does not guarantee correct screen brightness under all lighting).
 3. **Non-RT Indirect GI & Water Reflection Fallback (`ambient.rs`)**: 128-thread `groupshared` `gather` + 64-thread `mean`, `ExecuteIndirect` `Role::Miss` water reflection fix, and heuristic scene-adaptive floor (`room_luma * 0.25`, capped `<= 0.15`, min `0.01`; `0.0` on RT GPUs).
 4. **Cross-Queue Sparse Tile Sync (`host.rs`, `sparse.rs`)**: Waits for copy & compute queues before all `UpdateTileMappings` calls (maps + unmaps) and signals `tiles_fence` on geometry unmaps (fixes D3D12 debug error `1047`).
 5. **Typed UAV Store Guard & Shader Cache (`VSH2`)**: Per-format cached `UAV_TYPED_STORE` guard and emulation-aware `translation_fingerprint()`.
@@ -316,6 +317,7 @@ Measured across the first **40,000** square depth-only shadow mesh draws in-worl
 
 GPL-3.0-or-later (matching upstream LARP / Darner).
 
+- **[@itszzshotz](https://github.com/itszzshotz)**: GTX/Pascal compatibility patches, shader optimizer and hot-path ideas, and same-GPU gameplay comparisons ([integration notes](docs/contributor-gtx-audit.md), [#25](https://github.com/cgz12345/larp-nomesh-patch/issues/25)).
 - **Upstream**: [LARP](https://git.gtahub.st/gamingwithhomie69/larp) / Darner contributors.
 - **Windows AMD pixel-shader fixes (`LARP_HEAP_FIRST_LANE`, `LARP_NO_LIVE_QUADS`)**: ported from upstream `v1.3.0-amd-rc.2` (with RX 5600 XT root-cause isolation by `@1titcharito-ops` in [#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)).
 - **Non-DXR-1.1 clean ray-query miss lowering (`LARP_RT_MISS`) & unbuilt-BVH indoor skip list**: credited to [`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10) (GPL-3.0-or-later).

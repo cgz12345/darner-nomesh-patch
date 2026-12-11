@@ -1,0 +1,24 @@
+# Pascal contribution integration and phone rendering
+
+Credit: [itszzshotz](https://github.com/itszzshotz), who provided six patch sets for LARP 1.3.0 in [issue #25](https://github.com/cgz12345/larp-nomesh-patch/issues/25) (earlier versions were also supplied).
+
+| Candidate | Integration |
+|---|---|
+| Control-flow facts and dead PHI incoming edges (patch 05) | Adapted to our optimizer. Explicit `LARP_SHADER_OPT=255` only; default 127 unchanged, separate shader/pipeline cache keys. Added edge and deterministic translation tests, and bounded the reachability cache. |
+| Batch direct/indirect mesh dispatches | Already present in our implementation. |
+| Index-only CS and recomputed VS | Existing opt-in fast mesh path; not enabled by default. |
+| Independent compute-side descriptor caches | Promising, but the descriptor ownership and command-list model differ; needs a dedicated lifetime-safe port and benchmarks. |
+| Barycentric interpolation | Exact emulation already exists as an opt-in; the contributor's geometry-shader and corner-output approach is useful for comparison, not a verified fix for all GPUs. |
+| Hot-path diagnostics | Adopt useful low-risk guards independently rather than replacing the complete host path. |
+| Ray-query clean miss | Already supported; retain the optional non-RT lighting approximation rather than changing all users' lighting. |
+
+The contributor's GTX 1080 Ti Series S comparison shows the phone UI functioning, and a higher reported FPS in parts of the route. Our older build also displays phone app content in its video. These are not matched photometric captures, and the contributor did not yet confirm a comparison against v0.6.1. No universal phone brightness fix or quantified frame-rate gain is established.
+
+## Phone verification
+
+- [#14](https://github.com/cgz12345/larp-nomesh-patch/issues/14): outdoor phone visibility reported normal on RX 5700 XT v0.6.0 with default settings.
+- [#18](https://github.com/cgz12345/larp-nomesh-patch/issues/18): GTX 1070 v0.6.0 reported phone difficult to read in some lighting, including indoors during daytime; v0.6.1 retest pending in that report.
+- Compare the same save, position, weather/time, home screen, contact list and rideshare app, indoors and outdoors, at native rendering with frame generation off. Keep display/HDR settings fixed.
+- Capture defaults first, then change only `LARP_EMULATE_BARYCENTRICS=1` on a separate run, verifying cache rebuild and startup logs. This tests interpolation independently of global exposure.
+- Only after that, compare non-RT lighting settings against a matched native-DXR capture on a capable GPU. Record phone luminance and text/icon contrast separately from the surrounding scene; do not globally increase exposure to hide a phone-specific error.
+- The optimizer experiment is independent of these visual comparisons.
