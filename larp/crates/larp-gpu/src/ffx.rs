@@ -451,12 +451,13 @@ fn load(library: Library) -> Result<String, String> {
     if !std::path::Path::new(&path).is_file() {
         return Err(format!("no {path}"));
     }
-    let w = wide(&path);
+    let absolute = std::fs::canonicalize(&path).map_err(|e| format!("{path}: {e}"))?;
+    let w = wide(&absolute.to_string_lossy());
     // SAFETY: a terminated path. The altered search finds the effect
     // libraries the loader loads from its own folder.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
-        return Err(format!("{path} could not be loaded"));
+        return Err(format!("{path} could not be loaded: {}", std::io::Error::last_os_error()));
     }
     let module = module as usize;
     let (create, destroy, configure, query, dispatch) = (

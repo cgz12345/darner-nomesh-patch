@@ -142,6 +142,19 @@ class Visibility(unittest.TestCase):
         self.assertTrue(np.all(result @ v.LUMA <= found @ v.LUMA + 1e-9))
         np.testing.assert_allclose(result[0,2],0)
 
+    def test_non_dxr_indirect_probe_cannot_flood_one_channel(self):
+        found = np.array([.05,.04,.03])
+        for was in (np.array([0.,0.,100.]), np.full(3,100.), found):
+            bounded = np.minimum(was, found*1.5)
+            self.assertTrue(np.all(bounded <= found*1.5))
+            self.assertTrue(np.all(np.maximum(bounded, found) >= found))
+        room = np.array([.05,.05,10.])
+        np.testing.assert_allclose(np.minimum(room,found),found)
+        source = (Path(__file__).resolve().parents[2]/"larp/crates/larp-gpu/src/ambient.rs").read_text()
+        self.assertIn("words[38] = u32::from(!crate::rt::on())", source)
+        self.assertIn("return min(was, max(found, 0.0) * min(ceiling, 1.5));",source)
+        self.assertIn("was = limit_probe_light(was, found, most, no_ray);",source)
+
     def test_production_layout_and_dispatch(self):
         root = Path(__file__).resolve().parents[2]
         source = (root/"larp/crates/larp-gpu/src/ambient.rs").read_text(encoding="utf-8")

@@ -237,6 +237,10 @@ void trace_blend_test() {
     cells[TRACE + 5] = float4(blend_trace(base, float4(0,0,100,1), scale), 1);
     cells[TRACE + 6] = float4(mix_specular(base, float3(0,0,100), 0.12), 1);
     cells[TRACE + 7] = float4(mix_specular(base, base, 0.12), 1);
+    cells[TRACE + 8] = float4(limit_probe_light(float3(0,0,100), base, 4, 1), 1);
+    cells[TRACE + 9] = float4(limit_probe_light(float3(100,100,100), base, 4, 1), 1);
+    cells[TRACE + 10] = float4(limit_probe_light(base, base, 4, 1), 1);
+    cells[TRACE + 11] = float4(limit_probe_light(float3(0,0,100), base, 4, 0), 1);
 }
 #endif
 )";
@@ -247,7 +251,7 @@ void trace_blend_test() {
     auto input = make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(bytes+pbytes+16),D3D12_RESOURCE_STATE_GENERIC_READ);
     auto output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(2*bytes+2*pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
     auto mean_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(4*32),D3D12_RESOURCE_STATE_COPY_DEST);
-    auto blend_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(128),D3D12_RESOURCE_STATE_COPY_DEST);
+    auto blend_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(192),D3D12_RESOURCE_STATE_COPY_DEST);
     void* mapped = nullptr;
     check(input->Map(0,nullptr,&mapped),"ambient input");
     std::memset(mapped,0,size_t(bytes+pbytes));
@@ -318,7 +322,7 @@ void trace_blend_test() {
     auto f=[&](UINT i,float v){ std::memcpy(words+i,&v,4); };
     f(0,.72f); f(2,1.f); f(3,.6f); f(4,.1f); f(5,.45f); words[6]=64; words[7]=36;
     f(8,.04f); f(9,4.f); f(13,1.f); words[14]=1; words[15]=10; words[17]=1; f(18,.1f); f(19,.45f);
-    f(20,1); f(25,1); f(30,-1); f(35,1); f(36,1000); f(37,64.f/36);
+    f(20,1); f(25,1); f(30,-1); f(35,1); f(36,1000); f(37,64.f/36); words[38]=1;
     auto dispatch=[&](ID3D12PipelineState* pipeline,UINT x,UINT y) {
         list->SetComputeRoot32BitConstants(0,40,words,0); list->SetPipelineState(pipeline); list->Dispatch(x,y,1);
         D3D12_RESOURCE_BARRIER b{}; b.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV; list->ResourceBarrier(1,&b);
@@ -371,7 +375,7 @@ void trace_blend_test() {
     mean_sample(3);
     dispatch(blend.Get(),1,1);
     transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyBufferRegion(blend_output.Get(),0,cells.Get(),UINT64(traced)*16,128);
+    list->CopyBufferRegion(blend_output.Get(),0,cells.Get(),UINT64(traced)*16,192);
     check(list->Close(),"ambient close");
     ID3D12CommandList* lists[]={list.Get()}; queue->ExecuteCommandLists(1,lists);
     ComPtr<ID3D12Fence> fence; check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"ambient fence");
@@ -435,6 +439,15 @@ void trace_blend_test() {
             mixed[24+c]>expected[c]+1e-5f || std::abs(mixed[28+c]-expected[c])>1e-5f)
             throw std::runtime_error("blue trace or sky channel exceeded local energy");
     }
+    for (UINT c=0;c<3;++c) {
+        const float blue = c == 2 ? expected[c]*1.5f : 0.f;
+        if (std::abs(mixed[32+c]-blue)>1e-5f ||
+            std::abs(mixed[36+c]-expected[c]*1.5f)>1e-5f ||
+            std::abs(mixed[40+c]-expected[c])>1e-5f)
+            throw std::runtime_error("non-DXR diffuse probe energy bound");
+    }
+    if (std::abs(mixed[46]-base_luma*4.f/weights[2])>1e-4f)
+        throw std::runtime_error("DXR diffuse band changed");
     blend_output->Unmap(0,nullptr);
     check(light_readback->Map(0,nullptr,&mapped),"ambient light readback");
     for (UINT y=0;y<36;++y) for (UINT x=0;x<64;++x) {

@@ -42,3 +42,4 @@ larp-nomesh-v063-wave-sidecars.patch
 larp-nomesh-vodka-perf-stage3.patch
 larp-nomesh-low-fps-cadence.patch
 larp-nomesh-menu-render-regression.patch
+larp-nomesh-white-light-ditto-diagnostics.patch

@@ -427,7 +427,7 @@ cbuffer Set : register(b0) {
     uint frame_lo;
     uint frame_hi; uint camera_valid; float camera_near; float camera_tan;
     float4 camera_right; float4 camera_up; float4 camera_forward; float4 camera_at;
-    float camera_far; float camera_aspect; float unused0; float unused1;
+    float camera_far; float camera_aspect; uint no_ray; float unused1;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -482,6 +482,15 @@ float3 cap_luma(float3 value, float ceiling) {
     value = max(value, 0.0);
     float has = dot(value, LUMA);
     return has > max(ceiling, 0.0) ? value * (max(ceiling, 0.0) / has) : value;
+}
+
+float3 limit_probe_light(float3 was, float3 found, float ceiling, uint no_ray) {
+    was = finite3(was) ? max(was, 0.0) : 0.0;
+    if (no_ray != 0) {
+        return min(was, max(found, 0.0) * min(ceiling, 1.5));
+    }
+    float top = max(dot(found, LUMA) * ceiling, 1e-6);
+    return was * min(1.0, top / max(dot(was, LUMA), 1e-6));
 }
 
 float3 mix_specular(float3 found, float3 sky, float share) {
@@ -991,7 +1000,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = clamp(found, 0.2 * total_light, 2.5 * total_light);
     float3 room = cells[CELLS].rgb;
     room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
-    found = lerp(found, room, MEAN_SHARE) * level * open;
+    float3 room_light = no_ray != 0 ? min(room, max(found, 0.0)) : room;
+    found = lerp(found, room_light, MEAN_SHARE) * level * open;
     if (hybrid != 0 && all(grid == uint2(TX, TY))) {
         traced /= max(sum, 1e-6);
         found = blend_trace(found, traced, level * open);
@@ -1039,9 +1049,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
-    float top = max(dot(found, LUMA) * most, 1e-6);
-    float has = dot(was, LUMA);
-    was *= min(1.0, top / max(has, 1e-6));
+    was = limit_probe_light(was, found, most, no_ray);
     // Never under `least` times the estimate (1 without rays; the band's with them).
     float3 now = max(was, found * least);
     light[p] = pack(now);
@@ -1646,6 +1654,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
+    words[38] = u32::from(!crate::rt::on());
     let hybrid = pass.hybrid.as_ref().filter(|_| !crate::rt::on());
     if hybrid.is_some() && matches!(role, Role::Resolve | Role::Radiance) {
         words[14] = u32::from(role == Role::Resolve && constant == 0.0);

@@ -179,6 +179,9 @@ if ((Test-Path $shaderReplace) -and [string]::IsNullOrWhiteSpace($env:LARP_SHADE
 $fsrDir = Join-Path $larpDir 'fidelityfx'
 if ((Test-Path $fsrDir) -and [string]::IsNullOrWhiteSpace($env:LARP_FSR_PATH)) { $env:LARP_FSR_PATH = $fsrDir }
 
+$dittoDir = Join-Path $larpDir 'dittosr'
+if ((Test-Path (Join-Path $dittoDir 'amd_fidelityfx_dx12.dll')) -and [string]::IsNullOrWhiteSpace($env:LARP_DITTOSR_PATH)) { $env:LARP_DITTOSR_PATH = $dittoDir }
+
 if ($Adapter) { $env:LARP_ADAPTER = $Adapter }
 if ($Resolution) { $env:LARP_RESOLUTION = $Resolution }
 if ($DisplayMode) { $env:LARP_DISPLAY_MODE = $DisplayMode }
@@ -213,6 +216,7 @@ Write-Host "  Game    : $resolvedGame"
 Write-Host "  Saves   : $dataDir"
 Write-Host "  Cache   : $cacheDir"
 Write-Host "  Log     : $logFile"
+Write-Host "  DittoSR : $(if ($env:LARP_DITTOSR_PATH) { $env:LARP_DITTOSR_PATH } else { 'runtime not found' })"
 Write-Host "  Shadows : $ShadowMode | Console: $Console | StreamBudget: $(if ($StreamBudget -gt 0) { "$StreamBudget MB" } else { 'auto' })"
 Write-Host "  CardBudget: $(if ($CardBudget -gt 0) { "$CardBudget MB" } else { 'auto' }) | PipelineWait: $(if ($env:LARP_PIPELINE_WAIT_MS) { "$env:LARP_PIPELINE_WAIT_MS ms" } else { 'default' })"
 Write-Host "  Keys    : F10=Settings, F9=FPS Overlay, F7=First-Person; Alt+Enter=Fullscreen"
