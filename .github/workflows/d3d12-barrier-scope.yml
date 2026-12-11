@@ -8,6 +8,7 @@ on:
       - v061-stability-followup
       - v063-legacy-barriers
       - vodka-perf
+      - v070-release-prep
   workflow_dispatch:
 permissions:
   contents: read

@@ -6,9 +6,11 @@ Runs **[LARP](https://git.gtahub.st/gamingwithhomie69/larp)** on older D3D12 SM 
 
 ---
 
+The project also adapts upstream-compatible CPU, resource and shader optimizations for newer GPUs. The v0.7.0 candidate is based on the NoMesh v0.6.3 development line, with selected optimizations from [Vodka](https://github.com/skuza-oss/vodka). It is not a wholesale replacement of LARP. See [third-party notices](THIRD-PARTY-NOTICES.md).
+
 ## AI-Built Project Notice & Recommended Setup Workflow
 
-> **100% AI-Built Declaration**: This entire repository — including the compute Mesh Shader emulation, shader/D3D12 patches, debugging, scripts, documentation, and release packaging — was **developed entirely by AI** (human-directed, AI-implemented).
+> **100% AI-Built Declaration**: Our project-specific work — including the compute Mesh Shader emulation, shader/D3D12 patches, debugging, scripts, documentation, and release packaging — was **developed entirely by AI** (human-directed, AI-implemented).
 
 **We strongly recommend using an AI assistant** (e.g. Antigravity, Claude Code, Codex, Cursor, ChatGPT) to help you **install, configure, tune settings, or adapt/debug crashes for your specific GPU** — especially if you are unfamiliar with PowerShell, environment variables, or building Rust from source, or if you are testing an AMD RDNA 1 / Pascal GPU that we do not own locally.
 
@@ -30,6 +32,8 @@ Please download the latest release zip from GitHub Releases, extract it cleanly,
 
 - **Stable: v0.6.0** — recommended for normal players.
 - **Preview: v0.6.2** — streaming and long-session memory pressure safeguards, Wave64 compatibility, temporal and lighting corrections, and optional performance experiments. Use the full matching ZIP from [Releases](https://github.com/cgz12345/larp-nomesh-patch/releases); no experimental switches are required. Keep a working v0.6.0 installation and your saves as a fallback. [Release details](docs/releases/v0.6.2.md).
+
+- **v0.7.0 candidate (not yet published)** — [release notes](docs/releases/v0.7.0.md), [migration results](docs/vodka-performance-migration.md). Final publication depends on physical GPU testing and the exact-commit release gates.
 
 ## Current Limitations & Realistic Expectations
 

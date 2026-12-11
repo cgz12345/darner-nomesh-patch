@@ -1,7 +1,7 @@
 name: NoMesh benchmark system tests
 on:
   push:
-    branches: [test, fsr-fg-fixes, ff7-fast-benchmark, v061-stability-followup, v063-legacy-barriers, vodka-perf]
+    branches: [test, fsr-fg-fixes, ff7-fast-benchmark, v061-stability-followup, v063-legacy-barriers, vodka-perf, v070-release-prep]
   workflow_dispatch:
 permissions:
   contents: read
@@ -19,6 +19,8 @@ jobs:
       - run: python tools/test-nomesh-bench.py
       - run: python tools/test-nomesh-mvfg.py
       - run: python tools/test-package-dittosr.py
+      - if: github.ref == 'refs/heads/v070-release-prep'
+        run: python tools/test-verify-v070-package.py
       - run: python tools/test-memory-lifecycle.py
       - run: python tools/bench-nomesh-diff.py --reps 30
       - run: |
