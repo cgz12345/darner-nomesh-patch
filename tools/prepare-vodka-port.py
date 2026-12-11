@@ -11,7 +11,7 @@ VODKA = "8c65543e1b02bdb7c3c84e28a6f285f5685c7121"
 REPO = Path(__file__).resolve().parents[1]
 EXCLUDED = {".gitattributes", "Cargo.toml", "README.md"}
 DEFERRED = ("docs/", "locales/", "shaders/replace/")
-MANUAL = ("vodka-port/adapt-source.patch", "vodka-port/shader-source.patch", "vodka-port/gpu-source.patch", "vodka-port/diagnostics-source.patch", "vodka-port/frontend-source.patch", "vodka-port/v071-crash-source.patch", "vodka-port/v071-visual-source.patch", "vodka-port/v071-xess-source.patch", "vodka-port/v071-storage-source.patch", "vodka-port/app-source.patch", "vodka-port/v071-regression-source.patch", "vodka-port/audit-followup-source.patch", "vodka-port/dual-maintenance-source.patch")
+MANUAL = ("vodka-port/adapt-source.patch", "vodka-port/shader-source.patch", "vodka-port/gpu-source.patch", "vodka-port/diagnostics-source.patch", "vodka-port/frontend-source.patch", "vodka-port/v071-crash-source.patch", "vodka-port/v071-visual-source.patch", "vodka-port/v071-xess-source.patch", "vodka-port/v071-storage-source.patch", "vodka-port/app-source.patch", "vodka-port/v071-regression-source.patch", "vodka-port/audit-followup-source.patch", "vodka-port/dual-maintenance-source.patch", "vodka-port/v071-perf-visual-source.patch")
 
 def run(args, cwd=None, check=True, **kw):
     return subprocess.run(args, cwd=cwd, check=check, **kw)
@@ -46,7 +46,7 @@ def materialize(vodka, destination, ledger, omit_manual=False):
     destination.mkdir(parents=True)
     files = git(vodka, "ls-files", "-z", capture_output=True).stdout.decode().split("\0")
     for name in filter(None, files):
-        if name.startswith((".github/", "launcher/")):
+        if name.startswith(".github/"):
             continue
         p = vodka / name
         if p.is_file():

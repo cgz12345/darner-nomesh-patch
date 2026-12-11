@@ -119,7 +119,9 @@ jobs:
           Copy-Item vodka-integration/target/shader-replace $stage -Recurse
           Copy-Item vodka-integration/LICENSE $stage
           Copy-Item examples/Play-LARP-NoMesh.cmd, examples/Launch-LARP-NoMesh.ps1 $stage
-          Copy-Item docs/vodka-code-audit.md, docs/vodka-audit-followup.md $stage
+          Copy-Item docs/vodka-code-audit.md, docs/vodka-audit-followup.md, docs/v071-dual-maintenance.md $stage
+          New-Item -ItemType Directory -Path "$stage/tools" -Force | Out-Null
+          Copy-Item tools/nomesh-bench.py, tools/temporal-light-report.py "$stage/tools"
           & vodka-integration/scripts/get-runtimes.ps1 -Destination $stage
           $env:GITHUB_SHA | Set-Content -Encoding ascii "$stage/BUILD-COMMIT.txt"
           '0.7.1-vodka-test' | Set-Content -Encoding ascii "$stage/VERSION.txt"
@@ -150,3 +152,43 @@ jobs:
           path: |
             migration.json
             migration-*-check.log
+
+  launcher:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Obtain pinned base
+        shell: pwsh
+        run: |
+          git init vodka-base
+          git -C vodka-base config core.autocrlf false
+          git -C vodka-base remote add origin https://github.com/skuza-oss/vodka.git
+          git -C vodka-base fetch --depth=1 origin 8c65543e1b02bdb7c3c84e28a6f285f5685c7121
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C vodka-base checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Materialize launcher and compatibility source
+        run: python tools/prepare-vodka-port.py --vodka vodka-base --out vodka-integration --ledger migration.json
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build multilingual portable launcher
+        working-directory: vodka-integration/launcher
+        shell: pwsh
+        run: |
+          pnpm install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm tauri build --no-bundle
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path src-tauri/target/release/larp-launcher.exe)) { throw 'Launcher executable not produced' }
+          New-Item -ItemType Directory -Force ../../launcher-dist | Out-Null
+          Copy-Item src-tauri/target/release/larp-launcher.exe ../../launcher-dist/vodka-launcher.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-nomesh-multilingual-launcher
+          path: launcher-dist/vodka-launcher.exe
+          if-no-files-found: error

@@ -1,0 +1,318 @@
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+index d36df27..268476b 100644
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -618,7 +618,7 @@ bool frame_matches(uint idx) {
+     float4 pr=cells[idx+1];
+     return camera_valid!=0 && v.z==1 && asuint(v.x)==frame_lo && asuint(v.y)==frame_hi &&
+         abs(pr.x-camera_near)<max(1e-5,.001*camera_near) && abs(pr.y-camera_tan)<.005*camera_tan &&
+-        abs(pr.z-camera_aspect)<.005*camera_aspect && dot(cells[idx+2].xyz,camera_right.xyz)>.9999 &&
++        abs(pr.z-camera_aspect)<.005*camera_aspect && abs(pr.w-camera_far)<.005*camera_far && dot(cells[idx+2].xyz,camera_right.xyz)>.9999 &&
+         dot(cells[idx+3].xyz,camera_up.xyz)>.9999 && dot(cells[idx+4].xyz,camera_forward.xyz)>.9999 &&
+         length(cells[idx+5].xyz-camera_at.xyz)<.05;
+ }
+@@ -1211,11 +1211,16 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+     reflected.GetDimensions(w, h);
+     if (at.x >= w || at.y >= h) return;
+     float3 found = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
+-    found = max(found, bound_held * max(level, 0.0));
++    if (no_ray != 0) {
++        float limit = dot(found, LUMA) * 1.25;
++        found = max(found, min(bound_held * max(level, 0.0), limit));
++    } else {
++        found = max(found, bound_held * max(level, 0.0));
++    }
+ #ifdef WORLD_BOUND
+     uint2 q=min(uint2((float2(at.xy)+.5)*float2(TX,TY)/float2(w,h)),uint2(TX-1,TY-1));
+     float4 extra=cells[WORLD_RESULT+q.y*TX+q.x];
+-    if(extra.w>0 && any(extra.rgb>0)) {
++    if(extra.w>0 && finite4(extra) && any(extra.rgb>0)) {
+         float z=camera_seen(int2((float2(at.xy)+.5)*float2(width,height)/float2(w,h))).z;
+         float compatible=1.0-smoothstep(.04,.12,abs(z-extra.w)/max(z,.01));
+         found+=extra.rgb*compatible*max(level,0.0);
+diff --git a/crates/larp-gpu/src/benchmark.rs b/crates/larp-gpu/src/benchmark.rs
+index 815d7bc..b0846d4 100644
+--- a/crates/larp-gpu/src/benchmark.rs
++++ b/crates/larp-gpu/src/benchmark.rs
+@@ -18,6 +18,26 @@ struct Capture {
+ }
+ 
+ static CAPTURE: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
++static NATIVE_PRESENT: AtomicU64 = AtomicU64::new(0);
++static GENERATED_PRESENT: AtomicU64 = AtomicU64::new(0);
++static FAILED_PRESENT: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn present_result(generated: bool, result: i32) {
++    let counter = if result != 0 { &FAILED_PRESENT } else if generated { &GENERATED_PRESENT } else { &NATIVE_PRESENT };
++    counter.fetch_add(1, Relaxed);
++}
++
++#[cfg(test)]
++#[test]
++fn successful_present_counts_exclude_nonzero_status() {
++    let before = [NATIVE_PRESENT.load(Relaxed), GENERATED_PRESENT.load(Relaxed), FAILED_PRESENT.load(Relaxed)];
++    present_result(false, 0);
++    present_result(true, 0);
++    present_result(true, -1);
++    present_result(false, 1);
++    assert_eq!([NATIVE_PRESENT.load(Relaxed), GENERATED_PRESENT.load(Relaxed), FAILED_PRESENT.load(Relaxed)], [before[0]+1,before[1]+1,before[2]+2]);
++}
++
+ static FAST: AtomicU64 = AtomicU64::new(0);
+ static DROPPED: AtomicU64 = AtomicU64::new(0);
+ static MESH_SCOPED: AtomicU64 = AtomicU64::new(0);
+@@ -101,7 +121,7 @@ fn capture() -> Option<&'static Mutex<Capture>> {
+                 return None;
+             }
+         });
+-        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total,mesh_pruned_draws_total,mesh_indexed_draws_total,mesh_fused_draws_total").and_then(|_| file.flush()).is_err() {
++        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total,mesh_pruned_draws_total,mesh_indexed_draws_total,mesh_fused_draws_total,native_present_ok_total,generated_present_ok_total,present_nonzero_total").and_then(|_| file.flush()).is_err() {
+             tracing::warn!(?path, "benchmark CSV header could not be written");
+             return None;
+         }
+@@ -127,9 +147,12 @@ pub(crate) fn record(window: usize, now: Instant, interval: Duration) {
+     let pruned = MESH_PRUNED.load(Relaxed);
+     let indexed = MESH_INDEXED.load(Relaxed);
+     let fused = MESH_FUSED.load(Relaxed);
++    let native = NATIVE_PRESENT.load(Relaxed);
++    let generated = GENERATED_PRESENT.load(Relaxed);
++    let nonzero = FAILED_PRESENT.load(Relaxed);
+     let written = match memory {
+-        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped},{pruned},{indexed},{fused}", local[1], local[0], shared[1]),
+-        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped},{pruned},{indexed},{fused}"),
++        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped},{pruned},{indexed},{fused},{native},{generated},{nonzero}", local[1], local[0], shared[1]),
++        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped},{pruned},{indexed},{fused},{native},{generated},{nonzero}"),
+     };
+     if written.and_then(|_| if sample { c.file.flush() } else { Ok(()) }).is_err() {
+         c.failed = true;
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 3e1fd8e..c51fe86 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1168,16 +1168,18 @@ impl Presenting {
+             self.retire(Box::new(panel));
+         }
+         if ran {
+-            self.present();
++            self.present(shown);
+         }
+     }
+ 
+-    fn present(&self) {
++    fn present(&self, shown: Shown) {
+         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+         let (sync_interval, flags) = crate::host::present_params();
+         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+-        PRESENTED.fetch_add(1, Relaxed);
++        let result = unsafe { self.swap_chain.Present(sync_interval, flags) };
++        crate::benchmark::present_result(matches!(shown, Shown::Generated(_)), result.0);
++        crate::host::presented(result);
++        if result.0 == 0 { PRESENTED.fetch_add(1, Relaxed); }
+     }
+ 
+     /// The title's next frame is here: of what still waits, the generated
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 16be9a3..825bff1 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -6792,7 +6792,7 @@ impl State {
+         } else {
+             (args_base, 0u32, 0u32)
+         };
+-        let split = single_fast && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
++        let split = safe_max == 1 && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
+         if !split
+             && let Some(fast) = emu.fast.as_ref()
+             && emu.fast_indirect_safe
+@@ -6932,7 +6932,7 @@ impl State {
+                     args_off,
+                     count_off,
+                     has_count,
+-                    0,
++                    first_group,
+                 ];
+                 // SAFETY: an open list with live prep root signature, PSO and buffers.
+                 unsafe {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index ee1f5a2..e731dc2 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15471,7 +15471,9 @@ impl Host {
+                     crate::xefg::before_present();
+                 }
+                 let (sync_interval, flags) = present_params();
+-                presented(p.swap_chain.Present(sync_interval, flags));
++                let result = p.swap_chain.Present(sync_interval, flags);
++                crate::benchmark::present_result(false, result.0);
++                presented(result);
+                 if xefg {
+                     crate::xefg::after_present();
+                 }
+@@ -15697,8 +15699,8 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
+ /// said once for each result, since a swap chain that shows nothing says
+ /// why only there.
+ pub(crate) fn presented(result: windows::core::HRESULT) {
+-    crate::overlay::perf::presented();
+     if result.0 == 0 {
++        crate::overlay::perf::presented();
+         return;
+     }
+     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index 84b2784..0e5d22b 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -1298,7 +1298,7 @@ cbuffer PrepArgs : register(b0) {
+     uint args_offset;
+     uint count_offset;
+     uint has_count_buf;
+-    uint dispatch_arg_offset;
++    uint first_group;
+ };
+ 
+ ByteAddressBuffer args_buf  : register(t0);
+@@ -1312,8 +1312,8 @@ void main() {
+     // buffer (nearly 100% of GTA VI's indirect mesh draws): no loop and no
+     // slot_map writes 鈥?the mesh CS uses local_group directly (base_group = 0).
+     if (max_cmds == 1u && has_count_buf == 0u) {
+-        uint gx = args_buf.Load(args_offset + dispatch_arg_offset);
+-        uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
++        uint gx = args_buf.Load(args_offset);
++        uint emitted = (gx > first_group && gx <= 65535u) ? min(gx - first_group, group_cap) : 0u;
+         out_ind.Store3(0, uint3(emitted, 1, 1));
+         out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
+         out_ind.Store(32, 0u);
+@@ -1325,13 +1325,16 @@ void main() {
+         if (c < num_cmds) num_cmds = c;
+     }
+     uint emitted = 0;
++    uint skip = first_group;
+     for (uint i = 0; i < num_cmds && emitted < group_cap; ++i) {
+-        uint base = args_offset + i * stride_bytes + dispatch_arg_offset;
++        uint base = args_offset + i * stride_bytes;
+         // The console supplies only X for indirect mesh dispatches; unfilled
+         // slots can hold X > 65535 (see indirect.rs).
+         uint gx = args_buf.Load(base);
+         if (gx == 0 || gx > 65535u) continue;
+-        for (uint g = 0; g < gx && emitted < group_cap; ++g) {
++        uint start = min(skip, gx);
++        skip -= start;
++        for (uint g = start; g < gx && emitted < group_cap; ++g) {
+             slot_map.Store(emitted * 4, g);
+             emitted++;
+         }
+diff --git a/launcher/src-tauri/src/config.rs b/launcher/src-tauri/src/config.rs
+index f738176..7833a66 100644
+--- a/launcher/src-tauri/src/config.rs
++++ b/launcher/src-tauri/src/config.rs
+@@ -103,7 +103,7 @@ impl Default for LaunchOptions {
+             ds_lightbar: "dynamic".into(),
+             ds_haptics: true,
+             dstorage_cache_gb: None,
+-            use_mfg_unlocker: true,
++            use_mfg_unlocker: false,
+             mfg_unlocker: PathBuf::new(),
+         }
+     }
+@@ -200,14 +200,7 @@ impl Config {
+                 PathBuf::new()
+             }
+         });
+-        let data_dir = from_env("LARP_DATA_DIR").unwrap_or_else(|| {
+-            let packaged = game_dir.join("data");
+-            if packaged.is_absolute() && packaged.is_dir() {
+-                packaged
+-            } else {
+-                base.join("data")
+-            }
+-        });
++        let data_dir = from_env("LARP_DATA_DIR").unwrap_or_else(|| base.join("data"));
+         Self {
+             paths: Paths {
+                 game_dir,
+diff --git a/launcher/src-tauri/src/main.rs b/launcher/src-tauri/src/main.rs
+index d0085f1..0c7ae5d 100644
+--- a/launcher/src-tauri/src/main.rs
++++ b/launcher/src-tauri/src/main.rs
+@@ -210,9 +210,7 @@ async fn import_runtime(
+ 
+ #[tauri::command]
+ async fn check_update() -> Reply<updater::UpdateInfo> {
+-    async_runtime::spawn_blocking(|| reply(updater::check()))
+-        .await
+-        .map_err(|error| error.to_string())?
++    Err("Upstream automatic updates are disabled for this NoMesh comparison build.".to_owned())
+ }
+ 
+ #[tauri::command]
+@@ -221,22 +219,8 @@ async fn install_update(
+     state: State<'_, Launcher>,
+     larp_exe: PathBuf,
+ ) -> Reply<updater::UpdateInfo> {
+-    let state = state.inner().clone();
+-    async_runtime::spawn_blocking(move || {
+-        reply((|| {
+-            let _operation = state
+-                .operations
+-                .try_lock()
+-                .map_err(|_| anyhow::anyhow!("Another installation or update is already in progress"))?;
+-            ensure!(
+-                !state.runner.busy(),
+-                "Stop VODKA before installing an update"
+-            );
+-            updater::install_and_restart(&app, &state.base, &larp_exe)
+-        })())
+-    })
+-    .await
+-    .map_err(|error| error.to_string())?
++    let _ = (app, state, larp_exe);
++    Err("Upstream automatic updates are disabled for this NoMesh comparison build.".to_owned())
+ }
+ 
+ /// Community links the launcher may open. Only these fixed URLs are accepted.
+@@ -328,19 +312,9 @@ fn main() {
+     tauri::Builder::default()
+         .plugin(tauri_plugin_dialog::init())
+         .setup(|app| {
+-            updater::cleanup_old_launcher();
+-            let user_data = Path::new("F:/UserData");
+-            let portable = std::env::current_exe()
+-                .ok()
+-                .and_then(|exe| exe.parent().map(Path::to_owned))
+-                .filter(|dir| dir.join("launcher-config.json").is_file());
+-            let base = if let Some(dir) = portable {
+-                dir
+-            } else if user_data.is_dir() {
+-                user_data.join("larp-launcher")
+-            } else {
+-                app.path().app_config_dir()?
+-            };
++            let base = std::env::current_exe()?
++                .parent().map(Path::to_owned)
++                .ok_or_else(|| anyhow::anyhow!("Launcher executable has no parent directory"))?;
+             let webview_data = base.join("webview");
+             fs::create_dir_all(&webview_data)?;
+             app.manage(Launcher {
+diff --git a/launcher/src-tauri/tauri.conf.json b/launcher/src-tauri/tauri.conf.json
+index fecc03a..3f3bd00 100644
+--- a/launcher/src-tauri/tauri.conf.json
++++ b/launcher/src-tauri/tauri.conf.json
+@@ -2,7 +2,7 @@
+   "$schema": "https://schema.tauri.app/config/2",
+   "productName": "VODKA",
+   "version": "0.5.5",
+-  "identifier": "app.skuza.vodka",
++  "identifier": "app.cgz12345.vodka-nomesh",
+   "build": {
+     "beforeDevCommand": "pnpm dev",
+     "devUrl": "http://127.0.0.1:1420",
+@@ -13,7 +13,7 @@
+     "windows": [{
+       "label": "main",
+       "create": false,
+-      "title": "VODKA",
++      "title": "VODKA NoMesh 0.7.1 Test",
+       "decorations": false,
+       "width": 1040,
+       "height": 700,
