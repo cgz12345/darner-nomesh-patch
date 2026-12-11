@@ -136,6 +136,18 @@ parts.extend(extract(save, name) for name in [
     "a_newer_version_with_a_torn_manifest_does_not_displace_the_last_complete_save",
     "the_blob_count_keeps_old_and_empty_saves_readable",
 ])
+barrier_names = ("ACCESS_COPY_SOURCE", "ACCESS_COPY_DEST", "ACCESS_SHADER_RESOURCE", "LAYOUT_COMMON", "LAYOUT_COPY_SOURCE", "LAYOUT_COPY_DEST", "LAYOUT_UNORDERED_ACCESS", "ALL_SUBRESOURCES", "WHOLE")
+parts.extend(["mod barriers {", *(extract("barriers.rs", name, "const") for name in barrier_names),
+              *(extract("barriers.rs", name) for name in ["holds", "subresource_in_range", "resolve_subresource_layout"]), "}"])
+parts.extend([extract("resource.rs", "Layouts", "struct"), extract("resource.rs", "Layouts", "impl"),
+              extract("resource.rs", "layout_tests", "mod")])
+parts.extend([extract("host.rs", "twin_copy_indices"), extract("host.rs", "twin_copy_indices_tests", "mod")])
+parts.extend([extract("descriptor/host.rs", name) for name in ["search_order", "free_run"]])
+parts.append(extract("descriptor/host.rs", "free_run_tests", "mod"))
+parts.extend(["type This = *const std::ffi::c_void;", extract("list.rs", "Barrier", "struct"),
+              extract("list.rs", "LegacyBarrierHost", "enum"), extract("list.rs", "resolve_legacy_barrier"),
+              extract("list.rs", "legacy_barrier_tests", "mod"), extract("list.rs", "CopyBracket", "enum"),
+              extract("list.rs", "copy_bracket"), extract("list.rs", "copy_bracket_tests", "mod")])
 with tempfile.TemporaryDirectory(prefix="nomesh-cpu-") as tmp:
     harness = Path(tmp) / "tests.rs"
     binary = Path(tmp) / ("tests.exe" if os.name == "nt" else "tests")

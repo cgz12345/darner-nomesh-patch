@@ -62,3 +62,4 @@ larp-nomesh-fused-mesh-index.patch
 larp-nomesh-raw-load-liveness.patch
 larp-nomesh-raw-load-test-fix.patch
 larp-nomesh-fg-backpressure.patch
+larp-nomesh-v071-crash-fixes.patch

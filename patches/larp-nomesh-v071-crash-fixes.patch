@@ -1,0 +1,1241 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 057dd0b..aa01bdb 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -283,7 +283,7 @@ pub(crate) fn state_layout(state: u32) -> u32 {
+ /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
+ /// layout, by the specification's table of the accesses each layout is
+ /// compatible with.
+-fn holds(layout: u32, access: u32) -> bool {
++pub(crate) fn holds(layout: u32, access: u32) -> bool {
+     match access {
+         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
+         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
+@@ -292,6 +292,52 @@ fn holds(layout: u32, access: u32) -> bool {
+     }
+ }
+ 
++/// Whether `D3D12_BARRIER_SUBRESOURCE_RANGE` `sub` covers flattened
++/// `subresource` on a texture of `shape = [mips, slices, planes]`.
++pub(crate) fn subresource_in_range(shape: [u32; 3], sub: [u32; 6], subresource: u32) -> bool {
++    let [mips, slices, planes] = shape;
++    let Some(total) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
++        return false;
++    };
++    if subresource >= total {
++        return false;
++    }
++    if sub[1] == 0 {
++        return sub[0] == u32::MAX || sub[0] == subresource;
++    }
++    let mip = subresource % mips;
++    let slice = (subresource / mips) % slices;
++    let plane = subresource / (mips * slices);
++    mip >= sub[0]
++        && mip < sub[0].saturating_add(sub[1])
++        && slice >= sub[2]
++        && slice < sub[2].saturating_add(sub[3])
++        && plane >= sub[4]
++        && plane < sub[4].saturating_add(sub[5])
++}
++
++/// Resolves the current host layout of flattened `subresource` starting from
++/// `initial` and applying barrier `(sub, layout)` entries in recording order.
++pub(crate) fn resolve_subresource_layout(
++    shape: [u32; 3],
++    initial: u32,
++    entries: impl IntoIterator<Item = ([u32; 6], u32)>,
++    subresource: u32,
++) -> Option<u32> {
++    let [mips, slices, planes] = shape;
++    let total = mips.checked_mul(slices)?.checked_mul(planes)?;
++    if subresource >= total {
++        return None;
++    }
++    let mut layout = initial;
++    for (sub, stated) in entries {
++        if subresource_in_range(shape, sub, subresource) {
++            layout = stated;
++        }
++    }
++    Some(layout)
++}
++
+ /// The texture barriers that take host texture `texture` of a title
+ /// texture, at a submission (ahead of or behind its lists: the layouts it
+ /// has are those of the lists submitted, `HostTexture::layouts`), to a
+@@ -439,13 +485,17 @@ impl Global {
+     /// alone, and NO_ACCESS is no global barrier's.
+     fn global_takes(&self) -> bool {
+         let [before, after] = self.access;
+-        if before == ACCESS_COMMON || after == ACCESS_COMMON {
+-            return after == ACCESS_COMMON && before != ACCESS_NO_ACCESS;
+-        }
+         if before == ACCESS_NO_ACCESS || after == ACCESS_NO_ACCESS {
+             return false;
+         }
+-        let textures = (before | after) & LAYOUTS.iter().fold(0, |all, l| all | l);
++        if before == ACCESS_COMMON {
++            return after == ACCESS_COMMON;
++        }
++        let all_textures = LAYOUTS.iter().fold(0, |all, l| all | l);
++        if after == ACCESS_COMMON {
++            return (before & all_textures) & !LAYOUTS[0] == 0;
++        }
++        let textures = (before | after) & all_textures;
+         LAYOUTS.iter().any(|layout| textures & !layout == 0)
+     }
+ 
+@@ -1782,4 +1832,89 @@ mod tests {
+         );
+         assert_eq!(sync, SYNC_ALL);
+     }
++
++    #[test]
++    fn global_takes_rejects_non_common_layout_transitions_to_common() {
++        const ACCESS_RENDER_TARGET: u32 = 0x8;
++        const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
++        const ACCESS_RESOLVE_DEST: u32 = 0x1000;
++        let g = |access| Global { sync: [SYNC_ALL, SYNC_ALL], access };
++
++        assert!(!g([ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON]).global_takes());
++        assert!(!g([ACCESS_DEPTH_STENCIL_READ, ACCESS_COMMON]).global_takes());
++        assert!(!g([ACCESS_RENDER_TARGET, ACCESS_COMMON]).global_takes());
++        assert!(!g([ACCESS_RESOLVE_DEST, ACCESS_COMMON]).global_takes());
++        assert!(!g([ACCESS_COMMON, ACCESS_COPY_SOURCE]).global_takes());
++
++        assert!(g([ACCESS_COMMON, ACCESS_COMMON]).global_takes());
++        assert!(g([ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]).global_takes());
++        assert!(g([ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON]).global_takes());
++        assert!(g([0x2, ACCESS_COMMON]).global_takes());
++    }
++
++    #[test]
++    fn host_access_rewrites_depth_stencil_write_to_common_global_barrier() {
++        let mut r = Read::default();
++        r.take(Global {
++            sync: [SYNC_DEPTH_STENCIL, SYNC_ALL],
++            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COMMON],
++        });
++        r.host_access();
++        assert_eq!(r.kept.len(), 1);
++        assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
++        assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
++        assert_eq!(r.any_access, 1);
++    }
++
++    #[test]
++    fn copy_source_holds_only_compatible_layouts() {
++        for layout in [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_COPY_SOURCE, LAYOUT_DIRECT_GENERIC_READ] {
++            assert!(holds(layout, ACCESS_COPY_SOURCE), "layout {layout} should allow COPY_SOURCE");
++        }
++        for layout in [
++            LAYOUT_RENDER_TARGET,
++            LAYOUT_UNORDERED_ACCESS,
++            LAYOUT_COPY_DEST,
++            LAYOUT_SHADER_RESOURCE,
++            LAYOUT_UNDEFINED,
++        ] {
++            assert!(!holds(layout, ACCESS_COPY_SOURCE), "layout {layout} must be bracketed before COPY_SOURCE");
++        }
++    }
++
++    #[test]
++    fn multi_subresource_nonzero_mip_and_slice_layouts_require_copy_source_bracket() {
++        // 4 mips x 3 array slices x 1 plane (12 subresources total)
++        let shape = [4, 3, 1];
++        let mip2_slice0 = 2; // mip 2, slice 0
++        let mip1_slice2 = 1 + 2 * 4; // mip 1, slice 2 => flattened index 9
++
++        let entries = [
++            // Whole texture starts in shader resource
++            (WHOLE, LAYOUT_SHADER_RESOURCE),
++            // Transition mip 2, slice 0 (single-subresource index) to render target
++            ([mip2_slice0, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET),
++            // Transition mips 1..3 of slices 1..3 (range) to UAV
++            ([1, 2, 1, 2, 0, 1], LAYOUT_UNORDERED_ACCESS),
++            // Unrelated transition on slice 0 mip 0 must not overwrite mip 2 or slice 2
++            ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
++        ];
++
++        let rt_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip2_slice0).unwrap();
++        assert_eq!(rt_layout, LAYOUT_RENDER_TARGET);
++        assert!(!holds(rt_layout, ACCESS_COPY_SOURCE));
++
++        let uav_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, mip1_slice2).unwrap();
++        assert_eq!(uav_layout, LAYOUT_UNORDERED_ACCESS);
++        assert!(!holds(uav_layout, ACCESS_COPY_SOURCE));
++
++        // Mip 0, slice 0 was moved to COPY_SOURCE and needs no layout bracket
++        let copy_layout = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 0).unwrap();
++        assert_eq!(copy_layout, LAYOUT_COPY_SOURCE);
++        assert!(holds(copy_layout, ACCESS_COPY_SOURCE));
++
++        // Out-of-bounds subresource returns None
++        assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, 12), None);
++    }
++
+ }
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 2146144..c8f7c27 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -1014,6 +1014,39 @@ pub(crate) mod drawstat {
+     }
+ }
+ 
++/// The slots a search for a free run of `n` looks at, in order: from `next` to
++/// the end of the ring, then from the start up to `n - 1` slots past `next`,
++/// so a free run that lies across `next` is found too. From `next == 0` the
++/// first part is the whole ring and there is nothing before `next` to come
++/// back for.
++fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
++    let next = next.min(len);
++    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
++    (next..len).chain(0..back)
++}
++
++/// The first of `n` free slots in a row in `taken` (a ring of `taken.len()`
++/// slots), searched from `next` ([`search_order`]). A run does not wrap past
++/// the end of the ring.
++fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
++    let len = taken.len();
++    if n == 0 || n > len {
++        return None;
++    }
++    let (mut run, mut last) = (0, usize::MAX);
++    for at in search_order(len, next, n) {
++        if at != last.wrapping_add(1) {
++            run = 0;
++        }
++        last = at;
++        run = if taken[at] { 0 } else { run + 1 };
++        if run == n {
++            return Some(at + 1 - n);
++        }
++    }
++    None
++}
++
+ impl HostHeap {
+     /// `n` consecutive free dynamic slots (view heaps only), taken until
+     /// [`HostHeap::release`]: the first's index.
+@@ -1031,23 +1064,10 @@ impl HostHeap {
+         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
+             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+         let n = n as usize;
+-        // Search from `next` on, then from the start.
+-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
+-        let mut run = 0;
+-        let mut found = None;
+-        let mut last = usize::MAX;
+-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
+-            // A run cannot wrap past the end.
+-            if at != last.wrapping_add(1) {
+-                run = 0;
+-            }
+-            last = at;
+-            run = if taken[at] { 0 } else { run + 1 };
+-            if run == n {
+-                found = Some(at + 1 - n);
+-                break;
+-            }
+-        }
++        // From `next` to the end, then back to `n - 1` slots past `next`: a
++        // free run that lies across `next` is found too, and a run never wraps
++        // past the end.
++        let found = if enough { free_run(taken, *next as usize, n) } else { None };
+         let Some(first) = found else {
+             if enough {
+                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
+@@ -5438,3 +5458,49 @@ mod tests {
+         }
+     }
+ }
++
++/// The free-run search of [`super::HostHeap::dynamic`], on its own.
++#[cfg(test)]
++mod free_run_tests {
++    use super::{free_run, search_order};
++
++    fn ring(taken: &str) -> Vec<bool> {
++        taken.bytes().map(|b| b == b'x').collect()
++    }
++
++    /// A run that begins before `next` and runs past it is found: the first
++    /// part of the search (from `next` to the end) cannot see it.
++    #[test]
++    fn a_run_that_lies_across_next_is_found() {
++        let t = ring("xx....xx");
++        assert_eq!(free_run(&t, 4, 4), Some(2));
++        // The same ring with `next` past the run's end: found from the start.
++        assert_eq!(free_run(&t, 6, 4), Some(2));
++        // One free slot short of a run: none.
++        assert_eq!(free_run(&t, 2, 5), None);
++        // A run never wraps past the end of the ring: the free slots 6, 7, 0 and 1
++        // are four, but not in a row on the ring.
++        assert_eq!(free_run(&ring("..xxxx.."), 6, 4), None);
++        // From the start the first fit is the run at 0, not the wrap.
++        assert_eq!(free_run(&ring("..xxxx.."), 0, 2), Some(0));
++    }
++
++    /// From 0 each slot is looked at once: a failed search on a fragmented
++    /// ring does not go over its first slots again under the lock.
++    #[test]
++    fn from_zero_each_slot_is_looked_at_once() {
++        assert!(search_order(8, 0, 3).eq(0..8));
++        assert_eq!(free_run(&ring(".x.x.x.x"), 0, 3), None);
++        // From elsewhere the search comes back n - 1 slots past `next`.
++        assert!(search_order(8, 5, 3).eq((5..8).chain(0..7)));
++        assert!(search_order(8, 9, 3).eq(0..8));
++    }
++
++    #[test]
++    fn nothing_free_or_too_long() {
++        assert_eq!(free_run(&ring("xxxx"), 1, 1), None);
++        assert_eq!(free_run(&ring("...."), 0, 5), None);
++        assert_eq!(free_run(&ring("...."), 0, 0), None);
++        assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
++    }
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index e32d4e9..37ee40a 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -4206,6 +4206,28 @@ fn record_plane_pass(
+     }
+ }
+ 
++/// The subresources of a depth plane of `mips` by `slices` that a twin
++/// copy of `sub` (a barrier's range, as the title gave it) names: an
++/// index, every one for `u32::MAX`, or each mip and slice of a range. A
++/// range's count may be `u32::MAX` (all that remain), so its end is
++/// clamped to the shape, not added past it, as in `HostTexture::stated`;
++/// an index or range outside the shape names none.
++fn twin_copy_indices(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
++    let Some(count) = mips.checked_mul(slices) else {
++        return Vec::new();
++    };
++    if sub[1] == 0 {
++        return match sub[0] {
++            u32::MAX => (0..count).collect(),
++            index if index < count => vec![index],
++            _ => Vec::new(),
++        };
++    }
++    let mip_end = sub[0].saturating_add(sub[1]).min(mips);
++    let slice_end = sub[2].saturating_add(sub[3]).min(slices);
++    (sub[2]..slice_end).flat_map(|slice| (sub[0]..mip_end).map(move |mip| mip + slice * mips)).collect()
++}
++
+ /// Records into `list` the copy of the subresources `sub` (a barrier's
+ /// range) of depth texture `depth` into its colour twin (`colour`) or of
+ /// the twin's into the depth texture, each side where a copy may read or
+@@ -4250,14 +4272,9 @@ fn record_twin_copy(
+         unsafe {
+             if whole {
+                 list.CopyResource(to, from);
+-            } else if sub[1] == 0 {
+-                list.CopyTextureRegion(&subresource(to, sub[0]), 0, 0, 0, &subresource(from, sub[0]), None);
+             } else {
+-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+-                        let index = mip + slice * mips;
+-                        list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
+-                    }
++                for index in twin_copy_indices(sub, mips, slices) {
++                    list.CopyTextureRegion(&subresource(to, index), 0, 0, 0, &subresource(from, index), None);
+                 }
+             }
+         }
+@@ -4304,6 +4321,53 @@ fn record_twin_copy(
+     }
+ }
+ 
++#[cfg(test)]
++mod twin_copy_indices_tests {
++    use super::twin_copy_indices;
++
++    /// What the copy named before the range was clamped, for a range whose
++    /// sums do not overflow.
++    fn unclamped(sub: [u32; 6], mips: u32, slices: u32) -> Vec<u32> {
++        let mut indices = Vec::new();
++        for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
++            for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
++                indices.push(mip + slice * mips);
++            }
++        }
++        indices
++    }
++
++    #[test]
++    fn a_range_inside_the_shape_names_what_it_named_before() {
++        for sub in [[0, 1, 0, 1, 0, 1], [1, 2, 0, 3, 0, 1], [0, 4, 2, 1, 0, 1], [2, 5, 1, 9, 0, 1]] {
++            assert_eq!(twin_copy_indices(sub, 4, 3), unclamped(sub, 4, 3), "{sub:?}");
++        }
++        assert_eq!(twin_copy_indices([1, 2, 1, 2, 0, 1], 4, 3), [5, 6, 9, 10]);
++    }
++
++    #[test]
++    fn all_that_remain_after_a_first_mip_or_slice_is_clamped_to_the_shape() {
++        assert_eq!(twin_copy_indices([1, u32::MAX, 0, 1, 0, 1], 4, 3), [1, 2, 3]);
++        assert_eq!(twin_copy_indices([0, 1, 1, u32::MAX, 0, 1], 4, 3), [4, 8]);
++        assert_eq!(twin_copy_indices([3, u32::MAX, 2, u32::MAX, 0, 1], 4, 3), [11]);
++    }
++
++    #[test]
++    fn an_index_names_itself_inside_the_shape_and_none_outside_it() {
++        assert_eq!(twin_copy_indices([11, 0, 0, 0, 0, 0], 4, 3), [11]);
++        assert!(twin_copy_indices([12, 0, 0, 0, 0, 0], 4, 3).is_empty());
++        assert_eq!(twin_copy_indices([u32::MAX, 0, 0, 0, 0, 0], 2, 2), [0, 1, 2, 3]);
++    }
++
++    #[test]
++    fn a_range_starting_past_the_shape_or_of_no_slices_names_none() {
++        assert!(twin_copy_indices([4, 1, 0, 1, 0, 1], 4, 3).is_empty());
++        assert!(twin_copy_indices([0, 1, 3, 1, 0, 1], 4, 3).is_empty());
++        assert!(twin_copy_indices([0, 1, 0, 0, 0, 1], 4, 3).is_empty());
++        assert!(twin_copy_indices([0, 1, 0, 1, 0, 1], u32::MAX, u32::MAX).is_empty());
++    }
++}
++
+ /// Whether device-removed data is on (`LARP_D3D12_DRED`, in every
+ /// build): the runtime keeps each list's commands by kind and how far the
+ /// card came in it, and names what a faulting address lies in. A diagnostics
+@@ -12921,13 +12985,24 @@ impl HostList {
+         if copy.shape() != [1, 1, 1] {
+             return None;
+         }
+-        let mut layout = copy.layouts().first()?.1;
+-        for (held, _sub, stated) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+-            if std::sync::Arc::ptr_eq(held, copy) {
+-                layout = *stated;
+-            }
+-        }
+-        Some(layout)
++        self.layout_of_now(copy, 0)
++    }
++
++    /// The host layout of flattened subresource `subresource` of `copy` at
++    /// this point of the list's recording: the submitted layout with this
++    /// list's own barrier entries covering `subresource` applied in order.
++    pub(crate) fn layout_of_now(
++        &self,
++        copy: &std::sync::Arc<crate::resource::HostTexture>,
++        subresource: u32,
++    ) -> Option<u32> {
++        let initial = copy.layout_of(subresource)?;
++        let shape = copy.shape();
++        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
++        let relevant = entries.iter().filter_map(|(held, sub, stated)| {
++            std::sync::Arc::ptr_eq(held, copy).then_some((*sub, *stated))
++        });
++        crate::barriers::resolve_subresource_layout(shape, initial, relevant, subresource)
+     }
+ 
+     /// A texture of the layer's own (`crate::resource::HostTexture::rest`)
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 8389cd7..0db1226 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1059,62 +1059,111 @@ pub(crate) struct Barrier {
+     last: u64,
+ }
+ 
++enum LegacyBarrierHost<T, H> {
++    Null,
++    Owned(This, H),
++    Twin(This, T),
++}
++
++/// Resolves a legacy aliasing (`kind == 1`) or UAV (`kind == 2`) barrier to
++/// host resource pointers and commits list retention (`hold_twin` / `hold_owned`)
++/// only if every non-null resource on the barrier resolves.
++fn resolve_legacy_barrier<T, H>(
++    b: &Barrier,
++    mut resolve: impl FnMut(This, bool) -> Option<LegacyBarrierHost<T, H>>,
++    mut hold_twin: impl FnMut(T),
++    mut hold_owned: impl FnMut(H),
++) -> Option<Barrier> {
++    let mut commit = |resolved: Option<LegacyBarrierHost<T, H>>, fallback: This| -> This {
++        match resolved {
++            None => fallback,
++            Some(LegacyBarrierHost::Null) => std::ptr::null(),
++            Some(LegacyBarrierHost::Owned(ptr, owned)) => {
++                hold_owned(owned);
++                ptr
++            }
++            Some(LegacyBarrierHost::Twin(ptr, twin)) => {
++                hold_twin(twin);
++                ptr
++            }
++        }
++    };
++    match b.kind {
++        1 => {
++            let first = if b.first.is_null() { None } else { Some(resolve(b.first, false)?) };
++            let second = if b.second == 0 { None } else { Some(resolve(b.second as This, false)?) };
++            Some(Barrier {
++                first: commit(first, b.first),
++                second: commit(second, std::ptr::null()) as u64,
++                ..*b
++            })
++        }
++        2 => {
++            let first = if b.first.is_null() { None } else { Some(resolve(b.first, true)?) };
++            Some(Barrier {
++                first: commit(first, b.first),
++                ..*b
++            })
++        }
++        _ => None,
++    }
++}
++
+ /// The barrier on host resources, or `None` if it names a resource the host
+ /// GPU does not have (buffers so far), or is a transition of a texture:
+ /// recorded here as the texture barrier it stands for
+ /// (`crate::barriers::title_transition`).
+ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+     use windows::core::Interface;
++    if b.kind == 0 {
++        // A split barrier's first half: its second half transitions.
++        const BEGIN_ONLY: u32 = 1;
++        if b.flags & BEGIN_ONLY != 0 {
++            return None;
++        }
++        if crate::resource::host_side(b.first).is_some() {
++            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
++            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
++        }
++        return None;
++    }
+     // A title texture's host texture is named by enhanced barriers alone
+     // (`crate::barriers`): a legacy barrier that names one names no
+-    // resource on the host, which is every resource. A texture of the
+-    // layer's own (an object at a loaded handle) is named as it is.
+-    let host = |r: This| -> Option<This> {
+-        let (copy, _) = crate::resource::host_side(r)?;
+-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
+-    };
+-    match b.kind {
+-        0 => {
+-            // A split barrier's first half: its second half transitions.
+-            const BEGIN_ONLY: u32 = 1;
+-            if b.flags & BEGIN_ONLY != 0 {
+-                return None;
+-            }
+-            if crate::resource::host_side(b.first).is_some() {
+-                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+-            }
+-            None
++    // resource on the host. A texture of the layer's own (an object at a
++    // loaded handle) or a depth texture's colour twin is retained on the
++    // host list until reset so the host resource outlives any title release.
++    let resolve = |r: This, prefer_twin: bool| -> Option<
++        LegacyBarrierHost<
++            std::sync::Arc<crate::resource::Twin>,
++            std::sync::Arc<crate::resource::HostTexture>,
++        >,
++    > {
++        let (copy, twin) = crate::resource::host_side(r)?;
++        if prefer_twin
++            && let Some(twin) = twin
++        {
++            #[cfg(feature = "diagnostics")]
++            let _ = crate::resource::twin_resource(r);
++            return Some(LegacyBarrierHost::Twin(
++                twin.colour.texture.as_raw().cast_const().cast(),
++                twin,
++            ));
+         }
+-        1 => Some(Barrier {
+-            first: if b.first.is_null() {
+-                b.first
+-            } else {
+-                host(b.first)?
+-            },
+-            second: if b.second == 0 {
+-                0
+-            } else {
+-                host(b.second as This)? as u64
+-            },
+-            ..*b
+-        }),
+-        2 => Some(Barrier {
+-            first: if b.first.is_null() {
+-                b.first
+-            } else {
+-                // A depth texture's unordered access is its colour twin's
+-                // (the host gives the depth texture none): the barrier is
+-                // on the texture shaders write, one of the layer's own.
+-                match crate::resource::twin_resource(b.first) {
+-                    Some(twin) => twin.as_raw().cast_const().cast(),
+-                    None => host(b.first)?,
+-                }
+-            },
+-            ..*b
+-        }),
+-        _ => None,
+-    }
++        if copy.rest().is_some() {
++            Some(LegacyBarrierHost::Owned(
++                copy.texture.as_raw().cast_const().cast(),
++                copy,
++            ))
++        } else {
++            Some(LegacyBarrierHost::Null)
++        }
++    };
++    resolve_legacy_barrier(
++        b,
++        resolve,
++        |twin| list.holds_twin(&twin),
++        |copy| list.hold(Box::new(copy)),
++    )
+ }
+ 
+ /// An unordered access barrier on every resource: earlier shader writes
+@@ -1670,12 +1719,37 @@ fn read_back(
+     Ok(())
+ }
+ 
++/// What a copy of flattened `subresource` of a title-managed texture needs
++/// from the barriers, by the subresource's current host layout (`None` where
++/// the lookup found no such subresource).
++enum CopyBracket {
++    /// `subresource` names no subresource of the texture: no copy is
++    /// recorded.
++    Invalid,
++    /// Its layout already holds the copy's read: no layout bracket.
++    Unbracketed,
++    /// Its layout must be taken to COPY_SOURCE (from this one) and back.
++    Around(u32),
++}
++
++fn copy_bracket(layout: Option<u32>, legacy: bool) -> CopyBracket {
++    match layout {
++        None => CopyBracket::Invalid,
++        Some(layout) if crate::barriers::holds(layout, crate::barriers::ACCESS_COPY_SOURCE)
++            && !(legacy && matches!(layout, 0 | 18)) => {
++            CopyBracket::Unbracketed
++        }
++        Some(layout) => CopyBracket::Around(layout),
++    }
++}
++
+ /// The title's copy of a readback item's level, where it states it
+ /// (`gctx_copy_from_texture_memory_q`, `crate::copyback::buffers`
+ /// `item_copy`): subresource `subresource` of title texture `resource` into
+ /// the item's block `buffer` at `footprint`, recorded in title list `this`
+ /// where it stands, as a read back of [`copy_texture_region`]'s.
+-/// False if there is no list or host copy.
++/// False if there is no list or host copy, or if `subresource` names no
++/// subresource of the texture.
+ pub(crate) fn copy_into_block(
+     this: This,
+     resource: This,
+@@ -1684,16 +1758,42 @@ pub(crate) fn copy_into_block(
+     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+ ) -> bool {
+     use windows::Win32::Graphics::Direct3D12::*;
+-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
++    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
+         return false;
+     };
++    let texture = &copy.texture;
++    let Some(layout) = list.layout_of_now(&copy, subresource) else { return false };
++    // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
++    // on the console and may not transition the texture into a copy-source
++    // layout first. For title-managed textures (`rest().is_none()`), bracket
++    // with a layout transition to `COPY_SOURCE` (and back) when the texture's
++    // current layout does not allow copy reads, or emit a copy-before barrier
++    // otherwise so prior GPU writes (and DCC on AMD) are visible to
++    // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
++    // transitioned by `uses` via `own_use`.
++    let bracket = if copy.rest().is_none() {
++        match copy_bracket(Some(layout), crate::barriers::legacy::enabled()) {
++            CopyBracket::Invalid => return false,
++            CopyBracket::Unbracketed => None,
++            CopyBracket::Around(l) => {
++                Some(crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
++            }
++        }
++    } else {
++        None
++    };
+     #[cfg(feature = "diagnostics")]
+     if crate::texture::title_written(texture) {
+         crate::texture::used(resource);
+     }
+-    uses(list, resource, COPY_SOURCE);
++    list.uses(resource, &copy, COPY_SOURCE);
+     #[cfg(feature = "diagnostics")]
+     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
++    if let Some([to_barrier, _]) = bracket {
++        crate::barriers::record_textures(&list.list, &[to_barrier]);
++    } else if copy.rest().is_none() {
++        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
++    }
+     // SAFETY: an open list; a live texture and our buffer, which the list
+     // keeps until it is reset; the footprint lies in the buffer.
+     unsafe {
+@@ -1709,6 +1809,11 @@ pub(crate) fn copy_into_block(
+         };
+         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+     }
++    if let Some([_, from_barrier]) = bracket {
++        crate::barriers::record_textures(&list.list, &[from_barrier]);
++    } else if copy.rest().is_none() {
++        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
++    }
+     list.keep(buffer);
+     true
+ }
+@@ -3040,6 +3145,51 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
+ #[cfg(test)]
+ mod wait_tests;
+ 
++/// A copy of a subresource past the texture's last must not be recorded:
++/// the layout lookup finds none, which is not the no-bracket path.
++#[cfg(test)]
++mod copy_bracket_tests {
++    use super::{CopyBracket, copy_bracket};
++    use crate::barriers::{
++        ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE,
++        LAYOUT_UNORDERED_ACCESS, WHOLE, holds, resolve_subresource_layout,
++    };
++
++    #[test]
++    fn out_of_range_subresource_fails_closed() {
++        // 2 mips * 3 array slices * 2 planes = 12 subresources.
++        let shape = [2, 3, 2];
++        let total = shape[0] * shape[1] * shape[2];
++        let entries = [(WHOLE, LAYOUT_COPY_SOURCE)];
++
++        // The last valid subresource has a layout that holds the copy's read.
++        let last = resolve_subresource_layout(shape, LAYOUT_COMMON, entries, total - 1).unwrap();
++        assert!(matches!(copy_bracket(Some(last), false), CopyBracket::Unbracketed));
++
++        // At and past mips * slices * planes there is no such subresource:
++        // the copy must fail closed, not take the no-bracket path.
++        for subresource in [total, total + 1, u32::MAX] {
++            assert_eq!(resolve_subresource_layout(shape, LAYOUT_COMMON, entries, subresource), None);
++            assert!(matches!(copy_bracket(None, false), CopyBracket::Invalid));
++        }
++    }
++
++    #[test]
++    fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
++        assert!(matches!(copy_bracket(Some(LAYOUT_COMMON), true), CopyBracket::Around(LAYOUT_COMMON)));
++        assert!(matches!(copy_bracket(Some(LAYOUT_COPY_SOURCE), true), CopyBracket::Unbracketed));
++        assert!(matches!(copy_bracket(None, false), CopyBracket::Invalid));
++        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON] {
++            assert!(holds(layout, ACCESS_COPY_SOURCE));
++            assert!(matches!(copy_bracket(Some(layout), false), CopyBracket::Unbracketed));
++        }
++        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS] {
++            assert!(!holds(layout, ACCESS_COPY_SOURCE));
++            assert!(matches!(copy_bracket(Some(layout), false), CopyBracket::Around(l) if l == layout));
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod pix_table_tests {
+     use super::*;
+@@ -3299,3 +3449,161 @@ mod pix_table_tests {
+         assert_eq!(begins, ends);
+     }
+ }
++
++#[cfg(test)]
++mod legacy_barrier_tests {
++    use super::{Barrier, LegacyBarrierHost, This, resolve_legacy_barrier};
++    use std::sync::Arc;
++
++    #[test]
++    fn uav_barrier_on_depth_twin_retains_twin_and_rewrites_pointer() {
++        let twin = Arc::new(10u32);
++        let title_depth = 0x1000usize as This;
++        let host_twin_ptr = 0x2000usize as This;
++        let b = Barrier { kind: 2, flags: 0, first: title_depth, second: 0, last: 0 };
++
++        let mut held_twins: Vec<Arc<u32>> = Vec::new();
++        let mut held_owned: Vec<Arc<u32>> = Vec::new();
++        let out = resolve_legacy_barrier(
++            &b,
++            |r, prefer_twin| {
++                assert_eq!(r, title_depth);
++                assert!(prefer_twin);
++                Some(LegacyBarrierHost::Twin(host_twin_ptr, Arc::clone(&twin)))
++            },
++            |t| held_twins.push(t),
++            |o| held_owned.push(o),
++        )
++        .expect("resolved UAV barrier");
++
++        assert_eq!(out.first, host_twin_ptr);
++        assert_eq!(held_twins.len(), 1);
++        assert!(held_owned.is_empty());
++
++        let weak = Arc::downgrade(&twin);
++        drop(twin);
++        assert!(weak.upgrade().is_some(), "twin must remain alive while list holds it");
++        held_twins.clear();
++        assert!(weak.upgrade().is_none(), "twin must drop once list clears");
++    }
++
++    #[test]
++    fn uav_and_aliasing_barriers_on_owned_textures_retain_owners() {
++        let owned_a = Arc::new(1u32);
++        let owned_b = Arc::new(2u32);
++        let title_a = 0x1000usize as This;
++        let title_b = 0x2000usize as This;
++        let host_a = 0xA000usize as This;
++        let host_b = 0xB000usize as This;
++
++        let alias = Barrier {
++            kind: 1,
++            flags: 0,
++            first: title_a,
++            second: title_b as u64,
++            last: 0,
++        };
++        let mut held_twins: Vec<Arc<u32>> = Vec::new();
++        let mut held_owned: Vec<Arc<u32>> = Vec::new();
++        let out_alias = resolve_legacy_barrier(
++            &alias,
++            |r, prefer_twin| {
++                assert!(!prefer_twin);
++                if r == title_a {
++                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
++                } else {
++                    Some(LegacyBarrierHost::Owned(host_b, Arc::clone(&owned_b)))
++                }
++            },
++            |t| held_twins.push(t),
++            |o| held_owned.push(o),
++        )
++        .expect("resolved aliasing barrier");
++
++        assert_eq!(out_alias.first, host_a);
++        assert_eq!(out_alias.second, host_b as u64);
++        assert!(held_twins.is_empty());
++        assert_eq!(held_owned.len(), 2);
++
++        let uav = Barrier { kind: 2, flags: 0, first: title_a, second: 0, last: 0 };
++        let out_uav = resolve_legacy_barrier(
++            &uav,
++            |r, prefer_twin| {
++                assert_eq!(r, title_a);
++                assert!(prefer_twin);
++                Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
++            },
++            |t| held_twins.push(t),
++            |o| held_owned.push(o),
++        )
++        .expect("resolved owned UAV barrier");
++
++        assert_eq!(out_uav.first, host_a);
++        assert_eq!(Arc::strong_count(&owned_a), 3);
++        assert_eq!(Arc::strong_count(&owned_b), 2);
++    }
++
++    #[test]
++    fn aliasing_barrier_rejecting_second_resource_retains_nothing() {
++        let owned_a = Arc::new(1u32);
++        let title_a = 0x1000usize as This;
++        let title_b = 0x2000usize as This;
++        let host_a = 0xA000usize as This;
++        let alias = Barrier {
++            kind: 1,
++            flags: 0,
++            first: title_a,
++            second: title_b as u64,
++            last: 0,
++        };
++
++        let mut held_twins: Vec<Arc<u32>> = Vec::new();
++        let mut held_owned: Vec<Arc<u32>> = Vec::new();
++        let out = resolve_legacy_barrier(
++            &alias,
++            |r, _| {
++                if r == title_a {
++                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
++                } else {
++                    None
++                }
++            },
++            |t| held_twins.push(t),
++            |o| held_owned.push(o),
++        );
++
++        assert!(out.is_none());
++        assert!(held_twins.is_empty());
++        assert!(held_owned.is_empty());
++        assert_eq!(Arc::strong_count(&owned_a), 1);
++    }
++
++    #[test]
++    fn null_and_title_managed_barriers_retain_nothing() {
++        let null_uav = Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 };
++        let mut held_twins: Vec<Arc<u32>> = Vec::new();
++        let mut held_owned: Vec<Arc<u32>> = Vec::new();
++        let out_null = resolve_legacy_barrier(
++            &null_uav,
++            |_, _| -> Option<LegacyBarrierHost<Arc<u32>, Arc<u32>>> {
++                panic!("null barrier should not resolve")
++            },
++            |t| held_twins.push(t),
++            |o| held_owned.push(o),
++        )
++        .expect("null UAV barrier");
++        assert!(out_null.first.is_null());
++
++        let title_uav = Barrier { kind: 2, flags: 0, first: 0x3000usize as This, second: 0, last: 0 };
++        let out_title = resolve_legacy_barrier(
++            &title_uav,
++            |_, _| Some(LegacyBarrierHost::<Arc<u32>, Arc<u32>>::Null),
++            |t| held_twins.push(t),
++            |o| held_owned.push(o),
++        )
++        .expect("title-managed UAV barrier");
++        assert!(out_title.first.is_null());
++        assert!(held_twins.is_empty());
++        assert!(held_owned.is_empty());
++    }
++}
+diff --git a/crates/larp-gpu/src/resource.rs b/crates/larp-gpu/src/resource.rs
+index 5952a8a..5860e86 100644
+--- a/crates/larp-gpu/src/resource.rs
++++ b/crates/larp-gpu/src/resource.rs
+@@ -1319,6 +1319,89 @@ struct Layouts {
+     each: Vec<u32>,
+ }
+ 
++impl Layouts {
++    fn new(layout: u32) -> Self {
++        Self { all: layout, each: Vec::new() }
++    }
++
++    fn ranges(&self) -> Vec<([u32; 6], u32)> {
++        if self.each.is_empty() {
++            vec![(crate::barriers::WHOLE, self.all)]
++        } else {
++            self.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
++        }
++    }
++
++    fn stated(&mut self, shape: [u32; 3], sub: [u32; 6], layout: u32) {
++        if sub[1] == 0 && sub[0] == u32::MAX {
++            self.all = layout;
++            self.each.clear();
++            return;
++        }
++        let [mips, slices, planes] = shape;
++        let Some(total) = (mips as usize)
++            .checked_mul(slices as usize)
++            .and_then(|n| n.checked_mul(planes as usize))
++        else {
++            return;
++        };
++        if total == 0 {
++            return;
++        }
++        if sub[1] == 0 {
++            let index = sub[0] as usize;
++            if index >= total {
++                return;
++            }
++            if self.each.is_empty() {
++                if self.all == layout {
++                    return;
++                }
++                self.each = vec![self.all; total];
++            }
++            if let Some(l) = self.each.get_mut(index) {
++                *l = layout;
++            }
++        } else {
++            // Enhanced-barrier counts can be `u32::MAX` (all remaining), so clamp
++            // with saturating addition before comparing against shape bounds.
++            let p_end = sub[4].saturating_add(sub[5]).min(planes);
++            let s_end = sub[2].saturating_add(sub[3]).min(slices);
++            let m_end = sub[0].saturating_add(sub[1]).min(mips);
++            if sub[4] >= p_end || sub[2] >= s_end || sub[0] >= m_end {
++                return;
++            }
++            if sub[4] == 0 && p_end == planes && sub[2] == 0 && s_end == slices && sub[0] == 0 && m_end == mips {
++                self.all = layout;
++                self.each.clear();
++                return;
++            }
++            if self.each.is_empty() {
++                if self.all == layout {
++                    return;
++                }
++                self.each = vec![self.all; total];
++            }
++            let mips_len = mips as usize;
++            let plane_stride = mips_len * (slices as usize);
++            for plane in sub[4]..p_end {
++                for slice in sub[2]..s_end {
++                    let row = (slice as usize) * mips_len + (plane as usize) * plane_stride;
++                    for mip in sub[0]..m_end {
++                        if let Some(l) = self.each.get_mut(row + (mip as usize)) {
++                            *l = layout;
++                        }
++                    }
++                }
++            }
++        }
++        if self.each.iter().all(|&l| l == layout) {
++            self.all = layout;
++            self.each.clear();
++        }
++    }
++}
++
+ /// What a title texture has on the host: its host copy and, for a depth
+ /// texture shaders also write, the colour twin.
+ pub(crate) type Made = (std::sync::Arc<HostTexture>, Option<std::sync::Arc<Twin>>);
+@@ -2013,7 +2096,7 @@ impl HostTexture {
+         HOST_TEXTURES[0].fetch_add(1, Relaxed);
+         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+         HostTexture {
+-            layouts: std::sync::Mutex::new(Layouts { all: layout, each: Vec::new() }),
++            layouts: std::sync::Mutex::new(Layouts::new(layout)),
+             shape: shape_of(&texture, &desc),
+             texture,
+             bytes,
+@@ -2058,46 +2141,28 @@ impl HostTexture {
+     /// so far ([`HostTexture::layouts`]), as barrier ranges: the whole
+     /// texture, or each subresource by its index.
+     pub(crate) fn layouts(&self) -> Vec<([u32; 6], u32)> {
+-        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+-        if layouts.each.is_empty() {
+-            vec![(crate::barriers::WHOLE, layouts.all)]
+-        } else {
+-            layouts.each.iter().enumerate().map(|(i, &layout)| ([i as u32, 0, 0, 0, 0, 0], layout)).collect()
+-        }
++        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).ranges()
+     }
+ 
+     /// A barrier of the title's in a list now submitted leaves the
+     /// subresources `sub` (a barrier's range) in host layout `layout`.
+     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
++        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
++    }
++
++    /// The layout of flattened subresource `subresource` after the lists
++    /// submitted so far, or `None` if out of range for `self.shape`.
++    pub(crate) fn layout_of(&self, subresource: u32) -> Option<u32> {
+         let [mips, slices, planes] = self.shape;
+-        let mut layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+-        if sub[1] == 0 && sub[0] == u32::MAX {
+-            layouts.all = layout;
+-            layouts.each.clear();
+-            return;
++        let total = mips.checked_mul(slices)?.checked_mul(planes)?;
++        if subresource >= total {
++            return None;
+         }
++        let layouts = self.layouts.lock().unwrap_or_else(|e| e.into_inner());
+         if layouts.each.is_empty() {
+-            if layouts.all == layout {
+-                return;
+-            }
+-            layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
+-        }
+-        if sub[1] == 0 {
+-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+-                *l = layout;
+-            }
++            Some(layouts.all)
+         } else {
+-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
+-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
+-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
+-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
+-                    }
+-                }
+-            }
+-        }
+-        if layouts.each.iter().all(|&l| l == layout) {
+-            layouts.all = layout;
+-            layouts.each.clear();
++            layouts.each.get(subresource as usize).copied()
+         }
+     }
+ 
+@@ -4346,3 +4411,76 @@ mod resource_desc1_tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod layout_tests {
++    use super::Layouts;
++
++    #[test]
++    fn stated_saturates_overflowing_subresource_ranges() {
++        let shape = [4, 3, 2];
++        let mut layouts = Layouts::new(10);
++
++        // Non-zero first mip/slice/plane paired with u32::MAX count must saturate, not overflow/wrap.
++        layouts.stated(shape, [1, u32::MAX, 0, 1, 0, 1], 20);
++        let ranges = layouts.ranges();
++        assert_eq!(ranges.len(), 24);
++        assert_eq!(ranges[0].1, 10);
++        assert_eq!(ranges[1].1, 20);
++        assert_eq!(ranges[2].1, 20);
++        assert_eq!(ranges[3].1, 20);
++        assert!(ranges[4..].iter().all(|&(_, l)| l == 10));
++
++        layouts.stated(shape, [0, 1, 1, u32::MAX, 0, 1], 30);
++        let ranges = layouts.ranges();
++        assert_eq!(ranges[0].1, 10);
++        assert_eq!(ranges[4].1, 30);
++        assert_eq!(ranges[8].1, 30);
++        assert_eq!(ranges[12].1, 10);
++
++        layouts.stated(shape, [0, 1, 0, 1, 1, u32::MAX], 40);
++        let ranges = layouts.ranges();
++        assert_eq!(ranges[12].1, 40);
++        assert_eq!(ranges[16].1, 10);
++    }
++
++    #[test]
++    fn stated_collapses_full_ranges_and_whole_barrier() {
++        let shape = [3, 2, 2];
++        let mut layouts = Layouts::new(1);
++
++        layouts.stated(shape, [0, 3, 0, 2, 0, 2], 7);
++        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 7)]);
++
++        // Split one subresource, then collapse via saturating full-range and WHOLE.
++        layouts.stated(shape, [2, 0, 0, 0, 0, 0], 8);
++        assert_eq!(layouts.ranges().len(), 12);
++
++        layouts.stated(shape, [0, u32::MAX, 0, u32::MAX, 0, u32::MAX], 5);
++        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 5)]);
++
++        layouts.stated(shape, [1, 0, 0, 0, 0, 0], 6);
++        assert_eq!(layouts.ranges().len(), 12);
++        layouts.stated(shape, crate::barriers::WHOLE, 9);
++        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 9)]);
++    }
++
++    #[test]
++    fn stated_ignores_empty_out_of_range_and_overflowing_shapes() {
++        let shape = [4, 2, 1];
++        let mut layouts = Layouts::new(1);
++
++        layouts.stated(shape, [99, 0, 0, 0, 0, 0], 2);
++        layouts.stated(shape, [4, 1, 0, 1, 0, 1], 2);
++        layouts.stated(shape, [0, 1, 2, 1, 0, 1], 2);
++        layouts.stated(shape, [0, 1, 0, 1, 1, 1], 2);
++        assert_eq!(layouts.ranges(), vec![(crate::barriers::WHOLE, 1)]);
++
++        let mut degenerate = Layouts::new(3);
++        degenerate.stated([0, 1, 1], [0, 1, 0, 1, 0, 1], 4);
++        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
++
++        degenerate.stated([u32::MAX, u32::MAX, u32::MAX], [0, 1, 0, 1, 0, 1], 4);
++        assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
++    }
++}
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 4169af4..e59e6f8 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -1274,9 +1274,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+         // Opening title pages before file I/O leaves them exposed throughout
+         // the disk wait, and reports a write even if no bytes could be read.
+         let bytes = if options & MEMORY_SOURCE == 0 {
+-            let mut data = vec![0; size];
+-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+-            Some(data)
++            Some(read_file_bytes(request).map_err(|hr| fail(hr, "reading the plain source"))?)
+         } else { None };
+         return stats::timed(Phase::Write, || {
+             into_destination(request, into, size, |out| {
+@@ -1446,6 +1444,31 @@ fn load_bcpack_tables() -> Result<Tables, String> {
+     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+ }
+ 
++/// Reads `request.source`'s file for `source_size` bytes at `offset`.
++///
++/// The range is checked against the file's length first: a request past the
++/// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
++/// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
++fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
++    let size = request.source_size as usize;
++    if size == 0 {
++        return Ok(Vec::new());
++    }
++    // SAFETY: a file object we created; the title keeps it open.
++    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
++    let file_len = state.file.metadata().map_err(|error| from_win32(&error))?.len();
++    if request
++        .offset
++        .checked_add(u64::from(request.source_size))
++        .is_none_or(|end| end > file_len)
++    {
++        return Err(END_OF_FILE);
++    }
++    let mut bytes = vec![0; size];
++    read_into(request, &mut bytes)?;
++    Ok(bytes)
++}
++
+ /// A compressed request's source: borrowed from memory, or read from the
+ /// file.
+ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+@@ -1456,9 +1479,7 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+         return Ok(Cow::Borrowed(bytes));
+     }
+-    let mut bytes = vec![0; size];
+-    read_into(request, &mut bytes)?;
+-    Ok(Cow::Owned(bytes))
++    Ok(Cow::Owned(read_file_bytes(request)?))
+ }
+ 
+ /// Fills `out` (the source size) from the request's file or memory.
+@@ -2358,4 +2379,33 @@ mod queue_tests {
+         assert_eq!(release::<File>(file), 0);
+         std::fs::remove_file(&path).unwrap();
+     }
++
++    /// A file read whose range runs past the file's end fails with
++    /// `END_OF_FILE` before the request's size is allocated.
++    #[test]
++    fn a_past_eof_file_read_fails_without_allocating_source_size() {
++        let path = std::env::temp_dir().join(format!("larp-dstorage-eof-{}.bin", std::process::id()));
++        std::fs::write(&path, b"hello").unwrap();
++        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
++        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
++        let request = Request {
++            options: 0,
++            destination: std::ptr::null_mut(),
++            _page_offset: 0,
++            destination_size: u32::MAX,
++            source: file.cast_const(),
++            offset: 2,
++            source_size: u32::MAX,
++            intermediate_size: 0,
++            tag: 0,
++            name: std::ptr::null(),
++        };
++        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
++        assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
++        // A range that fits is still read, and its bytes still come back.
++        let in_range = Request { offset: 1, source_size: 4, ..request };
++        assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
++        release::<File>(file.cast());
++        std::fs::remove_file(&path).unwrap();
++    }
+ }
