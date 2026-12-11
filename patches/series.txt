@@ -27,3 +27,4 @@ larp-nomesh-prestream-pressure-fg-lifetime.patch
 larp-nomesh-memory-lifecycle.patch
 larp-nomesh-wave64-only.patch
 larp-nomesh-runtime-stability-lighting.patch
+larp-nomesh-legacy-barriers.patch

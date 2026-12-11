@@ -90,6 +90,7 @@ use crate::host::HostList;
 
 // D3D12_BARRIER_SYNC bits.
 mod scope;
+pub(crate) mod legacy;
 pub(crate) use scope::{ACCESS_COMMON, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_NONE};
 use scope::{ACCESS_NO_ACCESS, texture_scope};
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
@@ -304,7 +305,7 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     let mut there = Vec::new();
     let mut back = Vec::new();
     for (sub, layout) in texture.layouts() {
-        if holds(layout, access) {
+        if holds(layout, access) && !(legacy::enabled() && matches!(layout, 0 | 18)) {
             continue;
         }
         let [to, from] = around(&texture.texture, sub, layout, access);
@@ -362,6 +363,10 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
     if barriers.is_empty() {
+        return;
+    }
+    if legacy::enabled() {
+        legacy::record(list, &[], barriers);
         return;
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
@@ -983,6 +988,13 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if legacy::enabled() {
+        match list7.cast::<ID3D12GraphicsCommandList>() {
+            Ok(list) => legacy::record(&list, globals, textures),
+            Err(e) => crate::host::fail(format_args!("legacy barrier list interface unavailable ({e})")),
+        }
+        return;
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1223,7 +1235,11 @@ pub(crate) fn sync_wait(list: &HostList) {
 /// `ID3D12GraphicsCommandList7` if that fails (the host device's lists
 /// have the interface, `crate::host` `enhanced_barriers`).
 pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
-    record(&list.cast()?, &[FULL], &[]);
+    if legacy::enabled() {
+        legacy::record(list, &[FULL], &[]);
+    } else {
+        record(&list.cast()?, &[FULL], &[]);
+    }
     Ok(())
 }
 

@@ -3491,6 +3491,10 @@ fn the_card_line_names_the_card_its_driver_and_its_memory() {
 /// default adapter if `IDXGIFactory6` enumeration yields none.
 unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let mut last_err: Option<windows::core::Error> = None;
+    let mut legacy_candidate: Option<ID3D12Device> = None;
+    let requested = std::env::var("LARP_LEGACY_BARRIERS").ok();
+    let force_legacy = requested.as_deref() == Some("1");
+    let allow_legacy = requested.as_deref() != Some("0");
     if let Ok(factory) = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) } {
         let mut idx = 0u32;
         while let Ok(adapter) = unsafe {
@@ -3516,7 +3520,9 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
             match created {
-                Ok(dev) => match enhanced_barriers(&dev) {
+                Ok(dev) => match if force_legacy {
+                    Err(windows::core::Error::from(DXGI_ERROR_UNSUPPORTED))
+                } else { enhanced_barriers(&dev) } {
                     Ok(()) => {
                         if let Some(ref d) = desc {
                             crate::mfg::set_device_adapter(d.AdapterLuid);
@@ -3538,8 +3544,12 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             vendor = format_args!("{vendor:#06x}"),
                             vram_mb,
                             error = %e,
-                            "host device: skipping adapter without enhanced barriers"
+                            legacy_fallback = allow_legacy,
+                            "host device: adapter rejected by enhanced barrier selection"
                         );
+                        if allow_legacy && legacy_candidate.is_none() {
+                            legacy_candidate = Some(dev);
+                        }
                         last_err = Some(e);
                     }
                 },
@@ -3556,13 +3566,31 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             }
         }
     }
+    if let Some(device) = legacy_candidate {
+        select_legacy(&device)?;
+        return Ok(device);
+    }
     let mut device: Option<ID3D12Device> = None;
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
-    enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
+    if force_legacy {
+        select_legacy(&device)?;
+    } else if let Err(e) = enhanced_barriers(&device) {
+        if !allow_legacy { return Err(last_err.unwrap_or(e)); }
+        select_legacy(&device)?;
+    }
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     Ok(device)
+}
+
+fn select_legacy(device: &ID3D12Device) -> windows::core::Result<()> {
+    crate::allocators::closed_list(crate::allocators::DIRECT, device)?
+        .cast::<ID3D12GraphicsCommandList7>()?;
+    crate::barriers::legacy::enable();
+    crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+    tracing::warn!("host device: experimental legacy D3D12 barrier path selected; enhanced barriers unavailable or explicitly disabled");
+    Ok(())
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
@@ -3616,6 +3644,7 @@ pub(crate) struct HostList {
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    legacy_buffers: Mutex<crate::barriers::legacy::Buffers>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -8077,6 +8106,7 @@ impl Host {
     /// (`crate::formatviews`); with the answer and whether the device has
     /// that interface. Asked once.
     pub(crate) fn format_casting(&self) -> (Option<&'static ID3D12Device10>, bool, bool) {
+        if crate::barriers::legacy::enabled() { return (None, false, false); }
         static CASTING: OnceLock<(Option<ID3D12Device10>, bool, bool)> = OnceLock::new();
         let (device, relaxed, device10) = CASTING.get_or_init(|| {
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
@@ -8266,6 +8296,7 @@ impl Host {
             Ok(HostList {
                 list,
                 list7,
+                legacy_buffers: Mutex::default(),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -8732,7 +8763,7 @@ impl Host {
             });
         };
         let mut first_list: Option<Small> = None;
-        if opt && count > 1 {
+        if opt && count > 1 && !crate::barriers::legacy::enabled() {
             let Some((lease, list)) = self.copy_list() else {
                 fail(format_args!("no list for the copy queue"));
             };
@@ -12345,6 +12376,12 @@ impl HostList {
         times
     }
 
+    pub(crate) fn legacy_buffer_use(&self, buffer: &ID3D12Resource, who: Who) {
+        if crate::barriers::legacy::enabled() {
+            self.legacy_buffers.lock().unwrap_or_else(|e| e.into_inner()).use_buffer(&self.list, buffer, who);
+        }
+    }
+
     pub(crate) fn close(&self) {
         // Flush any deferred emulated mesh draws and return their ring
         // slots to `COMMON` in one batched barrier before the list's close.
@@ -12357,6 +12394,9 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
+        if crate::barriers::legacy::enabled() {
+            self.legacy_buffers.lock().unwrap_or_else(|e| e.into_inner()).finish(&self.list);
+        }
         crate::cardzones::close(self);
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
         for _ in 0..open {
@@ -12697,6 +12737,9 @@ impl HostList {
         self.pass_state.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if crate::barriers::legacy::enabled() {
+            self.legacy_buffers.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
@@ -18868,6 +18911,12 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        if crate::barriers::legacy::enabled() {
+            return match placement {
+                Some((heap, offset)) => self.uav_buffer_from(heap, offset, size),
+                None => self.uav_buffer(Pool::Copies, size),
+            };
+        }
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -20237,6 +20286,7 @@ pub(crate) mod pix_test_support {
         let host_list = HostList {
             list,
             list7,
+            legacy_buffers: Mutex::default(),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
