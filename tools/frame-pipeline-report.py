@@ -80,6 +80,8 @@ def summarize(rows, timed=True):
         out["median_phase_ms"]={p:statistics.median(r[p] for r in measured) for p in PHASES}
         if "gather_cells" in rows[0]:
             out["median_gather_cells"]=statistics.median(r["gather_cells"] for r in measured)
+        if "probe_count" in rows[0]:
+            out["probe_count"]=int(rows[0]["probe_count"])
         out["mean_rgb_rmse"]=statistics.mean(r["rgb_rmse"] for r in rows)
     return out
 
@@ -98,6 +100,7 @@ def main():
     p.add_argument("--width",type=int,default=256)
     p.add_argument("--height",type=int,default=144)
     p.add_argument("--require-improvement",action="store_true")
+    p.add_argument("--preserve-quality",action="store_true")
     args=p.parse_args()
     baseline=summarize(read(args.baseline)) if args.baseline else summarize(cpu_reference(),False)
     result={"baseline":baseline,"kind":"D3D12 fixture" if args.baseline else "CPU geometry/reference model (no FPS)"}
@@ -123,12 +126,18 @@ def main():
         spill=np.maximum(candidate_actual[...,3],0)[outside]
         result["quality"]={"diffuse_mae":float(diffuse_error.mean()),
                            "diffuse_p99_abs_error":float(np.quantile(diffuse_error,.99)),
+                           "diffuse_p999_abs_error":float(np.quantile(diffuse_error,.999)),
                            "outside_highlight_red_p99":float(np.quantile(spill,.99))}
         if args.require_improvement and not (
             cand["offscreen_retention"]>.10 and cand["offscreen_red_rmse"]<baseline["offscreen_red_rmse"]
             and cand["visible_retention"]>.95 and result["quality"]["diffuse_p99_abs_error"]<.04
             and result["quality"]["outside_highlight_red_p99"]<.06):
             raise SystemExit("candidate failed lighting acceptance gate: "+json.dumps(result))
+        if args.preserve_quality:
+            quality=result["quality"]
+            result["quality_pass"]=bool(quality["diffuse_p99_abs_error"]<.005 and quality["diffuse_p999_abs_error"]<.015
+                and abs(cand["offscreen_retention"]-baseline["offscreen_retention"])<.015
+                and cand["visible_retention"]>.95 and quality["outside_highlight_red_p99"]<.06)
     data=json.dumps(result,indent=2)
     print(data)
     if args.output:

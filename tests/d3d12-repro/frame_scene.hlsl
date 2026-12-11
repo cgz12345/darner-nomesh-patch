@@ -12,6 +12,15 @@ float3 ray(uint2 p) {
     float2 ndc = (float2(p)+0.5)/float2(width,height)*2-1;
     return camera_forward.xyz + ndc.x*camera_tan*camera_aspect*camera_right.xyz - ndc.y*camera_tan*camera_up.xyz;
 }
+#ifdef COMPLEX_SCENE
+float box_hit(float3 o,float3 r,float3 low,float3 high) {
+    float3 safe=float3(abs(r.x)<1e-6?1e-6:r.x,abs(r.y)<1e-6?1e-6:r.y,abs(r.z)<1e-6?1e-6:r.z);
+    float3 a=(low-o)/safe,b=(high-o)/safe;
+    float3 n=min(a,b),f=max(a,b);
+    float enter=max(n.x,max(n.y,n.z)),leave=min(f.x,min(f.y,f.z));
+    return enter>0.001&&leave>=enter?enter:1000;
+}
+#endif
 float3 hit(uint2 p, out float z, out bool floor_hit, out bool source) {
     float3 r = ray(p);
     float t_floor = r.y < -0.001 ? -camera_at.y/r.y : 1000;
@@ -21,7 +30,25 @@ float3 hit(uint2 p, out float z, out bool floor_hit, out bool source) {
     source = t_lamp > 0 && distance(q.xy,lamp.xy)<0.32 && t_lamp<min(t_floor,t_wall);
     floor_hit = !source && t_floor<t_wall;
     z = source ? t_lamp : min(t_floor,t_wall);
+#ifdef COMPLEX_SCENE
+    float block=min(box_hit(camera_at.xyz,r,float3(-1.0,0,2.5),float3(-.25,1.7,4.5)),
+                    box_hit(camera_at.xyz,r,float3(4,0,4.2),float3(4.6,1.8,5.2)));
+    if(block<z){z=block;floor_hit=false;source=false;}
+#endif
     return camera_at.xyz+r*z;
+}
+float3 surface_radiance(float3 p,bool fl,bool src) {
+    if(src)return emission;
+#ifdef COMPLEX_SCENE
+    float stripe=step(.5,frac(p.x*.8+p.z*.18));
+    float checker=frac(floor(p.x*1.1)*.5+floor(p.z*1.1)*.5)*2;
+    float3 warm=float3(.13,.085,.05),cool=float3(.033,.068,.14);
+    float3 color=lerp(warm,cool,fl?checker:stripe);
+    float falloff=.45+.55*saturate((p.z+1.0)/8.0);
+    return color*falloff;
+#else
+    return .045;
+#endif
 }
 float source_visibility() {
     float3 delta=lamp-camera_at.xyz;
@@ -56,7 +83,7 @@ void main(uint3 id:SV_DispatchThreadID) {
     if(id.x>=width||id.y>=height)return;
     float z; bool fl,src;
     float3 p=hit(id.xy,z,fl,src);
-    result[id.xy]=src ? emission : float3(0.045,0.045,0.045);
+    result[id.xy]=surface_radiance(p,fl,src);
 }
 #endif
 #ifdef SCENE_COMPOSITE
@@ -74,7 +101,7 @@ void main(uint3 id:SV_DispatchThreadID) {
     if(id.x>=width||id.y>=height)return;
     float z; bool fl,src;
     float3 p=hit(id.xy,z,fl,src);
-    float3 base=src ? emission : 0.045;
+    float3 base=surface_radiance(p,fl,src);
     float3 ideal=reflected_truth(p,fl);
     float3 miss=fallback[id.xy/2];
     float3 spec=fl ? lerp(miss,ideal,source_visibility()) : 0;

@@ -66,6 +66,26 @@ class FramePipeline(unittest.TestCase):
             self.assertLess(np.max(np.abs(a-b)),.005)
             self.assertLess(np.max(np.abs(sha-shb)),.005)
 
+    def test_exponent_bit_encoding_matches_rgb9e5(self):
+        rng=np.random.default_rng(12)
+        rgb=(rng.random((50000,3))*np.exp2(rng.uniform(-35,17,(50000,1)))).astype(np.float32)
+        powers=np.exp2(np.arange(-30,17,dtype=np.float32))
+        edges=np.stack([powers,np.nextafter(powers,0),np.nextafter(powers,np.inf)],axis=1)
+        rgb=np.concatenate([rgb,edges,np.zeros((1,3),np.float32)])
+        rgb=np.clip(rgb,0,65408).astype(np.float32)
+        top=rgb.max(axis=1)
+        a=np.clip(np.floor(np.log2(np.maximum(top,1e-9))).astype(np.int32)+16,0,31)
+        b=np.clip(((top.view(np.uint32)>>23)&255).astype(np.int32)-111,0,31)
+        def pack(e):
+            scale=np.exp2(24-e).astype(np.float32)
+            e=np.minimum(e+(top*scale>=511.5),31)
+            scale=np.exp2(24-e).astype(np.float32)
+            mant=np.minimum((rgb*scale[:,None]+.5).astype(np.uint32),511)
+            return mant[:,0]|mant[:,1]<<9|mant[:,2]<<18|e.astype(np.uint32)<<27
+        np.testing.assert_array_equal(pack(a),pack(b))
+        scales=np.arange(32,dtype=np.uint32)
+        np.testing.assert_array_equal(np.exp2(scales.astype(np.float32)-24),((103+scales)<<23).view(np.float32))
+
     def test_clipped_and_chromatic_edges_never_merge(self):
         x,y=np.meshgrid((np.arange(64)+.5)/64*2-1,(np.arange(36)+.5)/36*2-1)
         p=np.stack([x*.8,-y*.45,np.ones_like(x)],axis=-1)

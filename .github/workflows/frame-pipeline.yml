@@ -76,7 +76,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/frame-pipeline-report.py --baseline baseline.csv --candidate combined.csv --require-improvement --output combined-report.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Content frame-report.json,coherent-report.json,world-report.json,combined-report.json >> $env:GITHUB_STEP_SUMMARY
+          $env:LARP_FIXTURE_COMPLEX = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl complex80 640 360 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_FIXTURE_FAST_RESOLVE = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl fast80 640 360 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline complex80.csv --candidate fast80.csv --width 640 --height 360 --preserve-quality --output fast80-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($grid in @(64,48)) {
+            $env:LARP_FIXTURE_PROBES = "$grid"
+            & .\frame_pipeline.exe --frame candidate.hlsl "fast$grid" 640 360 warp
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python tools/frame-pipeline-report.py --baseline complex80.csv --candidate "fast$grid.csv" --width 640 --height 360 --preserve-quality --output "fast$grid-report.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Get-Content frame-report.json,coherent-report.json,world-report.json,combined-report.json,fast80-report.json,fast64-report.json,fast48-report.json >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -92,6 +107,13 @@ jobs:
             world-report.json
             combined.csv
             combined-report.json
+            complex80.csv
+            fast80.csv
+            fast64.csv
+            fast48.csv
+            fast80-report.json
+            fast64-report.json
+            fast48-report.json
           if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         if: success()
