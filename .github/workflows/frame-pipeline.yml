@@ -1,0 +1,64 @@
+name: Whole-frame lighting fixture
+on:
+  push:
+    branches: [v071-view-light]
+    paths:
+      - 'tests/d3d12-repro/frame_*'
+      - 'tests/d3d12-repro/render_compare.cpp'
+      - 'tools/frame-pipeline-report.py'
+      - 'larp/crates/larp-gpu/src/ambient.rs'
+      - '.github/workflows/frame-pipeline.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  frame-pipeline:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 7ee26524a3f9e7cbcf254dc9af7e9bec6d2c4f16
+          path: baseline-v070
+      - name: Prepare exact release and candidate shader sources
+        shell: pwsh
+        run: |
+          python -m pip install numpy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import pathlib,re; p=pathlib.Path; a='larp/crates/larp-gpu/src/ambient.rs'; [(p(out).write_text(re.search(r'const SOURCE: &str = r#\x22(.*?)\x22#;',p(src).read_text(encoding='utf-8'),re.S)[1],encoding='utf-8')) for src,out in [('baseline-v070/'+a,'baseline.hlsl'),(a,'candidate.hlsl')]]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --assert-reproduction
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build D3D12 fixture
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Direct3D.D3D12 -Version 1.620.2 -OutputDirectory packages -NonInteractive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdk = Resolve-Path packages/Microsoft.Direct3D.D3D12.1.620.2/build/native
+          New-Item -ItemType Directory -Force D3D12 | Out-Null
+          Copy-Item "$sdk/bin/x64/D3D12Core.dll", "$sdk/bin/x64/d3d12SDKLayers.dll" D3D12/
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC unavailable' }
+          $command = 'call "{0}\Common7\Tools\VsDevCmd.bat" -arch=x64 && cl /nologo /O2 /std:c++17 /EHsc /W4 /I"{1}\include" tests\d3d12-repro\render_compare.cpp /Fe:frame_pipeline.exe /link d3d12.lib dxgi.lib d3dcompiler.lib' -f $vs,$sdk
+          cmd /d /c $command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Reproduce release and compare candidate
+        shell: pwsh
+        run: |
+          & .\frame_pipeline.exe --frame baseline.hlsl baseline 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\frame_pipeline.exe --frame candidate.hlsl candidate 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline baseline.csv --candidate candidate.csv --assert-reproduction --output frame-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content frame-report.json >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: whole-frame-lighting-fixture
+          path: |
+            baseline.csv
+            candidate.csv
+            frame-report.json
+          if-no-files-found: ignore

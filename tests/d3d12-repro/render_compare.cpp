@@ -626,6 +626,7 @@ static int irradiance_miss_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     std::puts("WARP irradiance: both probe encodings write an unoccluded 0.5; inactive entries unchanged");
     return 0;
 }
+#include "frame_pipeline.inc"
 int main(int argc, char** argv) {
     try {
         ComPtr<ID3D12Debug> debug;
@@ -634,11 +635,16 @@ int main(int argc, char** argv) {
         ComPtr<IDXGIFactory4> factory;
         check(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "factory");
         ComPtr<IDXGIAdapter> warp;
-        check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "WARP adapter");
+        if (argc == 7 && std::strcmp(argv[1], "--frame") == 0 && std::strncmp(argv[6], "hardware:", 9) == 0) {
+            check(factory->EnumAdapters(std::stoul(argv[6]+9), warp.GetAddressOf()), "hardware adapter");
+            DXGI_ADAPTER_DESC adapter{}; check(warp->GetDesc(&adapter), "adapter description");
+            std::fprintf(stderr, "Adapter vendor=%04x device=%04x\n", adapter.VendorId, adapter.DeviceId);
+        } else check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "WARP adapter");
         ComPtr<ID3D12Device> dev;
         check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)), "WARP device");
         ComPtr<ID3D12InfoQueue> info;
         check(dev.As(&info), "info queue");
+        if (argc == 7 && std::strcmp(argv[1], "--frame") == 0) return frame_pipeline_test(dev.Get(), info.Get(), argv[2], argv[3], std::stoul(argv[4]), std::stoul(argv[5]));
         if (argc == 2 && std::strcmp(argv[1], "--compact") == 0) return compact_test(dev.Get(), info.Get());
         if (argc == 2 && std::strcmp(argv[1], "--ambient") == 0) return ambient_history_test(dev.Get(), info.Get());
         if (argc == 2 && std::strcmp(argv[1], "--irradiance") == 0) return irradiance_miss_test(dev.Get(), info.Get());
