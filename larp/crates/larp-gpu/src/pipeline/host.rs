@@ -1105,6 +1105,35 @@ impl HostPipeline {
                     return None;
                 }
             };
+            let packed = (|| {
+                if !std::env::var_os("LARP_MESH_PRUNE_OUTPUTS").is_some_and(|v| v == "2")
+                    || stages.len() != 1 || ps_dxil.is_some() || g.targets.NumRenderTargets != 0
+                    || ms_translated.replaced || quad_stage.is_some() || crate::mesh_emu::fast_enabled()
+                { return None; }
+                let mut cs = crate::shader_cache::mesh_depth_packed_shader(&ms_shader.container, &emu_meta).ok()?;
+                if !mesh_fast_interface_matches(&ms_translated.host, &cs) { return None; }
+                let layout = cs.mesh_emu.take()?;
+                if layout.group_bytes() >= emu_meta.group_bytes() || layout.reads_group_id != emu_meta.reads_group_id { return None; }
+                let mut vs = larp_shader::emit::unpack_vertex_shader(&layout, None).ok()?;
+                let mut validator = larp_shader::emit::validator::Validator::load(larp_shader::emit::validator::Validator::default_path().as_deref()).ok()?;
+                validator.validate(&mut cs.dxil).ok()?;
+                validator.validate(&mut vs).ok()?;
+                let packed_cs = create_cs(&cs.dxil).ok()?;
+                gfx_desc.VS = D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() };
+                let name = super::blobs::name("mesh-emu-depth-packed-gfx", &gfx_root_blob, &[&vs], &state);
+                let result = super::blobs::pipeline(&name, "mesh-emu-depth-packed-gfx", |cached| unsafe {
+                    host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
+                });
+                gfx_desc.VS = vs_code;
+                let packed_gfx = result.ok()?;
+                tracing::info!(?shaders, original_group_bytes = emu_meta.group_bytes(), packed_group_bytes = layout.group_bytes(), "mesh depth packing enabled for pipeline");
+                Some((packed_cs, packed_gfx, layout, vs, true))
+            })();
+            let (cs_pso, gfx_pso, emu_meta, unpack_vs, pruned_outputs) =
+                packed.unwrap_or((cs_pso, gfx_pso, emu_meta, unpack_vs, pruned_outputs));
+            let vs_code = D3D12_SHADER_BYTECODE { pShaderBytecode: unpack_vs.as_ptr().cast(), BytecodeLength: unpack_vs.len() };
+            gfx_desc.VS = vs_code;
+            crate::host::name(&cs_pso, || format!("mesh-emu-cs {shaders:?}"));
             crate::host::name(&gfx_pso, || format!("mesh-emu-gfx {shaders:?}"));
             let guard_positions = larp_shader::emit::mesh_position_guard_enabled();
             let indexed_guard = if guard_positions { emu_meta.position_guard_layout() } else { None };

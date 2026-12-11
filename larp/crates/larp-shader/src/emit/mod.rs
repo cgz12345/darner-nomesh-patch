@@ -445,6 +445,15 @@ pub fn translate_mesh_output_pruned(container: &[u8], emu: &MeshEmu, ps_dxil: Op
     Ok(shader)
 }
 
+pub fn translate_mesh_depth_packed(container: &[u8], emu: &MeshEmu) -> Result<HostShader, ShaderError> {
+    let expected = mesh_emu::depth_packed_layout(emu).ok_or(ShaderError::Unsupported { offset: 0, what: "mesh depth packing requires position-only raster output and unused attributes" })?;
+    let shader = lower::with_mesh_depth_pack(|| translate(container))?;
+    if shader.mesh_emu.as_ref() != Some(&expected) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh depth packing layout mismatch" });
+    }
+    Ok(shader)
+}
+
 pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_mesh_index_only(|| translate(container))
 }

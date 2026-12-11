@@ -512,10 +512,11 @@ thread_local! {
     static MESH_VS: std::cell::RefCell<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>> = const { std::cell::RefCell::new(None) };
     static MESH_INDEX_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_VS_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MESH_DEPTH_PACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_OUTPUT_MASK: std::cell::RefCell<Option<super::mesh_emu::MeshOutputMask>> = const { std::cell::RefCell::new(None) };
 }
 pub(super) fn mesh_fast_translation() -> bool {
-    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some()) || MESH_OUTPUT_MASK.with(|v| v.borrow().is_some())
+    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some()) || MESH_OUTPUT_MASK.with(|v| v.borrow().is_some()) || MESH_DEPTH_PACK.get()
 }
 pub(super) fn with_mesh_output_mask<R>(mask: super::mesh_emu::MeshOutputMask, f: impl FnOnce() -> R) -> R {
     struct Reset(Option<super::mesh_emu::MeshOutputMask>);
@@ -524,6 +525,26 @@ pub(super) fn with_mesh_output_mask<R>(mask: super::mesh_emu::MeshOutputMask, f:
     }
     let _reset = Reset(MESH_OUTPUT_MASK.replace(Some(mask)));
     f()
+}
+
+pub(super) fn with_mesh_depth_pack<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) { MESH_DEPTH_PACK.set(self.0); }
+    }
+    let _reset = Reset(MESH_DEPTH_PACK.replace(true));
+    f()
+}
+
+pub(super) fn depth_packed_offsets(sigs: &[SigElement], primitive: bool) -> (Vec<u32>, u32) {
+    let mut next = 0;
+    let offsets = sigs.iter().map(|s| {
+        if primitive || s.kind != 3 { return u32::MAX; }
+        let offset = next;
+        next += u32::from(s.cols);
+        offset
+    }).collect();
+    (offsets, next)
 }
 
 pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
@@ -3363,8 +3384,8 @@ impl<'a> Lower<'a> {
                 s.inputs.clear();
                 s.outputs.clear();
                 s.prims.clear();
-                let (vertex_offsets, vertex_dwords) = pack_offsets(&x.outputs);
-                let (prim_offsets, prim_dwords) = pack_offsets(&x.prims);
+                let (vertex_offsets, vertex_dwords) = if MESH_DEPTH_PACK.get() { depth_packed_offsets(&x.outputs, false) } else { pack_offsets(&x.outputs) };
+                let (prim_offsets, prim_dwords) = if MESH_DEPTH_PACK.get() { depth_packed_offsets(&x.prims, true) } else { pack_offsets(&x.prims) };
                 mesh_emu = Some(MeshEmuState {
                     threads,
                     max_vertices: ms.max_vertices,
@@ -4369,6 +4390,7 @@ impl<'a> Lower<'a> {
             let to_outputs = |sigs: Vec<SigElement>, offsets: Vec<u32>| {
                 sigs.into_iter()
                     .zip(offsets)
+                    .filter(|&(_, offset)| offset != u32::MAX)
                     .map(|(s, dword_offset)| super::MeshOutput {
                         name: s.name,
                         index: s.index,
@@ -15994,6 +16016,7 @@ impl<'a> Lower<'a> {
                     (&mut m.vertex_sigs, &m.vertex_offsets)
                 };
                 sigs[id].usage |= 1 << col;
+                if offsets[id] == u32::MAX { continue; }
                 offsets[id] + u32::from(col)
             };
             if !MESH_OUTPUT_MASK.with(|m| m.borrow().as_ref().is_none_or(|mask| mask.retains(primitive, slot))) {

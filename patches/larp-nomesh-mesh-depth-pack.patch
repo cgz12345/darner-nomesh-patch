@@ -1,0 +1,257 @@
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index bf75956..9192aa4 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -1105,6 +1105,35 @@ impl HostPipeline {
+                     return None;
+                 }
+             };
++            let packed = (|| {
++                if !std::env::var_os("LARP_MESH_PRUNE_OUTPUTS").is_some_and(|v| v == "2")
++                    || stages.len() != 1 || ps_dxil.is_some() || g.targets.NumRenderTargets != 0
++                    || ms_translated.replaced || quad_stage.is_some() || crate::mesh_emu::fast_enabled()
++                { return None; }
++                let mut cs = crate::shader_cache::mesh_depth_packed_shader(&ms_shader.container, &emu_meta).ok()?;
++                if !mesh_fast_interface_matches(&ms_translated.host, &cs) { return None; }
++                let layout = cs.mesh_emu.take()?;
++                if layout.group_bytes() >= emu_meta.group_bytes() || layout.reads_group_id != emu_meta.reads_group_id { return None; }
++                let mut vs = larp_shader::emit::unpack_vertex_shader(&layout, None).ok()?;
++                let mut validator = larp_shader::emit::validator::Validator::load(larp_shader::emit::validator::Validator::default_path().as_deref()).ok()?;
++                validator.validate(&mut cs.dxil).ok()?;
++                validator.validate(&mut vs).ok()?;
++                let packed_cs = create_cs(&cs.dxil).ok()?;
++                gfx_desc.VS = D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() };
++                let name = super::blobs::name("mesh-emu-depth-packed-gfx", &gfx_root_blob, &[&vs], &state);
++                let result = super::blobs::pipeline(&name, "mesh-emu-depth-packed-gfx", |cached| unsafe {
++                    host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
++                });
++                gfx_desc.VS = vs_code;
++                let packed_gfx = result.ok()?;
++                tracing::info!(?shaders, original_group_bytes = emu_meta.group_bytes(), packed_group_bytes = layout.group_bytes(), "mesh depth packing enabled for pipeline");
++                Some((packed_cs, packed_gfx, layout, vs, true))
++            })();
++            let (cs_pso, gfx_pso, emu_meta, unpack_vs, pruned_outputs) =
++                packed.unwrap_or((cs_pso, gfx_pso, emu_meta, unpack_vs, pruned_outputs));
++            let vs_code = D3D12_SHADER_BYTECODE { pShaderBytecode: unpack_vs.as_ptr().cast(), BytecodeLength: unpack_vs.len() };
++            gfx_desc.VS = vs_code;
++            crate::host::name(&cs_pso, || format!("mesh-emu-cs {shaders:?}"));
+             crate::host::name(&gfx_pso, || format!("mesh-emu-gfx {shaders:?}"));
+             let guard_positions = larp_shader::emit::mesh_position_guard_enabled();
+             let indexed_guard = if guard_positions { emu_meta.position_guard_layout() } else { None };
+diff --git a/crates/larp-gpu/src/shader_cache.rs b/crates/larp-gpu/src/shader_cache.rs
+index bfe28b5..f00938f 100644
+--- a/crates/larp-gpu/src/shader_cache.rs
++++ b/crates/larp-gpu/src/shader_cache.rs
+@@ -156,6 +156,13 @@ pub(crate) fn mesh_output_pruned_shader(container: &[u8], emu: &MeshEmu, ps: Opt
+     translation_scoped(container, "mesh-output-pruned.dxil", &scope, translate)
+ }
+ 
++pub(crate) fn mesh_depth_packed_shader(container: &[u8], emu: &MeshEmu) -> Result<HostShader, String> {
++    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_depth_packed(c, emu).map_err(|e| e.to_string());
++    if CACHE.get().is_none() { return translate(container); }
++    let scope = mesh_vertex_scope(&larp_shader::emit::rules_for(container), emu, None);
++    translation_scoped(container, "mesh-depth-packed.dxil", &scope, translate)
++}
++
+ pub(crate) fn mesh_vertex_shader(container: &[u8], emu: &MeshEmu, ps: Option<&[u8]>, indexed: bool) -> Result<HostShader, String> {
+     let translate = |c: &[u8]| {
+         (if indexed {
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index fa0daa0..ec74fce 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -512,10 +512,11 @@ thread_local! {
+     static MESH_VS: std::cell::RefCell<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>> = const { std::cell::RefCell::new(None) };
+     static MESH_INDEX_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+     static MESH_VS_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    static MESH_DEPTH_PACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+     static MESH_OUTPUT_MASK: std::cell::RefCell<Option<super::mesh_emu::MeshOutputMask>> = const { std::cell::RefCell::new(None) };
+ }
+ pub(super) fn mesh_fast_translation() -> bool {
+-    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some()) || MESH_OUTPUT_MASK.with(|v| v.borrow().is_some())
++    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some()) || MESH_OUTPUT_MASK.with(|v| v.borrow().is_some()) || MESH_DEPTH_PACK.get()
+ }
+ pub(super) fn with_mesh_output_mask<R>(mask: super::mesh_emu::MeshOutputMask, f: impl FnOnce() -> R) -> R {
+     struct Reset(Option<super::mesh_emu::MeshOutputMask>);
+@@ -526,6 +527,26 @@ pub(super) fn with_mesh_output_mask<R>(mask: super::mesh_emu::MeshOutputMask, f:
+     f()
+ }
+ 
++pub(super) fn with_mesh_depth_pack<R>(f: impl FnOnce() -> R) -> R {
++    struct Reset(bool);
++    impl Drop for Reset {
++        fn drop(&mut self) { MESH_DEPTH_PACK.set(self.0); }
++    }
++    let _reset = Reset(MESH_DEPTH_PACK.replace(true));
++    f()
++}
++
++pub(super) fn depth_packed_offsets(sigs: &[SigElement], primitive: bool) -> (Vec<u32>, u32) {
++    let mut next = 0;
++    let offsets = sigs.iter().map(|s| {
++        if primitive || s.kind != 3 { return u32::MAX; }
++        let offset = next;
++        next += u32::from(s.cols);
++        offset
++    }).collect();
++    (offsets, next)
++}
++
+ pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
+     let _reset = MeshScopeReset(Some(MESH_VS_INDEXED.replace(true)), None, None);
+     f()
+@@ -3363,8 +3384,8 @@ impl<'a> Lower<'a> {
+                 s.inputs.clear();
+                 s.outputs.clear();
+                 s.prims.clear();
+-                let (vertex_offsets, vertex_dwords) = pack_offsets(&x.outputs);
+-                let (prim_offsets, prim_dwords) = pack_offsets(&x.prims);
++                let (vertex_offsets, vertex_dwords) = if MESH_DEPTH_PACK.get() { depth_packed_offsets(&x.outputs, false) } else { pack_offsets(&x.outputs) };
++                let (prim_offsets, prim_dwords) = if MESH_DEPTH_PACK.get() { depth_packed_offsets(&x.prims, true) } else { pack_offsets(&x.prims) };
+                 mesh_emu = Some(MeshEmuState {
+                     threads,
+                     max_vertices: ms.max_vertices,
+@@ -4369,6 +4390,7 @@ impl<'a> Lower<'a> {
+             let to_outputs = |sigs: Vec<SigElement>, offsets: Vec<u32>| {
+                 sigs.into_iter()
+                     .zip(offsets)
++                    .filter(|&(_, offset)| offset != u32::MAX)
+                     .map(|(s, dword_offset)| super::MeshOutput {
+                         name: s.name,
+                         index: s.index,
+@@ -15994,6 +16016,7 @@ impl<'a> Lower<'a> {
+                     (&mut m.vertex_sigs, &m.vertex_offsets)
+                 };
+                 sigs[id].usage |= 1 << col;
++                if offsets[id] == u32::MAX { continue; }
+                 offsets[id] + u32::from(col)
+             };
+             if !MESH_OUTPUT_MASK.with(|m| m.borrow().as_ref().is_none_or(|mask| mask.retains(primitive, slot))) {
+diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
+index d477ab3..2bf79f5 100644
+--- a/crates/larp-shader/src/emit/mesh_emu.rs
++++ b/crates/larp-shader/src/emit/mesh_emu.rs
+@@ -548,6 +548,19 @@ fn output_mask(emu: &MeshEmu, plan: &[UnpackOutput]) -> Result<MeshOutputMask, S
+     Ok(mask)
+ }
+ 
++pub(super) fn depth_packed_layout(emu: &MeshEmu) -> Option<MeshEmu> {
++    let mut positions = emu.vertex_outputs.iter().filter(|o| o.kind == 3);
++    let mut position = positions.next()?.clone();
++    if positions.next().is_some() || position.comp != 9 || position.cols != 4
++        || position.dword_offset.checked_add(4)? > emu.vertex_dwords
++        || emu.vertex_outputs.iter().any(|o| !matches!(o.kind, 0 | 3))
++        || emu.prim_outputs.iter().any(|o| o.kind != 0)
++        || (emu.vertex_dwords == 4 && emu.prim_dwords == 0)
++    { return None; }
++    position.dword_offset = 0;
++    Some(MeshEmu { vertex_dwords: 4, prim_dwords: 0, vertex_outputs: vec![position], prim_outputs: Vec::new(), ..emu.clone() })
++}
++
+ pub(super) fn mesh_output_mask(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<MeshOutputMask, ShaderError> {
+     output_mask(emu, &build_output_plan(emu, ps_dxil)?)
+ }
+@@ -881,6 +894,11 @@ mod tests {
+     }
+ 
+     fn fixture_fast_mesh<F>(lds_bytes: u32, body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
++    where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
++        fixture_mesh_with_varying(lds_bytes, body, false, f)
++    }
++
++    fn fixture_mesh_with_varying<F>(lds_bytes: u32, body: &[u32], extra: bool, f: F) -> Result<super::super::HostShader, ShaderError>
+     where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
+         use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
+         let mut words = Vec::new();
+@@ -894,10 +912,14 @@ mod tests {
+             io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads: 32, max_vertices: 3, max_primitives: 1, topology: 2, lds_bytes }),
+             code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+         };
+-        let sig = super::super::container::signature(&[SigElement {
++        let mut outputs = vec![SigElement {
+             name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4,
+             row: Some(0), col: 0, cols: 4, usage: 15, half: false,
+-        }], false);
++        }];
++        if extra {
++            outputs.insert(0, SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 4, usage: 15, half: false });
++        }
++        let sig = super::super::container::signature(&outputs, false);
+         let c = crate::dxbc::Container { digest: [0;16], version: (0,0), size: 0, parts: vec![crate::dxbc::Part { fourcc: FourCC::OSG1, offset: 0, data: &sig }], raw: &[] };
+         let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+         let st = crate::structure::structure(&p).expect("structure");
+@@ -958,6 +980,54 @@ mod tests {
+         assert!(!lower::mesh_fast_translation());
+     }
+ 
++    #[test]
++    fn depth_packing_translates_matching_compute_and_unpack_layouts() {
++        use super::super::{emit, lower};
++        let full = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true; 8], primitive: vec![] }, || fixture_mesh_with_varying(0, &[], true, emit)).unwrap();
++        let packed = lower::with_mesh_depth_pack(|| fixture_mesh_with_varying(0, &[], true, emit)).unwrap();
++        let expected = depth_packed_layout(full.mesh_emu.as_ref().unwrap()).unwrap();
++        assert_eq!(packed.mesh_emu.as_ref(), Some(&expected));
++        assert_eq!(expected.vertex_offset_bytes(), 4);
++        assert_eq!(expected.group_bytes(), 52);
++        assert_ne!(packed.dxil, full.dxil);
++        let vs = unpack_vertex_shader(&expected, None).unwrap();
++        assert!(Container::parse(&vs).is_ok());
++        assert!(!lower::mesh_fast_translation());
++        let unwound = std::panic::catch_unwind(|| lower::with_mesh_depth_pack(|| panic!("scope test")));
++        assert!(unwound.is_err());
++        assert!(!lower::mesh_fast_translation());
++    }
++
++    #[test]
++    fn depth_packing_only_retains_complete_raster_position() {
++        let mut emu = sample_emu();
++        let mut attr = emu.vertex_outputs[0].clone();
++        attr.kind = 0;
++        attr.name = "TEXCOORD".into();
++        emu.vertex_outputs[0].dword_offset = 4;
++        emu.vertex_outputs.insert(0, attr.clone());
++        emu.vertex_dwords = 8;
++        emu.prim_outputs.push(attr);
++        emu.prim_dwords = 4;
++        let packed = depth_packed_layout(&emu).unwrap();
++        assert_eq!(packed.position_guard_layout(), Some((16, 256)));
++        assert_eq!(packed.group_bytes(), 1280);
++        assert_eq!(emu.group_bytes(), 3328);
++        let original = vertex_plan(&emu, None).unwrap();
++        let reduced = vertex_plan(&packed, None).unwrap();
++        assert_eq!(original.len(), reduced.len());
++        assert_eq!(original[0].sig, reduced[0].sig);
++        assert!(matches!(reduced[0].src, OutputSource::Vertex { dword_offset: 0, avail_cols: 4 }));
++        assert!(unpack_vertex_shader(&packed, None).is_ok());
++        assert!(depth_packed_layout(&packed).is_none());
++        emu.prim_outputs[0].kind = 4;
++        assert!(depth_packed_layout(&emu).is_none());
++        let pos = SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(0), col: 0, cols: 4, usage: 15, half: false };
++        let unused = SigElement { name: "TEXCOORD".into(), kind: 0, ..pos.clone() };
++        assert_eq!(super::super::lower::depth_packed_offsets(&[unused.clone(), pos], false), (vec![u32::MAX, 0], 4));
++        assert_eq!(super::super::lower::depth_packed_offsets(&[unused], true), (vec![u32::MAX], 0));
++    }
++
+     #[test]
+     fn output_pruning_retains_system_and_corner_attributes() {
+         let mut emu = sample_emu();
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index ae89d53..913c846 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -445,6 +445,15 @@ pub fn translate_mesh_output_pruned(container: &[u8], emu: &MeshEmu, ps_dxil: Op
+     Ok(shader)
+ }
+ 
++pub fn translate_mesh_depth_packed(container: &[u8], emu: &MeshEmu) -> Result<HostShader, ShaderError> {
++    let expected = mesh_emu::depth_packed_layout(emu).ok_or(ShaderError::Unsupported { offset: 0, what: "mesh depth packing requires position-only raster output and unused attributes" })?;
++    let shader = lower::with_mesh_depth_pack(|| translate(container))?;
++    if shader.mesh_emu.as_ref() != Some(&expected) {
++        return Err(ShaderError::Unsupported { offset: 0, what: "mesh depth packing layout mismatch" });
++    }
++    Ok(shader)
++}
++
+ pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
+     lower::with_mesh_index_only(|| translate(container))
+ }

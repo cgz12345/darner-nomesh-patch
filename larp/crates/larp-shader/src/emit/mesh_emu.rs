@@ -548,6 +548,19 @@ fn output_mask(emu: &MeshEmu, plan: &[UnpackOutput]) -> Result<MeshOutputMask, S
     Ok(mask)
 }
 
+pub(super) fn depth_packed_layout(emu: &MeshEmu) -> Option<MeshEmu> {
+    let mut positions = emu.vertex_outputs.iter().filter(|o| o.kind == 3);
+    let mut position = positions.next()?.clone();
+    if positions.next().is_some() || position.comp != 9 || position.cols != 4
+        || position.dword_offset.checked_add(4)? > emu.vertex_dwords
+        || emu.vertex_outputs.iter().any(|o| !matches!(o.kind, 0 | 3))
+        || emu.prim_outputs.iter().any(|o| o.kind != 0)
+        || (emu.vertex_dwords == 4 && emu.prim_dwords == 0)
+    { return None; }
+    position.dword_offset = 0;
+    Some(MeshEmu { vertex_dwords: 4, prim_dwords: 0, vertex_outputs: vec![position], prim_outputs: Vec::new(), ..emu.clone() })
+}
+
 pub(super) fn mesh_output_mask(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<MeshOutputMask, ShaderError> {
     output_mask(emu, &build_output_plan(emu, ps_dxil)?)
 }
@@ -882,6 +895,11 @@ mod tests {
 
     fn fixture_fast_mesh<F>(lds_bytes: u32, body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
     where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
+        fixture_mesh_with_varying(lds_bytes, body, false, f)
+    }
+
+    fn fixture_mesh_with_varying<F>(lds_bytes: u32, body: &[u32], extra: bool, f: F) -> Result<super::super::HostShader, ShaderError>
+    where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
         use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
         let mut words = Vec::new();
         for (reg, value) in [0u32, 0, 0, 1.0f32.to_bits(), 0x0020_0400].into_iter().enumerate() {
@@ -894,10 +912,14 @@ mod tests {
             io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads: 32, max_vertices: 3, max_primitives: 1, topology: 2, lds_bytes }),
             code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
         };
-        let sig = super::super::container::signature(&[SigElement {
+        let mut outputs = vec![SigElement {
             name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4,
             row: Some(0), col: 0, cols: 4, usage: 15, half: false,
-        }], false);
+        }];
+        if extra {
+            outputs.insert(0, SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 4, usage: 15, half: false });
+        }
+        let sig = super::super::container::signature(&outputs, false);
         let c = crate::dxbc::Container { digest: [0;16], version: (0,0), size: 0, parts: vec![crate::dxbc::Part { fourcc: FourCC::OSG1, offset: 0, data: &sig }], raw: &[] };
         let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
         let st = crate::structure::structure(&p).expect("structure");
@@ -956,6 +978,54 @@ mod tests {
         let unwound = std::panic::catch_unwind(|| lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![], primitive: vec![] }, || panic!("scope test")));
         assert!(unwound.is_err());
         assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
+    fn depth_packing_translates_matching_compute_and_unpack_layouts() {
+        use super::super::{emit, lower};
+        let full = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true; 8], primitive: vec![] }, || fixture_mesh_with_varying(0, &[], true, emit)).unwrap();
+        let packed = lower::with_mesh_depth_pack(|| fixture_mesh_with_varying(0, &[], true, emit)).unwrap();
+        let expected = depth_packed_layout(full.mesh_emu.as_ref().unwrap()).unwrap();
+        assert_eq!(packed.mesh_emu.as_ref(), Some(&expected));
+        assert_eq!(expected.vertex_offset_bytes(), 4);
+        assert_eq!(expected.group_bytes(), 52);
+        assert_ne!(packed.dxil, full.dxil);
+        let vs = unpack_vertex_shader(&expected, None).unwrap();
+        assert!(Container::parse(&vs).is_ok());
+        assert!(!lower::mesh_fast_translation());
+        let unwound = std::panic::catch_unwind(|| lower::with_mesh_depth_pack(|| panic!("scope test")));
+        assert!(unwound.is_err());
+        assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
+    fn depth_packing_only_retains_complete_raster_position() {
+        let mut emu = sample_emu();
+        let mut attr = emu.vertex_outputs[0].clone();
+        attr.kind = 0;
+        attr.name = "TEXCOORD".into();
+        emu.vertex_outputs[0].dword_offset = 4;
+        emu.vertex_outputs.insert(0, attr.clone());
+        emu.vertex_dwords = 8;
+        emu.prim_outputs.push(attr);
+        emu.prim_dwords = 4;
+        let packed = depth_packed_layout(&emu).unwrap();
+        assert_eq!(packed.position_guard_layout(), Some((16, 256)));
+        assert_eq!(packed.group_bytes(), 1280);
+        assert_eq!(emu.group_bytes(), 3328);
+        let original = vertex_plan(&emu, None).unwrap();
+        let reduced = vertex_plan(&packed, None).unwrap();
+        assert_eq!(original.len(), reduced.len());
+        assert_eq!(original[0].sig, reduced[0].sig);
+        assert!(matches!(reduced[0].src, OutputSource::Vertex { dword_offset: 0, avail_cols: 4 }));
+        assert!(unpack_vertex_shader(&packed, None).is_ok());
+        assert!(depth_packed_layout(&packed).is_none());
+        emu.prim_outputs[0].kind = 4;
+        assert!(depth_packed_layout(&emu).is_none());
+        let pos = SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(0), col: 0, cols: 4, usage: 15, half: false };
+        let unused = SigElement { name: "TEXCOORD".into(), kind: 0, ..pos.clone() };
+        assert_eq!(super::super::lower::depth_packed_offsets(&[unused.clone(), pos], false), (vec![u32::MAX, 0], 4));
+        assert_eq!(super::super::lower::depth_packed_offsets(&[unused], true), (vec![u32::MAX], 0));
     }
 
     #[test]

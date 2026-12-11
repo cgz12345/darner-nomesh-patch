@@ -439,7 +439,7 @@ def main():
     r.add_argument("--mode", choices=["baseline", "candidate"], required=True)
     r.add_argument("--fast", type=int, choices=[0, 1], required=True)
     r.add_argument("--mesh-scoped", type=int, choices=[0, 1], default=0)
-    r.add_argument("--mesh-prune", type=int, choices=[0, 1], default=0)
+    r.add_argument("--mesh-prune", type=int, choices=[0, 1, 2], default=0)
     r.add_argument("--mesh-indexed", type=int, choices=[0, 1], default=0)
     r.add_argument("--shader-opt", type=int, choices=range(512), default=127)
     r.add_argument("--host-float", type=int, choices=range(8), default=0)

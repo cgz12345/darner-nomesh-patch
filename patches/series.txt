@@ -57,3 +57,4 @@ larp-nomesh-scoped-benchmark-capture.patch
 larp-nomesh-mesh-prune-fused-index.patch
 larp-nomesh-local-reuse-experiment.patch
 larp-nomesh-mesh-pipeline-profile.patch
+larp-nomesh-mesh-depth-pack.patch
