@@ -1,0 +1,373 @@
+diff --git a/crates/larp-gpu/src/fsr.rs b/crates/larp-gpu/src/fsr.rs
+index 3c25596..28650c1 100644
+--- a/crates/larp-gpu/src/fsr.rs
++++ b/crates/larp-gpu/src/fsr.rs
+@@ -70,7 +70,7 @@ struct DispatchUpscale {
+     command_list: *mut c_void,
+     /// Colour, depth, motion vectors, exposure, reactive, transparency and
+     /// composition, output.
+-    resources: [ffx::Resource; 7],
++    resources: [ffx::Resource; RESOURCE_COUNT],
+     jitter: [f32; 2],
+     vectors_scale: [f32; 2],
+     render: [u32; 2],
+@@ -95,10 +95,20 @@ const _: () = {
+     assert!(std::mem::size_of::<DispatchUpscale>() == 0x1B0);
+ };
+ 
++const RESOURCE_COUNT: usize = 7;
+ const OUTPUT: usize = 6;
+-/// The inputs the dispatch cannot do without: colour, depth, motion
+-/// vectors.
+-const REQUIRED: [usize; 3] = [0, 1, 2];
++const REQUIRED: [usize; 4] = [0, 1, 2, OUTPUT];
++
++fn missing_slots<'a, T>(host: &[Option<T>; RESOURCE_COUNT], slots: &'a mut [usize; REQUIRED.len()]) -> &'a [usize] {
++    let mut count = 0;
++    for i in REQUIRED {
++        if host[i].is_none() {
++            slots[count] = i;
++            count += 1;
++        }
++    }
++    &slots[..count]
++}
+ 
+ /// `FFX_UPSCALE_ENABLE_*` create flags the frame generation is told.
+ const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
+@@ -441,21 +451,27 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+         // Each resource stated as the title states it, where that holds
+         // the runtime's use; else moved for the dispatch (module comment).
+         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
+-        let moved: Vec<(usize, u32, u32)> = (0..7)
+-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
+-            .filter(|&i| title.resources[i].state & needs(i) == 0)
+-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
+-            .collect();
+-        for &(i, from, to) in &moved {
++        let mut transitions = [(0usize, 0u32, 0u32); RESOURCE_COUNT];
++        let mut count = 0;
++        for (i, &resource) in named.iter().enumerate() {
++            if !resource.is_null()
++                && crate::resource::host_side(resource).is_some()
++                && title.resources[i].state & needs(i) == 0
++            {
++                transitions[count] = (i, legacy_state(title.resources[i].state), legacy_state(needs(i)));
++                count += 1;
++            }
++        }
++        let moved = &transitions[..count];
++        for &(i, from, to) in moved {
+             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
+         }
+-        let host: Vec<_> = (0..7)
+-            .map(|i| match i {
+-                OUTPUT => crate::dlss::output_resource(list, named[i]),
+-                _ => crate::dlss::input_resource(list, named[i]),
+-            })
+-            .collect();
+-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
++        let host = std::array::from_fn(|i| match i {
++            OUTPUT => crate::dlss::output_resource(list, named[i]),
++            _ => crate::dlss::input_resource(list, named[i]),
++        });
++        let mut slots = [0; REQUIRED.len()];
++        let missing = missing_slots(&host, &mut slots);
+         let mut result = None;
+         if missing.is_empty() {
+             let mut d = title;
+@@ -499,7 +515,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
+                 );
+             }
+         }
+-        for &(i, from, to) in &moved {
++        for &(i, from, to) in moved {
+             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
+         }
+         let Some(result) = result else {
+@@ -568,7 +584,17 @@ pub(crate) fn report(frames: f64) -> String {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{parse_pre_exposure, parse_without_auto_exposure, valid_pre_exposure};
++    use super::{missing_slots, parse_pre_exposure, parse_without_auto_exposure, valid_pre_exposure, REQUIRED, RESOURCE_COUNT};
++
++    #[test]
++    fn missing_slots_match_every_presence_mask() {
++        let mut slots = [0; REQUIRED.len()];
++        for mask in 0u8..128 {
++            let host: [_; RESOURCE_COUNT] = std::array::from_fn(|i| (mask & (1 << i) != 0).then_some(()));
++            let expected: Vec<_> = [0, 1, 2, 6].into_iter().filter(|&i| host[i].is_none()).collect();
++            assert_eq!(missing_slots(&host, &mut slots), expected);
++        }
++    }
+ 
+     #[test]
+     fn pre_exposure_dispatch_preserves_valid_values() {
+diff --git a/crates/larp-gpu/src/poolheap.rs b/crates/larp-gpu/src/poolheap.rs
+index 160bc51..0b22e43 100644
+--- a/crates/larp-gpu/src/poolheap.rs
++++ b/crates/larp-gpu/src/poolheap.rs
+@@ -72,6 +72,7 @@ const PAGE: usize = 64 << 10;
+ 
+ /// A title object at an address of the pool.
+ struct Member {
++    placement: u64,
+     /// The object (several may be made at one address; the last is the
+     /// member).
+     object: usize,
+@@ -147,7 +148,14 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
+     if crate::regions::pool_range_of(address).is_none() {
+         return;
+     }
+-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
++    let mut g = state();
++    let Some(((_, pool_end), placement)) = crate::regions::pool_range_and_placement(address) else {
++        return;
++    };
++    if end > pool_end || end <= address {
++        return;
++    }
++    g.get_or_insert_with(State::default).members.insert(address, Member { object, end, placement, desc, casts });
+ }
+ 
+ /// `object` at `address` ended.
+@@ -162,7 +170,7 @@ pub(crate) fn gone(object: usize, address: usize) {
+     let members = &s.members;
+     s.layouts.retain(|layout| {
+         if layout.range.0 <= address && address < layout.range.1
+-            && members.range(layout.range.0..layout.range.1).next().is_none()
++            && members.range(layout.range.0..layout.range.1).all(|(_, member)| member.placement != layout.placement)
+         {
+             retired.extend(layout.heaps.iter().cloned());
+             false
+@@ -241,6 +249,19 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
+         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
+ }
+ 
++fn member_live(placement: u64, range: (usize, usize), current: u64, live: &[(usize, usize)]) -> bool {
++    placement == current && range.0 < range.1 && live.iter().any(|&(base, end)| base <= range.0 && range.1 <= end)
++}
++
++#[test]
++fn obsolete_members_cannot_enter_a_reused_alias_pool() {
++    let live = [(0x1000, 0x3000)];
++    assert!(member_live(2, (0x1000, 0x2000), 2, &live));
++    assert!(!member_live(1, (0x1000, 0x2000), 2, &live));
++    assert!(!member_live(2, (0x2000, 0x4000), 2, &live));
++    assert!(!member_live(2, (0x3000, 0x3000), 2, &live));
++}
++
+ fn layout_live(placement: u64, range: (usize, usize), current: u64, live: &[(usize, usize)]) -> bool {
+     placement == current && live.contains(&range)
+ }
+@@ -267,11 +288,12 @@ pub(crate) fn prune_layouts() {
+         }
+     }
+     s.refused.retain(|r| layout_live(r.2, (r.0, r.1), placement, &live));
+-    s.members.retain(|address, _| live.iter().any(|&(base, end)| base <= *address && *address < end));
++    s.members.retain(|address, member| member_live(member.placement, (*address, member.end), placement, &live));
+     let left = s.layouts.len();
++    let retired_bytes: u64 = retired.iter().map(|layout| layout.bytes).sum();
+     drop(g);
+     if !retired.is_empty() {
+-        tracing::info!(retired_layouts = before - left, live_layouts = left, "alias pool: released obsolete layout owners");
++        tracing::info!(retired_layouts = before - left, retired_mb = retired_bytes >> 20, live_layouts = left, "alias pool: released obsolete layout owners");
+         drop(retired);
+     }
+ }
+@@ -290,14 +312,14 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
+     }
+     let mut g = state();
+     let s = g.as_mut()?;
+-    let mut placement = crate::regions::pool_placements();
+-    let mut range = crate::regions::pool_range_of(address)?;
++    let (mut range, mut placement) = crate::regions::pool_range_and_placement(address)?;
+     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+         let (current, live) = crate::regions::pool_snapshot();
+         placement = current;
+         range = live.iter().copied().find(|&(base, end)| base <= address && address < end)?;
+         s.layouts.retain(|l| layout_live(l.placement, l.range, placement, &live));
+         s.refused.retain(|r| layout_live(r.2, (r.0, r.1), placement, &live));
++        s.members.retain(|at, member| member_live(member.placement, (*at, member.end), placement, &live));
+         if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
+             if s.refused.contains(&(range.0, range.1, placement)) {
+                 return None;
+@@ -316,7 +338,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
+             }
+         }
+     }
+-    if crate::regions::pool_placements() != placement || crate::regions::pool_range_of(address) != Some(range) {
++    if crate::regions::pool_range_and_placement(address) != Some((range, placement)) {
+         return None;
+     }
+     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
+@@ -378,7 +400,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement:
+         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
+     let mut ones: Vec<One> = Vec::new();
+     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
+-    for (&address, m) in members.range(range.0..range.1) {
++    for (&address, m) in members.range(range.0..range.1).filter(|(_, m)| m.placement == placement && m.end <= range.1) {
+         // One the title gave no pages has no memory of the pool's.
+         let mut any = false;
+         for page in under(address, m.end) {
+@@ -491,7 +513,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement:
+         range.0,
+         range.1 - range.0,
+         ones.len(),
+-        members.range(range.0..range.1).count(),
++        members.range(range.0..range.1).filter(|(_, m)| m.placement == placement && m.end <= range.1).count(),
+         own >> 20,
+         held >> 20,
+         heaps.len(),
+diff --git a/crates/larp-gpu/src/regions.rs b/crates/larp-gpu/src/regions.rs
+index 120de9f..7083d08 100644
+--- a/crates/larp-gpu/src/regions.rs
++++ b/crates/larp-gpu/src/regions.rs
+@@ -963,6 +963,12 @@ pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
+     OWNED.pool_range_of(address)
+ }
+ 
++pub(crate) fn pool_range_and_placement(address: usize) -> Option<((usize, usize), u64)> {
++    let owned = owned_map();
++    let (&base, &(end, owner)) = owned.map.range(..=address).next_back()?;
++    (owner == Owner::Pool && address < end).then(|| ((base, end), POOL_PLACEMENTS.load(Relaxed)))
++}
++
+ /// The pages of title memory in `[from, to)` that show a physical page now,
+ /// in address order, each with that page's name ([`MappedPages`]). `None`
+ /// where `larp_hle` cannot say without waiting, or gave no way to ask.
+diff --git a/crates/larp-hle/src/modules/gameinput/mouse.rs b/crates/larp-hle/src/modules/gameinput/mouse.rs
+index e828ac8..5e5e7b9 100644
+--- a/crates/larp-hle/src/modules/gameinput/mouse.rs
++++ b/crates/larp-hle/src/modules/gameinput/mouse.rs
+@@ -1975,6 +1975,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
+     ]
+ }
+ 
++pub(crate) fn map_open_hint() -> bool {
++    MAP_OPEN_HINT.load(Ordering::Relaxed)
++}
++
+ pub fn mouse_captured() -> bool {
+     CAPTURED.load(Ordering::Relaxed)
+ }
+@@ -3402,7 +3406,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+     // The mouse is on a stick now, not the direct camera.
+     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
+     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
+-    if mouse_on_pad && !was_on_pad {
++    if (mouse_on_pad && !was_on_pad) || (direct_active && (map_open || wheel_open || !captured)) {
+         crate::mousehook::clear_motion();
+     }
+ 
+diff --git a/crates/larp-hle/src/mousehook.rs b/crates/larp-hle/src/mousehook.rs
+index 8951101..6c6d847 100644
+--- a/crates/larp-hle/src/mousehook.rs
++++ b/crates/larp-hle/src/mousehook.rs
+@@ -47,7 +47,7 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+ /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
+ const DEFAULT_CAMERA_SENS: f32 = 0.0015;
+ /// The camera counts as live while the title asked for it this recently.
+-const LIVE_US: u64 = 100_000;
++const LIVE_US: u64 = 1_000_000;
+ /// A second look camera that asks within this time gets the same motion.
+ const BLEND_US: u64 = 1_500;
+ /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
+@@ -154,35 +154,60 @@ pub fn add_motion(dx: i32, dy: i32) {
+ 
+ /// Drops motion not yet given to the camera (the mouse was let go).
+ pub fn clear_motion() {
++    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+     CAM_DX.store(0, Ordering::Relaxed);
+     CAM_DY.store(0, Ordering::Relaxed);
++    LAST_LOOK_US.store(0, Ordering::Relaxed);
++    *latch = (0, 0, 0, 0);
++}
++
++fn camera_recent(now: u64, last: u64) -> bool {
++    last != 0 && now.saturating_sub(last) < LIVE_US
++}
++
++fn camera_context() -> bool {
++    let base = BASE.load(Ordering::Acquire);
++    if base == 0 || crate::settings::is_open() || mouse::map_open_hint() {
++        return false;
++    }
++    unsafe {
++        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
++            && *((base + USER_PAUSE) as *const u8) == 0
++            && *((base + MENU_PAUSE) as *const u8) == 0
++            && *((base + SYS_PAUSE) as *const u8) == 0
++            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
++    }
+ }
+ 
+ /// Whether the mouse turns the camera directly now: the hook is in, the
+ /// title asked for the camera lately, and no weapon / radio wheel is open.
+ /// Otherwise the mouse goes to the right stick.
+ pub fn camera_live() -> bool {
+-    if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
++    if BASE.load(Ordering::Relaxed) == 0 {
++        return false;
++    }
++    if !camera_context() || mouse::right_stick_mouse_active() {
++        clear_motion();
+         return false;
+     }
+     let last = LAST_LOOK_US.load(Ordering::Relaxed);
+-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
++    camera_recent(now_us(), last) && !cached_radial_wheel_active()
+ }
+ 
+ /// The motion since the last hand-out; repeated for the second camera that
+ /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
+ /// for (menus, the map) is dropped, so the view does not jump afterwards.
+ fn take_motion(block: usize) -> (i32, i32) {
++    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+     let now = now_us();
+     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+-    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+     let (last_block, last_us, last_dx, last_dy) = *latch;
+     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
+         return (last_dx, last_dy);
+     }
+     let dx = CAM_DX.swap(0, Ordering::AcqRel);
+     let dy = CAM_DY.swap(0, Ordering::AcqRel);
+-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
++    let (dx, dy) = if camera_recent(now, last) { (dx, dy) } else { (0, 0) };
+     *latch = (block, now, dx, dy);
+     (dx, dy)
+ }
+@@ -205,12 +230,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
+     // SAFETY: `after_code`'s return-address slot on the stack.
+     unsafe { *slot = ret };
+ 
+-    if !mouse::mouse_captured() {
+-        clear_motion();
+-        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
+-        return;
+-    }
+-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
++    if !mouse::mouse_captured() || !camera_context() || cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+         clear_motion();
+         return;
+     }
+@@ -374,7 +394,16 @@ pub unsafe fn install(base: usize) {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::parse_direct_camera;
++    use super::{camera_recent, parse_direct_camera, LIVE_US};
++
++    #[test]
++    fn slow_frames_do_not_drop_mouse_motion() {
++        for gap in [33_333, 66_667, 100_000, 125_000, 250_000, 500_000] {
++            assert!(camera_recent(1 + gap, 1));
++        }
++        assert!(!camera_recent(100, 0));
++        assert!(!camera_recent(1 + LIVE_US, 1));
++    }
+ 
+     #[test]
+     fn direct_camera_defaults_on_with_stick_opt_out() {

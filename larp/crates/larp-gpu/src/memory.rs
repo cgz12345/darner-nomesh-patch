@@ -221,6 +221,10 @@ pub(crate) struct Ready {
     pub(crate) base: u32,
 }
 
+fn directory_offset(offset: u64) -> Option<u32> {
+    u32::try_from(offset).ok()
+}
+
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
@@ -362,11 +366,13 @@ impl Memory {
                 };
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    if self.copy_number(at / PAGE) == 0 {
+                    if self.copy_number(at / PAGE) == 0
+                        && let Some(offset) = directory_offset(at - first)
+                    {
                         self.fill(
                             at / PAGE,
                             CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                            (at - first) as u32,
+                            offset,
                         );
                         pages.push((at / PAGE) as u32);
                     }
@@ -382,12 +388,15 @@ impl Memory {
                 n
             }
         };
-        let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
+        let offset = shadow.offset_in(start).and_then(|at| at.checked_sub(section.map_or(0, |s| s.0)));
         if self.copy_number(page) == 0 {
+            let Some(offset) = offset.and_then(directory_offset) else {
+                return Err("past the directory's 32-bit offsets");
+            };
             self.fill(
                 page,
                 CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
-                offset as u32,
+                offset,
             );
             if let Some(Some(c)) = self.copies.get_mut(n) {
                 c.pages.push(page as u32);
@@ -877,4 +886,12 @@ mod tests {
         // the frame on): not idle.
         assert!(!orphaned(1, used, used - 1));
     }
+}
+
+#[test]
+fn directory_offsets_fit_or_stay_unmapped() {
+    assert_eq!(directory_offset(0), Some(0));
+    assert_eq!(directory_offset(u64::from(u32::MAX)), Some(u32::MAX));
+    assert_eq!(directory_offset(1 << 32), None);
+    assert_eq!(directory_offset(u64::MAX), None);
 }

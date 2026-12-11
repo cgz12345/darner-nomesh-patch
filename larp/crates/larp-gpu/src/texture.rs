@@ -32,10 +32,17 @@ macro_rules! once {
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
+    written: D3D12_RESOURCE_DESC,
+    read: D3D12_RESOURCE_DESC,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     )>,
+}
+
+fn through_fits(cached_written: &D3D12_RESOURCE_DESC, cached_read: &D3D12_RESOURCE_DESC,
+    written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
+    cached_written == written && cached_read == read
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -69,14 +76,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
-    let through = {
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    let (through, rebuilt) = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
+        let rebuilt = map.get(&(placed as usize)).is_some_and(|t| !through_fits(&t.written, &t.read, &of_from, &of_to));
+        if rebuilt {
+            map.remove(&(placed as usize));
+            tracing::debug!(view = ?placed, texture = ?source, "alias copies: stale texture layout rebuilt");
+        }
+        let through = match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -148,12 +159,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    written: of_from,
+                    read: of_to,
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
                 map.insert(placed as usize, through.clone());
                 through
             }
-        }
+        };
+        (through, rebuilt)
     };
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
@@ -163,7 +177,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
     let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    if !first && !written && !rebuilt {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
@@ -546,4 +560,36 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod alias_layout_tests {
+    use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn alias_layouts_rebuild_on_shape_change() {
+        let a = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256, Height: 256, DepthOrArraySize: 2, MipLevels: 2,
+            Format: DXGI_FORMAT_R32_UINT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut b = a;
+        b.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        assert!(through_fits(&a, &b, &a, &b));
+        let mut c = a;
+        c.MipLevels = 1;
+        c.DepthOrArraySize = 4;
+        assert!(!through_fits(&a, &b, &c, &b));
+        c = b;
+        c.Width = 128;
+        assert!(!through_fits(&a, &b, &a, &c));
+        c = a;
+        c.SampleDesc.Count = 4;
+        assert!(!through_fits(&a, &b, &c, &b));
+        c = b;
+        c.Format = DXGI_FORMAT_R16G16_FLOAT;
+        assert!(!through_fits(&a, &b, &a, &c));
+    }
 }

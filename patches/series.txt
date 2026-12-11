@@ -28,3 +28,5 @@ larp-nomesh-memory-lifecycle.patch
 larp-nomesh-wave64-only.patch
 larp-nomesh-runtime-stability-lighting.patch
 larp-nomesh-legacy-barriers.patch
+larp-nomesh-input-resource-followup.patch
+larp-nomesh-upstream-safety-followup.patch

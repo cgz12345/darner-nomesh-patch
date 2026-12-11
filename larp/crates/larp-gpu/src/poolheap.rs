@@ -72,6 +72,7 @@ const PAGE: usize = 64 << 10;
 
 /// A title object at an address of the pool.
 struct Member {
+    placement: u64,
     /// The object (several may be made at one address; the last is the
     /// member).
     object: usize,
@@ -147,7 +148,14 @@ pub(crate) fn member(object: usize, address: usize, end: usize, desc: D3D12_RESO
     if crate::regions::pool_range_of(address).is_none() {
         return;
     }
-    state().get_or_insert_with(State::default).members.insert(address, Member { object, end, desc, casts });
+    let mut g = state();
+    let Some(((_, pool_end), placement)) = crate::regions::pool_range_and_placement(address) else {
+        return;
+    };
+    if end > pool_end || end <= address {
+        return;
+    }
+    g.get_or_insert_with(State::default).members.insert(address, Member { object, end, placement, desc, casts });
 }
 
 /// `object` at `address` ended.
@@ -162,7 +170,7 @@ pub(crate) fn gone(object: usize, address: usize) {
     let members = &s.members;
     s.layouts.retain(|layout| {
         if layout.range.0 <= address && address < layout.range.1
-            && members.range(layout.range.0..layout.range.1).next().is_none()
+            && members.range(layout.range.0..layout.range.1).all(|(_, member)| member.placement != layout.placement)
         {
             retired.extend(layout.heaps.iter().cloned());
             false
@@ -241,6 +249,19 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
+fn member_live(placement: u64, range: (usize, usize), current: u64, live: &[(usize, usize)]) -> bool {
+    placement == current && range.0 < range.1 && live.iter().any(|&(base, end)| base <= range.0 && range.1 <= end)
+}
+
+#[test]
+fn obsolete_members_cannot_enter_a_reused_alias_pool() {
+    let live = [(0x1000, 0x3000)];
+    assert!(member_live(2, (0x1000, 0x2000), 2, &live));
+    assert!(!member_live(1, (0x1000, 0x2000), 2, &live));
+    assert!(!member_live(2, (0x2000, 0x4000), 2, &live));
+    assert!(!member_live(2, (0x3000, 0x3000), 2, &live));
+}
+
 fn layout_live(placement: u64, range: (usize, usize), current: u64, live: &[(usize, usize)]) -> bool {
     placement == current && live.contains(&range)
 }
@@ -267,11 +288,12 @@ pub(crate) fn prune_layouts() {
         }
     }
     s.refused.retain(|r| layout_live(r.2, (r.0, r.1), placement, &live));
-    s.members.retain(|address, _| live.iter().any(|&(base, end)| base <= *address && *address < end));
+    s.members.retain(|address, member| member_live(member.placement, (*address, member.end), placement, &live));
     let left = s.layouts.len();
+    let retired_bytes: u64 = retired.iter().map(|layout| layout.bytes).sum();
     drop(g);
     if !retired.is_empty() {
-        tracing::info!(retired_layouts = before - left, live_layouts = left, "alias pool: released obsolete layout owners");
+        tracing::info!(retired_layouts = before - left, retired_mb = retired_bytes >> 20, live_layouts = left, "alias pool: released obsolete layout owners");
         drop(retired);
     }
 }
@@ -290,14 +312,14 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
     }
     let mut g = state();
     let s = g.as_mut()?;
-    let mut placement = crate::regions::pool_placements();
-    let mut range = crate::regions::pool_range_of(address)?;
+    let (mut range, mut placement) = crate::regions::pool_range_and_placement(address)?;
     if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
         let (current, live) = crate::regions::pool_snapshot();
         placement = current;
         range = live.iter().copied().find(|&(base, end)| base <= address && address < end)?;
         s.layouts.retain(|l| layout_live(l.placement, l.range, placement, &live));
         s.refused.retain(|r| layout_live(r.2, (r.0, r.1), placement, &live));
+        s.members.retain(|at, member| member_live(member.placement, (*at, member.end), placement, &live));
         if !s.layouts.iter().any(|l| l.range == range && l.placement == placement) {
             if s.refused.contains(&(range.0, range.1, placement)) {
                 return None;
@@ -316,7 +338,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
             }
         }
     }
-    if crate::regions::pool_placements() != placement || crate::regions::pool_range_of(address) != Some(range) {
+    if crate::regions::pool_range_and_placement(address) != Some((range, placement)) {
         return None;
     }
     let layout = s.layouts.iter().find(|l| l.range == range && l.placement == placement)?;
@@ -378,7 +400,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         && options.ResourceHeapTier.0 >= D3D12_RESOURCE_HEAP_TIER_2.0;
     let mut ones: Vec<One> = Vec::new();
     let mut by_page: HashMap<[usize; 2], Vec<usize>> = HashMap::new();
-    for (&address, m) in members.range(range.0..range.1) {
+    for (&address, m) in members.range(range.0..range.1).filter(|(_, m)| m.placement == placement && m.end <= range.1) {
         // One the title gave no pages has no memory of the pool's.
         let mut any = false;
         for page in under(address, m.end) {
@@ -491,7 +513,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         range.0,
         range.1 - range.0,
         ones.len(),
-        members.range(range.0..range.1).count(),
+        members.range(range.0..range.1).filter(|(_, m)| m.placement == placement && m.end <= range.1).count(),
         own >> 20,
         held >> 20,
         heaps.len(),

@@ -1,0 +1,224 @@
+diff --git a/apps/larp/src/pieces.rs b/apps/larp/src/pieces.rs
+index bb23c92..d3466b8 100644
+--- a/apps/larp/src/pieces.rs
++++ b/apps/larp/src/pieces.rs
+@@ -142,6 +142,12 @@ extern "system" fn create(buf: usize, init: usize) -> u64 {
+     u64::from(ok)
+ }
+ 
++fn buffer_extent(count: u32, stride: u16, bind: u16, initial_bytes: Option<u64>) -> Option<(u32, u32)> {
++    let size = count.checked_mul(u32::from(stride & 0xFFF))?;
++    let rounded = if bind & 7 != 0 { size.checked_add(15)? & !15 } else { size };
++    initial_bytes.is_none_or(|bytes| bytes <= u64::from(size)).then_some((size, rounded))
++}
++
+ /// The title's `gbuf_create_resource`, with the GPU address taken from
+ /// where it is (a piece's for memory in the arena).
+ ///
+@@ -153,8 +159,15 @@ unsafe fn create_buffer(buf: usize, init: usize) -> bool {
+     // SAFETY: by the contract, throughout.
+     unsafe {
+         let bind = get::<u16>(buf + 0xE);
+-        let size = get::<u32>(buf + 8).wrapping_mul(u32::from(get::<u16>(buf + 0xC) & 0xFFF));
+-        let rounded = if bind & 4 != 0 || bind & 3 != 0 { size.wrapping_add(15) & !15 } else { size };
++        let initial_bytes = if init != 0 && get::<u64>(init + 0x10) == 0 && get::<u64>(init) != 0 {
++            Some(get::<u64>(init + 8))
++        } else {
++            None
++        };
++        let Some((size, rounded)) = buffer_extent(get::<u32>(buf + 8), get::<u16>(buf + 0xC), bind, initial_bytes) else {
++            tracing::warn!("title buffer has an overflowing extent or oversized initial data");
++            return false;
++        };
+         // The description (64 bytes, as the title lays it out): a buffer of
+         // `rounded` bytes, one high, deep and mip; the format, samples and
+         // layout from the title's qword (twice); its flags from the bind
+@@ -532,3 +545,18 @@ pub fn install(blake3_hex: &str, base: usize) -> Result<(), String> {
+     larp_hle::rootsize::hooked();
+     Ok(())
+ }
++
++#[cfg(test)]
++mod extent_tests {
++    use super::buffer_extent;
++
++    #[test]
++    fn rejects_overflow_and_oversized_initial_data() {
++        assert_eq!(buffer_extent(1 << 30, 4, 0, None), None);
++        assert_eq!(buffer_extent(u32::MAX, 1, 4, None), None);
++        assert_eq!(buffer_extent(1, 16, 0, Some(17)), None);
++        assert_eq!(buffer_extent(2, 16, 4, Some(32)), Some((32, 32)));
++        assert_eq!(buffer_extent(1, 17, 4, None), Some((17, 32)));
++        assert_eq!(buffer_extent(2, 16, 4, None), Some((32, 32)));
++    }
++}
+diff --git a/crates/larp-gpu/src/memory.rs b/crates/larp-gpu/src/memory.rs
+index 4da3d90..c9cf391 100644
+--- a/crates/larp-gpu/src/memory.rs
++++ b/crates/larp-gpu/src/memory.rs
+@@ -221,6 +221,10 @@ pub(crate) struct Ready {
+     pub(crate) base: u32,
+ }
+ 
++fn directory_offset(offset: u64) -> Option<u32> {
++    u32::try_from(offset).ok()
++}
++
+ impl Memory {
+     fn new() -> Option<Memory> {
+         let host = host()?;
+@@ -362,11 +366,13 @@ impl Memory {
+                 };
+                 let mut at = first.next_multiple_of(PAGE);
+                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
+-                    if self.copy_number(at / PAGE) == 0 {
++                    if self.copy_number(at / PAGE) == 0
++                        && let Some(offset) = directory_offset(at - first)
++                    {
+                         self.fill(
+                             at / PAGE,
+                             CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+-                            (at - first) as u32,
++                            offset,
+                         );
+                         pages.push((at / PAGE) as u32);
+                     }
+@@ -382,12 +388,15 @@ impl Memory {
+                 n
+             }
+         };
+-        let offset = shadow.offset_in(start).unwrap_or(0) - section.map_or(0, |s| s.0);
++        let offset = shadow.offset_in(start).and_then(|at| at.checked_sub(section.map_or(0, |s| s.0)));
+         if self.copy_number(page) == 0 {
++            let Some(offset) = offset.and_then(directory_offset) else {
++                return Err("past the directory's 32-bit offsets");
++            };
+             self.fill(
+                 page,
+                 CopyNumber::try_from(n + 1).expect("copy number is bounded by COPIES"),
+-                offset as u32,
++                offset,
+             );
+             if let Some(Some(c)) = self.copies.get_mut(n) {
+                 c.pages.push(page as u32);
+@@ -878,3 +887,11 @@ mod tests {
+         assert!(!orphaned(1, used, used - 1));
+     }
+ }
++
++#[test]
++fn directory_offsets_fit_or_stay_unmapped() {
++    assert_eq!(directory_offset(0), Some(0));
++    assert_eq!(directory_offset(u64::from(u32::MAX)), Some(u32::MAX));
++    assert_eq!(directory_offset(1 << 32), None);
++    assert_eq!(directory_offset(u64::MAX), None);
++}
+diff --git a/crates/larp-gpu/src/texture.rs b/crates/larp-gpu/src/texture.rs
+index acf9f95..ffb680e 100644
+--- a/crates/larp-gpu/src/texture.rs
++++ b/crates/larp-gpu/src/texture.rs
+@@ -32,12 +32,19 @@ macro_rules! once {
+ /// texture's layout first.
+ struct Through {
+     buffer: ID3D12Resource,
++    written: D3D12_RESOURCE_DESC,
++    read: D3D12_RESOURCE_DESC,
+     parts: Vec<(
+         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+     )>,
+ }
+ 
++fn through_fits(cached_written: &D3D12_RESOURCE_DESC, cached_read: &D3D12_RESOURCE_DESC,
++    written: &D3D12_RESOURCE_DESC, read: &D3D12_RESOURCE_DESC) -> bool {
++    cached_written == written && cached_read == read
++}
++
+ /// The most levels times layers [`alias`] copies (a cube of nine levels).
+ const ALIAS_PARTS: u32 = 54;
+ 
+@@ -69,14 +76,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+         return false;
+     };
+     let Some(host) = host() else { return false };
+-    let through = {
++    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
++    let (through, rebuilt) = {
+         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
+         let map = map.get_or_insert_with(HashMap::new);
+-        match map.get(&(placed as usize)) {
++        let rebuilt = map.get(&(placed as usize)).is_some_and(|t| !through_fits(&t.written, &t.read, &of_from, &of_to));
++        if rebuilt {
++            map.remove(&(placed as usize));
++            tracing::debug!(view = ?placed, texture = ?source, "alias copies: stale texture layout rebuilt");
++        }
++        let through = match map.get(&(placed as usize)) {
+             Some(through) => through.clone(),
+             None => {
+-                // SAFETY: live textures.
+-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+                 // Levels times layers (a volume's slices are one part).
+                 let count = |d: &D3D12_RESOURCE_DESC| {
+                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+@@ -148,12 +159,15 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+                 let [of_written, of_read] = rows;
+                 let through = Arc::new(Through {
+                     buffer,
++                    written: of_from,
++                    read: of_to,
+                     parts: of_written.into_iter().zip(of_read).collect(),
+                 });
+                 map.insert(placed as usize, through.clone());
+                 through
+             }
+-        }
++        };
++        (through, rebuilt)
+     };
+     let first = list.first_use(placed as usize);
+     // Copied at the list's first use of the view and again after a write
+@@ -163,7 +177,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+     // (`crate::barriers`); the view's own texture is one the title does
+     // not track, in the common layout, which holds the copy's write.
+     let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
+-    if !first && !written {
++    if !first && !written && !rebuilt {
+         return true;
+     }
+     crate::list::uses(list, placed, COPY_DEST);
+@@ -547,3 +561,35 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
+     }
+     there
+ }
++
++#[cfg(test)]
++mod alias_layout_tests {
++    use super::*;
++    use windows::Win32::Graphics::Dxgi::Common::*;
++
++    #[test]
++    fn alias_layouts_rebuild_on_shape_change() {
++        let a = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Width: 256, Height: 256, DepthOrArraySize: 2, MipLevels: 2,
++            Format: DXGI_FORMAT_R32_UINT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            ..Default::default()
++        };
++        let mut b = a;
++        b.Format = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
++        assert!(through_fits(&a, &b, &a, &b));
++        let mut c = a;
++        c.MipLevels = 1;
++        c.DepthOrArraySize = 4;
++        assert!(!through_fits(&a, &b, &c, &b));
++        c = b;
++        c.Width = 128;
++        assert!(!through_fits(&a, &b, &a, &c));
++        c = a;
++        c.SampleDesc.Count = 4;
++        assert!(!through_fits(&a, &b, &c, &b));
++        c = b;
++        c.Format = DXGI_FORMAT_R16G16_FLOAT;
++        assert!(!through_fits(&a, &b, &a, &c));
++    }
++}

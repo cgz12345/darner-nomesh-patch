@@ -963,6 +963,12 @@ pub(crate) fn pool_range_of(address: usize) -> Option<(usize, usize)> {
     OWNED.pool_range_of(address)
 }
 
+pub(crate) fn pool_range_and_placement(address: usize) -> Option<((usize, usize), u64)> {
+    let owned = owned_map();
+    let (&base, &(end, owner)) = owned.map.range(..=address).next_back()?;
+    (owner == Owner::Pool && address < end).then(|| ((base, end), POOL_PLACEMENTS.load(Relaxed)))
+}
+
 /// The pages of title memory in `[from, to)` that show a physical page now,
 /// in address order, each with that page's name ([`MappedPages`]). `None`
 /// where `larp_hle` cannot say without waiting, or gave no way to ask.

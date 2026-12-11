@@ -47,7 +47,7 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
 /// The camera counts as live while the title asked for it this recently.
-const LIVE_US: u64 = 100_000;
+const LIVE_US: u64 = 1_000_000;
 /// A second look camera that asks within this time gets the same motion.
 const BLEND_US: u64 = 1_500;
 /// Maximum age of the cached radial-wheel hint before falling back to a live HUD check.
@@ -154,35 +154,60 @@ pub fn add_motion(dx: i32, dy: i32) {
 
 /// Drops motion not yet given to the camera (the mouse was let go).
 pub fn clear_motion() {
+    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     CAM_DX.store(0, Ordering::Relaxed);
     CAM_DY.store(0, Ordering::Relaxed);
+    LAST_LOOK_US.store(0, Ordering::Relaxed);
+    *latch = (0, 0, 0, 0);
+}
+
+fn camera_recent(now: u64, last: u64) -> bool {
+    last != 0 && now.saturating_sub(last) < LIVE_US
+}
+
+fn camera_context() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || crate::settings::is_open() || mouse::map_open_hint() {
+        return false;
+    }
+    unsafe {
+        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
+            && *((base + USER_PAUSE) as *const u8) == 0
+            && *((base + MENU_PAUSE) as *const u8) == 0
+            && *((base + SYS_PAUSE) as *const u8) == 0
+            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
+    }
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
 /// title asked for the camera lately, and no weapon / radio wheel is open.
 /// Otherwise the mouse goes to the right stick.
 pub fn camera_live() -> bool {
-    if BASE.load(Ordering::Relaxed) == 0 || mouse::right_stick_mouse_active() {
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    if !camera_context() || mouse::right_stick_mouse_active() {
+        clear_motion();
         return false;
     }
     let last = LAST_LOOK_US.load(Ordering::Relaxed);
-    last != 0 && now_us().saturating_sub(last) < LIVE_US && !cached_radial_wheel_active()
+    camera_recent(now_us(), last) && !cached_radial_wheel_active()
 }
 
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
 /// for (menus, the map) is dropped, so the view does not jump afterwards.
 fn take_motion(block: usize) -> (i32, i32) {
+    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let now = now_us();
     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
-    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
     }
     let dx = CAM_DX.swap(0, Ordering::AcqRel);
     let dy = CAM_DY.swap(0, Ordering::AcqRel);
-    let (dx, dy) = if last == 0 || now.saturating_sub(last) >= LIVE_US { (0, 0) } else { (dx, dy) };
+    let (dx, dy) = if camera_recent(now, last) { (dx, dy) } else { (0, 0) };
     *latch = (block, now, dx, dy);
     (dx, dy)
 }
@@ -205,12 +230,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
     // SAFETY: `after_code`'s return-address slot on the stack.
     unsafe { *slot = ret };
 
-    if !mouse::mouse_captured() {
-        clear_motion();
-        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
-        return;
-    }
-    if cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
+    if !mouse::mouse_captured() || !camera_context() || cached_radial_wheel_active() || mouse::right_stick_mouse_active() {
         clear_motion();
         return;
     }
@@ -374,7 +394,16 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{camera_recent, parse_direct_camera, LIVE_US};
+
+    #[test]
+    fn slow_frames_do_not_drop_mouse_motion() {
+        for gap in [33_333, 66_667, 100_000, 125_000, 250_000, 500_000] {
+            assert!(camera_recent(1 + gap, 1));
+        }
+        assert!(!camera_recent(100, 0));
+        assert!(!camera_recent(1 + LIVE_US, 1));
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

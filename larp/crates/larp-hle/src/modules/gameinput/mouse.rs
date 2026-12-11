@@ -1975,6 +1975,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     ]
 }
 
+pub(crate) fn map_open_hint() -> bool {
+    MAP_OPEN_HINT.load(Ordering::Relaxed)
+}
+
 pub fn mouse_captured() -> bool {
     CAPTURED.load(Ordering::Relaxed)
 }
@@ -3402,7 +3406,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // The mouse is on a stick now, not the direct camera.
     let mouse_on_pad = rs_mouse_held || left_drag_held || right_drag_held || flight_mouse;
     let was_on_pad = RIGHT_STICK_MOUSE_ACTIVE.swap(mouse_on_pad, Ordering::Relaxed);
-    if mouse_on_pad && !was_on_pad {
+    if (mouse_on_pad && !was_on_pad) || (direct_active && (map_open || wheel_open || !captured)) {
         crate::mousehook::clear_motion();
     }
 
