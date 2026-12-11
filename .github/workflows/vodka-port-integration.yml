@@ -20,9 +20,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          clean: true
       - name: Obtain pinned base
         run: |
           git init vodka-base
+          git -C vodka-base config core.autocrlf false
           git -C vodka-base remote add origin https://github.com/skuza-oss/vodka.git
           git -C vodka-base fetch --depth=1 origin 8c65543e1b02bdb7c3c84e28a6f285f5685c7121
           git -C vodka-base checkout --detach FETCH_HEAD
@@ -36,11 +39,16 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 25
     steps:
+      - name: Preserve patch input line endings
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
+        with:
+          clean: true
       - name: Obtain pinned base
         shell: pwsh
         run: |
           git init vodka-base
+          git -C vodka-base config core.autocrlf false
           git -C vodka-base remote add origin https://github.com/skuza-oss/vodka.git
           git -C vodka-base fetch --depth=1 origin 8c65543e1b02bdb7c3c84e28a6f285f5685c7121
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -58,6 +66,7 @@ jobs:
           cargo check --locked -p larp-shader 2>&1 | Tee-Object -FilePath ../migration-shader-check.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check migrated GPU and frontend (diagnostic only)
+        if: always()
         working-directory: vodka-integration
         shell: pwsh
         run: |

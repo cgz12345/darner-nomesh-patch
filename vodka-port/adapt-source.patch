@@ -114,10 +114,77 @@ index 88256ac..797c742 100644
          list.gate.clear();
          list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index efb1da1..7fa0f0c 100644
+index efb1da1..a37f916 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -2000,13 +2000,11 @@ const DIRTY_CARD_FILLS: u16 = 1 << 11;
+@@ -271,6 +271,7 @@ pub(crate) struct Host {
+     /// The adapter the device is on, for its memory budget
+     /// ([`Host::video_memory`]); `None` if the system does not name it.
+     adapter: Option<IDXGIAdapter3>,
++    vendor_id: Option<u32>,
+ }
+ 
+ // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
+@@ -1923,6 +1924,7 @@ fn create() -> windows::core::Result<Host> {
+             messages,
+             presenter: Mutex::new(None),
+             adapter,
++            vendor_id,
+         })
+     }
+ }
+@@ -1934,6 +1936,50 @@ fn create() -> windows::core::Result<Host> {
+ /// barriers (`crate::barriers`), and a title texture's host texture is
+ /// made in the layout the title names, which `ID3D12Device10` takes. The
+ /// error names the missing one; a device without it is no host device.
++pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
++    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
++    // SAFETY: a plain query into a struct of its size.
++    let asked = unsafe {
++        device.CheckFeatureSupport(
++            D3D12_FEATURE_D3D12_OPTIONS3,
++            (&raw mut options).cast(),
++            size_of_val(&options) as u32,
++        )
++    };
++    asked.is_ok().then_some(options.BarycentricsSupported.as_bool())
++}
++
++/// Whether the device runs mesh shaders at shader model 6.6
++/// (`D3D12_OPTIONS7.MeshShaderTier` and `D3D12_FEATURE_SHADER_MODEL`), `None`
++/// if a required query fails.
++pub(crate) fn mesh_shaders_supported(device: &ID3D12Device) -> Option<bool> {
++    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
++    // SAFETY: a plain query into a struct of its size.
++    unsafe {
++        device.CheckFeatureSupport(
++            D3D12_FEATURE_D3D12_OPTIONS7,
++            (&raw mut options).cast(),
++            size_of_val(&options) as u32,
++        )
++    }
++    .ok()?;
++    if options.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
++        return Some(false);
++    }
++    let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
++        HighestShaderModel: D3D_SHADER_MODEL_6_6,
++    };
++    // SAFETY: a plain query into a struct of its size.
++    let asked = unsafe {
++        device.CheckFeatureSupport(
++            D3D12_FEATURE_SHADER_MODEL,
++            (&raw mut model).cast(),
++            size_of_val(&model) as u32,
++        )
++    };
++    asked.is_ok().then_some(model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0)
++}
++
+ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
+     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+     // SAFETY: writes `options` of the given size.
+@@ -2000,13 +2046,11 @@ const DIRTY_CARD_FILLS: u16 = 1 << 11;
  const DIRTY_CARD_DECLARED: u16 = 1 << 12;
  const DIRTY_CARD_CLOSED: u16 = 1 << 13;
  
@@ -131,7 +198,18 @@ index efb1da1..7fa0f0c 100644
      /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
      /// (`crate::barriers`): cast once when the list is made.
      pub(crate) list7: ID3D12GraphicsCommandList7,
-@@ -11318,12 +11316,6 @@ impl Drop for HostList {
+@@ -6803,6 +6847,10 @@ fn prepend_batch<T>(prefix: &mut Vec<T>, target: &mut Vec<T>, ends: &mut [usize]
+ }
+ 
+ impl Host {
++    pub(crate) fn is_amd(&self) -> bool {
++        self.vendor_id == Some(0x1002)
++    }
++
+     /// Whether the host runs mesh shaders at shader model 6.6 (translated
+     /// mesh shaders need both); logged once.
+     pub(crate) fn mesh_shaders(&self) -> bool {
+@@ -11318,12 +11366,6 @@ impl Drop for HostList {
      }
  }
  
@@ -144,7 +222,7 @@ index efb1da1..7fa0f0c 100644
  impl HostList {
      /// The timestamp heap and its read-back buffer (diagnostics, timing on).
      #[cfg(feature = "diagnostics")]
-@@ -11456,6 +11448,8 @@ impl HostList {
+@@ -11456,6 +11498,8 @@ impl HostList {
      }
  
      fn prepare_close(&self) {
@@ -153,7 +231,7 @@ index efb1da1..7fa0f0c 100644
          crate::query::close(self);
          self.card_budget_out();
          // The fills held for the close (`crate::fillclose`), on the thread
-@@ -11480,19 +11474,7 @@ impl HostList {
+@@ -11480,19 +11524,7 @@ impl HostList {
                  self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
              }
          }
@@ -174,7 +252,7 @@ index efb1da1..7fa0f0c 100644
      }
  
      fn finish_close(&self, result: windows::core::Result<()>) {
-@@ -11724,7 +11706,6 @@ impl HostList {
+@@ -11724,7 +11756,6 @@ impl HostList {
      /// submission finished (a host list is submitted again only after
      /// that), and with the list closed.
      pub(crate) fn reset(&self) {
@@ -182,7 +260,7 @@ index efb1da1..7fa0f0c 100644
          #[cfg(feature = "diagnostics")]
          let started = std::time::Instant::now();
          self.finish_pending_close();
-@@ -11738,7 +11719,6 @@ impl HostList {
+@@ -11738,7 +11769,6 @@ impl HostList {
      /// with nothing recorded since: it is opened, and holds nothing of what
      /// it held before.
      pub(crate) fn open(&self) {
@@ -190,7 +268,7 @@ index efb1da1..7fa0f0c 100644
          if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
              fail(format_args!("a host command list did not reset ({e})"));
          }
-@@ -11797,7 +11777,6 @@ impl HostList {
+@@ -11797,7 +11827,6 @@ impl HostList {
      /// What the list kept for its last recording goes. Only after the
      /// list's last submission finished.
      fn clear(&self) {
@@ -199,10 +277,28 @@ index efb1da1..7fa0f0c 100644
          self.id.store(fresh_id(), Ordering::Relaxed);
          self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
 diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
-index ec9b5a7..2b4fc64 100644
+index ec9b5a7..738086d 100644
 --- a/crates/larp-gpu/src/dlssfg.rs
 +++ b/crates/larp-gpu/src/dlssfg.rs
-@@ -954,7 +954,59 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+@@ -731,6 +731,8 @@ pub(crate) fn submitted(lists: &[This]) {
+ pub(crate) struct XefgInputs {
+     pub(crate) depth: ID3D12Resource,
+     pub(crate) vectors: ID3D12Resource,
++    pub(crate) depth_extent: [u64; 2],
++    pub(crate) vectors_extent: [u64; 2],
+     pub(crate) vectors_size: [u32; 2],
+     pub(crate) vectors_scale: [f32; 2],
+     pub(crate) jitter: [f32; 2],
+@@ -752,6 +754,8 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+     Some(XefgInputs {
+         depth: i.copies.depth.clone(),
+         vectors: i.copies.vectors.clone(),
++        depth_extent: [i.copies.made_for[0].Width, u64::from(i.copies.made_for[0].Height)],
++        vectors_extent: [i.copies.made_for[1].Width, u64::from(i.copies.made_for[1].Height)],
+         vectors_size: i.vectors_size,
+         vectors_scale: i.vectors_scale,
+         jitter: i.jitter,
+@@ -954,7 +958,59 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
  /// Told when [`Presenting::waiting`] gains a picture.
  static WAITING: Condvar = Condvar::new();
  
@@ -262,7 +358,7 @@ index ec9b5a7..2b4fc64 100644
      fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
          // SAFETY: plain object creation.
          let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
-@@ -980,7 +1032,7 @@ impl Presenting {
+@@ -980,7 +1036,7 @@ impl Presenting {
  
      fn reap(&mut self) -> u64 {
          // SAFETY: our fence.
@@ -271,7 +367,7 @@ index ec9b5a7..2b4fc64 100644
          self.retiring.retain(|(value, _)| *value > finished);
          finished
      }
-@@ -990,7 +1042,11 @@ impl Presenting {
+@@ -990,7 +1046,11 @@ impl Presenting {
      /// signals our fence behind it. False if there was no list or it did
      /// not run.
      fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
@@ -284,7 +380,7 @@ index ec9b5a7..2b4fc64 100644
          let index = match self.lists.iter().position(|l| l.sent <= finished) {
              Some(i) => i,
              None => {
-@@ -1134,11 +1190,7 @@ impl Presenting {
+@@ -1134,11 +1194,7 @@ impl Presenting {
      /// Waits until every list of ours has run (bounded: a removed device
      /// never signals).
      fn wait(&self) {
@@ -297,6 +393,1398 @@ index ec9b5a7..2b4fc64 100644
      }
  
      /// Our pictures for a frame of this size and format, with `count`
+diff --git a/crates/larp-gpu/src/xefg.rs b/crates/larp-gpu/src/xefg.rs
+index 81ea4ed..ebc1bd4 100644
+--- a/crates/larp-gpu/src/xefg.rs
++++ b/crates/larp-gpu/src/xefg.rs
+@@ -480,7 +480,33 @@ fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
+     out
+ }
+ 
+-const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
++fn valid_inputs(extent: [u32; 2], depth: [u64; 2], vectors: [u64; 2], jitter: [f32; 2], scale: [f32; 2]) -> bool {
++    extent.iter().enumerate().all(|(i, &n)| n > 0 && u64::from(n) <= depth[i] && u64::from(n) <= vectors[i])
++        && jitter.iter().all(|v| v.is_finite() && v.abs() <= 0.5)
++        && scale.iter().all(|v| v.is_finite() && *v != 0.0)
++}
++
++fn valid_camera(view: &[f32; 16], projection: &[f32; 16]) -> bool {
++    view.iter().chain(projection).all(|v| v.is_finite())
++        && view.iter().any(|v| *v != 0.0)
++        && projection.iter().any(|v| *v != 0.0)
++}
++
++#[cfg(test)]
++mod input_tests {
++    use super::*;
++
++    #[test]
++    fn rejects_incomplete_or_out_of_bounds_inputs() {
++        let valid = [1280, 720];
++        assert!(valid_inputs(valid, [1280, 720], [1920, 1080], [0.25, -0.5], [1.0, -1.0]));
++        assert!(!valid_inputs([1920, 1080], [1280, 720], [1920, 1080], [0.0; 2], [1.0; 2]));
++        assert!(!valid_inputs(valid, [1280, 720], [1280, 720], [f32::NAN, 0.0], [1.0; 2]));
++        assert!(!valid_inputs(valid, [1280, 720], [1280, 720], [0.0; 2], [0.0, 1.0]));
++        assert!(!valid_camera(&[0.0; 16], &[1.0; 16]));
++        assert!(!valid_camera(&[1.0; 16], &[f32::INFINITY; 16]));
++    }
++}
+ 
+ /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
+ /// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
+@@ -535,7 +561,18 @@ pub(crate) fn tag(
+         incoming_state: state.0,
+     };
+     let rest = crate::dlssfg::XEFG_INPUT_STATE;
+-    let (view, projection) = input.camera.map_or((IDENTITY, IDENTITY), |(v, p)| (flat(v), flat(p)));
++    let Some((view, projection)) = input.camera.map(|(v, p)| (flat(v), flat(p))) else {
++        r.meter.untagged += 1;
++        set_enabled(api, r, false);
++        return None;
++    };
++    if !valid_camera(&view, &projection)
++        || !valid_inputs(input.vectors_size, input.depth_extent, input.vectors_extent, input.jitter, input.vectors_scale)
++    {
++        r.meter.untagged += 1;
++        set_enabled(api, r, false);
++        return None;
++    }
+     let constants = FrameConstants {
+         view,
+         projection,
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 0b92a70..39d2aa5 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4021,7 +4021,8 @@ impl State {
+         if list.pass_state_left() {
+             self.mark_replay_needed(true);
+         }
+-        if !compute {
++        self.sync_mesh_emu_flush(list);
++        if !compute_host {
+             self.flush_replay(list);
+         }
+         if compute_host || crate::cardzones::draws_by_pipeline() {
+@@ -4056,8 +4057,8 @@ impl State {
+             self.host_heaps = self.heaps;
+             self.host_roots = [0; 2];
+         }
+-        let root = p.root.as_raw() as usize;
+-        if self.host_roots[usize::from(compute)] != root {
++        let root = root_sig.as_raw() as usize;
++        if self.host_roots[usize::from(compute_host)] != root {
+             // SAFETY: an open list and a live root signature.
+             unsafe {
+                 if compute_host {
+@@ -4066,8 +4067,8 @@ impl State {
+                     l.SetGraphicsRootSignature(root_sig);
+                 }
+             }
+-            self.host_roots[usize::from(compute)] = root;
+-            self.sent.begin(compute);
++            self.host_roots[usize::from(compute_host)] = root;
++            self.sent.begin(compute_host);
+             let list_id = list.id();
+             if self.kept_list != list_id {
+                 self.kept_list = list_id;
+@@ -4076,11 +4077,15 @@ impl State {
+                 self.kept_unk.clear();
+             }
+             // Root signatures shared by consecutive PSOs are already held.
+-            self.keep_unk(list, root, p.root_unk.as_ref());
++            if root == p.root.as_raw() as usize {
++                self.keep_unk(list, root, p.root_unk.as_ref());
++            } else {
++                list.keep(root_sig);
++            }
+         }
+         // By host object: a title pipeline released and another made at its
+         // address is another host pipeline (the list keeps the old one).
+-        if self.host_pipeline != p.pso.as_raw() as usize {
++        if self.host_pipeline != pso.as_raw() as usize {
+             let list_id = list.id();
+             if self.kept_list != list_id {
+                 self.kept_list = list_id;
+@@ -4089,17 +4094,21 @@ impl State {
+                 self.kept_unk.clear();
+             }
+             // SAFETY: an open list and a live pipeline.
+-            unsafe { l.SetPipelineState(&p.pso) };
+-            self.host_pipeline = p.pso.as_raw() as usize;
++            unsafe { l.SetPipelineState(pso) };
++            self.host_pipeline = pso.as_raw() as usize;
+             if self.noted_pipelines.insert(self.host_pipeline) {
+                 list.used_pipeline(&p.name);
+             }
+             // The title may release the pipeline before it submits the list.
+-            self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
++            if self.host_pipeline == p.pso.as_raw() as usize {
++                self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
++            } else {
++                list.keep(pso);
++            }
+         }
+         // Hoist per-draw invariant view-heap and live-serial setup once across
+         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
+-        let list_ctx = if p.stages.iter().any(|s| s.plan.lists) {
++        let list_ctx = if stages.iter().any(|s| s.plan.lists) {
+             match self.heaps[0] {
+                 0 => None,
+                 h => {
+@@ -4122,7 +4131,7 @@ impl State {
+         } else {
+             None
+         };
+-        for stage in &p.stages {
++        for stage in stages {
+             let t = stage.translated();
+             let plan = &stage.plan;
+             // Diagnostics, with the fed heap's check: what the stage's roots
+@@ -4154,7 +4163,7 @@ impl State {
+             let mut made = std::mem::take(&mut self.scratch.made);
+             made.clear();
+             let list_view = if plan.lists {
+-                self.table_lists(list, t, plan, compute, list_ctx, &mut made)
++                self.table_lists(list, t, plan, compute_title, list_ctx, &mut made)
+             } else {
+                 #[cfg(feature = "diagnostics")]
+                 if !plan.table_used.is_empty() {
+@@ -4183,7 +4192,7 @@ impl State {
+                 // by address written (every one was, each list: GBs a frame compared on the
+                 // CPU).
+                 let writes = writes && t.stores_by_address;
+-                let Some(ready) = self.memory_ready(list, compute, writes) else {
++                let Some(ready) = self.memory_ready(list, compute_title, writes) else {
+                     self.scratch.made = made;
+                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
+                     return false;
+@@ -4231,7 +4240,7 @@ impl State {
+                     };
+                 }
+                 // SAFETY: an open list; `values` covers the parameter.
+-                unsafe { self.sent.constants(list, compute, param, values) };
++                unsafe { self.sent.constants(list, compute_host, param, values) };
+                 if let Some(v) = heap_values {
+                     self.scratch.values = v;
+                 }
+@@ -5926,6 +5935,8 @@ impl State {
+                     crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
+                     return;
+                 }
++                list.note_gpu_work();
++                list.bump_indirect_epoch();
+                 let ran = self.dispatch_mesh_emulated(list, p, x);
+                 self.queried(list, ran);
+                 return;
+@@ -5978,6 +5989,1032 @@ impl State {
+             SkipAll,
+             KeepNear(u32),
+         }
++        static POLICY: std::sync::OnceLock<Policy> = std::sync::OnceLock::new();
++        let policy = *POLICY.get_or_init(|| {
++            let Some(raw) = std::env::var("LARP_SKIP_SHADOW_MESH").ok() else {
++                return Policy::KeepAll;
++            };
++            let v = raw.trim().to_ascii_lowercase();
++            match v.as_str() {
++                "" | "0" | "off" | "false" | "none" => Policy::KeepAll,
++                "1" | "all" | "true" | "on" => Policy::SkipAll,
++                "far" | "near" | "smart" => Policy::KeepNear(2),
++                _ => {
++                    if let Some(n) = v
++                        .strip_prefix("keep=")
++                        .or_else(|| v.strip_prefix("near="))
++                        .and_then(|s| s.parse::<u32>().ok())
++                    {
++                        if n == 0 {
++                            Policy::SkipAll
++                        } else {
++                            Policy::KeepNear(n)
++                        }
++                    } else {
++                        Policy::KeepAll
++                    }
++                }
++            }
++        });
++        if policy == Policy::KeepAll {
++            return false;
++        }
++        if !self.target_handles.iter().all(|&t| t == 0) || self.depth_handle == 0 {
++            return false;
++        }
++        let Some(vp) = self.viewports.first() else {
++            return false;
++        };
++        if !(vp.Width > 0.0 && vp.Width == vp.Height) {
++            return false;
++        }
++        let (tex_w, tex_h, first_slice) = self.depth_shadow_meta;
++        let cascade_idx = if first_slice > 0 {
++            first_slice
++        } else if tex_w > 0
++            && tex_h > 0
++            && (tex_w as f32 > vp.Width + 0.5 || tex_h as f32 > vp.Height + 0.5)
++        {
++            let cols = ((tex_w as f32 / vp.Width).round() as u32).max(1);
++            let col = (vp.TopLeftX / vp.Width).round().max(0.0) as u32;
++            let row = (vp.TopLeftY / vp.Height).round().max(0.0) as u32;
++            row.saturating_mul(cols).saturating_add(col)
++        } else {
++            0
++        };
++        let skip = match policy {
++            Policy::KeepAll => false,
++            Policy::SkipAll => true,
++            Policy::KeepNear(keep) => cascade_idx >= keep,
++        };
++        // One-time diagnostic summary so we can verify exact cascade layout in logs.
++        static DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++        if !DIAG_DONE.load(Ordering::Relaxed) {
++            static DIAG_LOCK: std::sync::Mutex<(u64, std::collections::BTreeMap<(u32, u32, u32, u32, u32, u32), (u64, u64)>)> =
++                std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
++            if let Ok(mut g) = DIAG_LOCK.try_lock() {
++                g.0 += 1;
++                let key = (
++                    tex_w,
++                    tex_h,
++                    first_slice,
++                    vp.TopLeftX.round().max(0.0) as u32,
++                    vp.TopLeftY.round().max(0.0) as u32,
++                    vp.Width.round().max(0.0) as u32,
++                );
++                let entry = g.1.entry(key).or_insert((0, 0));
++                entry.0 += 1;
++                if skip {
++                    entry.1 += 1;
++                }
++                if g.0 >= 40_000 && !DIAG_DONE.swap(true, Ordering::Relaxed) {
++                    let mut parts = Vec::new();
++                    for ((tw, th, sl, vx, vy, vw), (tot, sk)) in &g.1 {
++                        parts.push(format!(
++                            "tex={tw}x{th}[s{sl}] vp=({vx},{vy},{vw}x{vw}): {sk}/{tot} skipped"
++                        ));
++                    }
++                    tracing::warn!("shadow_mesh_policy summary (first 40k draws): {}", parts.join("; "));
++                    g.1.clear();
++                }
++            }
++        }
++        skip
++    }
++
++    /// Ensures shader-visible descriptor heaps are bound on `list` before
++    /// queuing a batched emulated mesh draw. Flushes any open batch first if
++    /// the title switched descriptor heaps.
++    fn ensure_mesh_emu_heaps(&mut self, list: &HostList) {
++        if list.pass_state_left() {
++            list.flush_mesh_emu();
++            self.mark_replay_needed(true);
++            self.flush_replay(list);
++        }
++        if self.host_heaps != self.heaps {
++            list.flush_mesh_emu();
++            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
++                .heaps
++                .iter()
++                .filter(|&&h| h != 0)
++                .filter_map(|&h| crate::descriptor::heap(h as This).host())
++                .map(|h| Some(h.heap.clone()))
++                .collect();
++            heaps.iter().flatten().for_each(|h| list.keep(h));
++            // SAFETY: an open list and shader-visible heaps.
++            unsafe { list.list.SetDescriptorHeaps(&heaps) };
++            self.host_heaps = self.heaps;
++            self.host_roots = [0; 2];
++        }
++    }
++
++
++    /// Pre-resolves all descriptor tables, root constants, and root CBV/SRV/Table
++    /// bindings for one read-only shader stage so it can be replayed inside a
++    /// 3-phase batched emulated mesh flush.
++    fn resolve_stage_for_batch(
++        &mut self,
++        list: &HostList,
++        stage: &crate::pipeline::host::Stage,
++    ) -> Option<crate::mesh_emu::ResolvedStage> {
++        let t = stage.translated();
++        let plan = &stage.plan;
++        if stage.walks_listed {
++            crate::rt::walks_bound(&stage.shader.hash);
++        }
++        if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
++            return None;
++        }
++        if plan.memory && !plan.structures {
++            crate::rt::walks_unbuilt(&stage.shader.hash);
++        }
++        STORES.set(false);
++        let mut made = std::mem::take(&mut self.scratch.made);
++        made.clear();
++        let list_view = if plan.lists {
++            match self.table_lists(list, t, plan, false, None, &mut made) {
++                Some(view) => Some(view),
++                None => {
++                    made.clear();
++                    made.push((0, u32::MAX));
++                    None
++                }
++            }
++        } else {
++            self.sampler_tables(list, &plan.table_used, false);
++            None
++        };
++        STORES.set(true);
++        if made.iter().any(|m| m.1 == u32::MAX) {
++            self.scratch.made = made;
++            return None;
++        }
++        let memory = if plan.memory {
++            let Some(ready) = self.memory_ready(list, false, false) else {
++                self.scratch.made = made;
++                return None;
++            };
++            Some(ready)
++        } else {
++            None
++        };
++        let user_data = stage.user_data.map(|(param, dwords)| {
++            let mut values = crate::mesh_emu::InlineList::<u32, 16>::with_zeros(dwords as usize);
++            let slice = values.as_mut_slice();
++            for u in &t.host.user_data {
++                if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
++                    slice[u.index as usize] = view_bias(&self.graphics, &self.upload_blocks, u.slot, |a| {
++                        self.memo.find_ref(a, 1, Asker::ViewBias).map(|s| (s.offset(a) & 15) as u32)
++                    });
++                    continue;
++                }
++                if let RootType::Other(kind) = u.root {
++                    slice[u.index as usize] =
++                        self.host_word(false, kind, u.slot, u.dword, memory.as_ref());
++                    continue;
++                }
++                let listed = made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table);
++                slice[u.index as usize] = match listed {
++                    Some(&(_, offset)) => offset,
++                    None => self.user_value(false, u.slot, u.root, u.dword),
++                };
++            }
++            (param, values)
++        });
++        self.scratch.made = made;
++
++        let mut views = crate::mesh_emu::InlineList::<(u32, u8, u64), 8>::new();
++        for (stage_views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
++            for &(slot, param) in stage_views {
++                if srv && slot == larp_shader::emit::SLOT_MEMORY {
++                    if let Some(m) = &memory {
++                        views.push((param, 1, m.directory));
++                    }
++                    continue;
++                }
++                if srv && larp_shader::emit::sites::is_rtas_slot(slot) {
++                    let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
++                    let title = plan.structure_user[k as usize]
++                        .and_then(|(s, d)| self.structure_view_address(false, s, d));
++                    let Some((gpu, _)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
++                        return None;
++                    };
++                    views.push((param, 1, gpu));
++                    continue;
++                }
++                if srv && slot == larp_shader::emit::SLOT_TABLES {
++                    if let Some(handle) = list_view {
++                        views.push((param, 2, handle.ptr));
++                    }
++                    continue;
++                }
++                if srv && slot == larp_shader::emit::SLOT_STRIDES {
++                    let gpu = self.heap_buffers(list)?;
++                    views.push((param, 1, gpu));
++                    continue;
++                }
++                if srv && slot == larp_shader::emit::SLOT_SHIFTS {
++                    let gpu = self.view_shifts(list)?;
++                    views.push((param, 1, gpu));
++                    continue;
++                }
++                let Some(&Root::View(address, size)) = self.roots_ref(false).get(usize::from(slot)) else {
++                    let gpu = crate::shadow::zeros()?;
++                    views.push((param, u8::from(srv), gpu));
++                    continue;
++                };
++                if srv {
++                    let gpu = self
++                        .root_srv(list, address, size, plan.biased(slot))
++                        .or_else(crate::shadow::zeros)?;
++                    views.push((param, 1, gpu));
++                    continue;
++                }
++                let block = self
++                    .upload_view(list, address)
++                    .map(|(_, gpu)| gpu)
++                    .filter(|gpu| gpu % 256 == 0);
++                let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size))
++                    .or_else(crate::shadow::zeros)?;
++                views.push((param, 0, gpu));
++            }
++        }
++        Some(crate::mesh_emu::ResolvedStage { user_data, views })
++    }
++
++    /// Binds the graphics half of an emulated mesh pipeline (unpack VS +
++    /// optional title PS), marks targets used, binds `slot.output` at
++    /// `t0, space 3`, and sets triangle-list topology.
++    fn bind_emulated_gfx(
++        &mut self,
++        list: &HostList,
++        p: &HostPipeline,
++        emu: &crate::pipeline::host::EmulatedMeshPipeline,
++        output_va: u64,
++    ) -> bool {
++        if !self.bind_inner(list, p, &p.pso, &p.root, &p.stages, false, false) {
++            return false;
++        }
++        self.targets_used(list);
++        // SAFETY: an open list with `p.root` bound.
++        unsafe {
++            self.sent.set(list, false, emu.gfx_srv_param, Arg::Srv, output_va);
++            list.list.IASetPrimitiveTopology(
++                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
++            );
++        }
++        true
++    }
++
++    /// Runs a direct `DispatchMesh(x, 1, 1)` through the 3-phase batched (or
++    /// immediate fallback) compute + unpack-VS mesh emulation path.
++    fn dispatch_mesh_emulated(&mut self, list: &HostList, p: &HostPipeline, total: u32) -> bool {
++        let Some(emu) = p.mesh_emu.as_ref() else {
++            return false;
++        };
++        let Some(bufs) = crate::mesh_emu::buffers() else {
++            return false;
++        };
++        if total == 0 {
++            return true;
++        }
++        self.sync_mesh_emu_flush(list);
++        let cap = bufs.group_cap(emu.info.group_bytes());
++        if cap == 0 {
++            return false;
++        }
++        if let Some(fast) = emu.fast.as_ref()
++            && emu.batch_safe
++        {
++            let fast_cap = bufs.fast_group_cap(&emu.info);
++            if fast_cap != 0 {
++                return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
++            }
++        }
++        let batching = crate::mesh_emu::batch_enabled();
++        let can_batch = crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
++            && emu.batch_safe;
++
++        if can_batch {
++            self.ensure_mesh_emu_heaps(list);
++            let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage) else {
++                return false;
++            };
++            let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
++            for stage in &p.stages {
++                let Some(resolved) = self.resolve_stage_for_batch(list, stage) else {
++                    return false;
++                };
++                gfx_bindings.push(resolved);
++            }
++            self.targets_used(list);
++            let kept_key = (list.id(), self.pipeline);
++            if self.mesh_emu_kept != kept_key {
++                self.mesh_emu_kept = kept_key;
++                list.used_pipeline(&p.name);
++                list.keep(&emu.cs_pso);
++                list.keep(&emu.cs_root);
++                list.keep(&p.pso);
++                list.keep(&p.root);
++                if let Some(indexed_pso) = &emu.indexed_pso {
++                    list.keep(indexed_pso);
++                }
++                if let Some(fused) = &emu.fused_direct {
++                    list.keep(&fused.cs_pso);
++                    list.keep(&fused.cs_root);
++                }
++            }
++            let fused_for = |groups| emu.fused_direct.as_ref().filter(|_| bufs.ordered_index.is_some()
++                && crate::mesh_emu::compact_fits(bufs.compact_bytes, groups, emu.info.max_primitives));
++            if total <= cap {
++                let fused = fused_for(total);
++                let slot = bufs.next_slot();
++                list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
++                    slot_index: slot.index,
++                    direct_groups: total,
++                    direct_base: 0,
++                    args_base: 0,
++                    args_resource: None,
++                    args_off: 0,
++                    cap,
++                    max_primitives: emu.info.max_primitives,
++                    group_bytes: emu.info.group_bytes(),
++                    cs_pso: fused.map_or(&emu.cs_pso, |f| &f.cs_pso).clone(),
++                    pruned_outputs: emu.pruned_outputs,
++                    cs_root: fused.map_or(&emu.cs_root, |f| &f.cs_root).clone(),
++                    cs_uav_param: emu.cs_uav_param,
++                    cs_base_param: emu.cs_base_param,
++                    cs_map_param: emu.cs_map_param,
++                    cs_binding,
++                    gfx_pso: p.pso.clone(),
++                    indexed_pso: emu.indexed_pso.clone(),
++                    max_vertices: emu.info.max_vertices,
++                    indexed_guard: emu.indexed_guard,
++                    fused_index_param: fused.map(|f| f.cs_ib_param),
++                    gfx_root: p.root.clone(),
++                    gfx_srv_param: emu.gfx_srv_param,
++                    gfx_bindings,
++                    pre_om: Vec::new(),
++                    dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
++                    profile_label: crate::mesh_emu::pipeline_profile_enabled().then(|| p.name.clone()),
++                });
++            } else {
++                let mut base = 0u32;
++                while base < total {
++                    let count = (total - base).min(cap);
++                    let fused = fused_for(count);
++                    let slot = bufs.next_slot();
++                    list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
++                        slot_index: slot.index,
++                        direct_groups: count,
++                        direct_base: base,
++                        args_base: 0,
++                        args_resource: None,
++                        args_off: 0,
++                        cap,
++                        max_primitives: emu.info.max_primitives,
++                        group_bytes: emu.info.group_bytes(),
++                        cs_pso: fused.map_or(&emu.cs_pso, |f| &f.cs_pso).clone(),
++                        pruned_outputs: emu.pruned_outputs,
++                        cs_root: fused.map_or(&emu.cs_root, |f| &f.cs_root).clone(),
++                        cs_uav_param: emu.cs_uav_param,
++                        cs_base_param: emu.cs_base_param,
++                        cs_map_param: emu.cs_map_param,
++                        cs_binding: cs_binding.clone(),
++                        gfx_pso: p.pso.clone(),
++                        indexed_pso: emu.indexed_pso.clone(),
++                        max_vertices: emu.info.max_vertices,
++                        indexed_guard: emu.indexed_guard,
++                        fused_index_param: fused.map(|f| f.cs_ib_param),
++                        gfx_root: p.root.clone(),
++                        gfx_srv_param: emu.gfx_srv_param,
++                        gfx_bindings: gfx_bindings.clone(),
++                        pre_om: Vec::new(),
++                        dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
++                        profile_label: crate::mesh_emu::pipeline_profile_enabled().then(|| p.name.clone()),
++                    });
++                    base += count;
++                }
++            }
++            if batching {
++                crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
++            } else {
++                crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
++            }
++            crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
++            crate::mesh_emu::STAT_DIRECT_VERTS
++                .fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
++            inc_drawn();
++            return true;
++        }
++
++        // Immediate fallback (e.g. UAV-writing mesh/pixel shaders or batching disabled).
++        crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
++        crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
++        crate::mesh_emu::STAT_DIRECT_VERTS
++            .fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
++        list.flush_mesh_emu();
++        self.sync_mesh_emu_flush(list);
++        let l = &list.list;
++        let mut base = 0u32;
++        while base < total {
++            let count = (total - base).min(cap);
++            let slot = bufs.next_slot();
++            if !self.bind_inner(
++                list,
++                p,
++                &emu.cs_pso,
++                &emu.cs_root,
++                std::slice::from_ref(&emu.cs_stage),
++                false,
++                true,
++            ) {
++                return false;
++            }
++            let out_before = list.mesh_emu_take_output(slot.index);
++            crate::mesh_emu::transition(
++                l,
++                &slot.output,
++                out_before,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            );
++            if emu.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
++            // SAFETY: an open list with `emu.cs_root` bound and live buffers.
++            unsafe {
++                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
++                if let Some(base_param) = emu.cs_base_param {
++                    l.SetComputeRoot32BitConstant(base_param, base, 0);
++                }
++                if let Some(map_param) = emu.cs_map_param {
++                    l.SetComputeRootShaderResourceView(map_param, bufs.dummy_srv_va);
++                }
++                crate::mesh_emu::note_dred(list, || format!(
++                    "mesh_emu cs immediate direct slot={} out={:#x} groups={} base={} {}",
++                    slot.index, slot.output_va, count, base, p.name
++                ));
++                l.Dispatch(count, 1, 1);
++            }
++            crate::mesh_emu::transition(
++                l,
++                &slot.output,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++            );
++            if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
++                return false;
++            }
++            // SAFETY: an open list with `p.pso` bound and valid vertex count.
++            unsafe {
++                crate::mesh_emu::note_dred(list, || format!(
++                    "mesh_emu draw immediate direct slot={} out={:#x} groups={} vertices={} {}",
++                    slot.index, slot.output_va, count, count * emu.info.max_primitives * 3, p.name
++                ));
++                if !crate::mesh_emu::skip_draw() {
++                    l.DrawInstanced(count * emu.info.max_primitives * 3, 1, 0, 0);
++                }
++            }
++            base += count;
++        }
++        if self.topology_set && self.topology != 4 {
++            let t = self.topology;
++            self.topology_set = false;
++            self.set_topology(list, t);
++        }
++        inc_drawn();
++        true
++    }
++
++    fn dispatch_mesh_fast(
++        &mut self,
++        list: &HostList,
++        p: &HostPipeline,
++        emu: &crate::pipeline::host::EmulatedMeshPipeline,
++        fast: &crate::pipeline::host::FastMeshPipeline,
++        bufs: &crate::mesh_emu::Buffers,
++        total: u32,
++        cap: u32,
++    ) -> bool {
++        list.flush_mesh_emu();
++        self.sync_mesh_emu_flush(list);
++        let l = &list.list;
++        let mut base = 0;
++        while base < total {
++            let count = (total - base).min(cap);
++            let slot = bufs.next_slot();
++            if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
++                return false;
++            }
++            let out_before = list.mesh_emu_take_output(slot.index);
++            let ib_before = list.mesh_emu_take_compact(slot.index);
++            crate::mesh_emu::transitions(l, &[
++                (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++            ]);
++            unsafe {
++                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
++                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
++                if let Some(param) = emu.cs_base_param {
++                    l.SetComputeRoot32BitConstant(param, base, 0);
++                }
++                if let Some(param) = emu.cs_map_param {
++                    l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
++                }
++                crate::cardzones::own(list, "mesh fast direct compute");
++                l.Dispatch(count, 1, 1);
++            }
++            crate::mesh_emu::transitions(l, &[
++                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
++            ]);
++            if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
++                return false;
++            }
++            self.targets_used(list);
++            let vertices = count * emu.info.max_primitives * 3;
++            unsafe {
++                self.sent.set(list, false, fast.gfx_srv_param, Arg::Srv, slot.output_va);
++                l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, base, 0);
++                l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
++                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++                if !crate::mesh_emu::skip_draw() {
++                    crate::cardzones::own(list, "mesh fast direct raster");
++                    if fast.indexed {
++                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
++                            BufferLocation: slot.compact_va,
++                            SizeInBytes: vertices * 4,
++                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
++                        }));
++                        self.input_index = None;
++                        l.DrawIndexedInstanced(vertices, 1, 0, 0, 0);
++                    } else {
++                        l.DrawInstanced(vertices, 1, 0, 0);
++                    }
++                }
++            }
++            base += count;
++        }
++        if self.topology_set && self.topology != 4 {
++            let t = self.topology;
++            self.topology_set = false;
++            self.set_topology(list, t);
++        }
++        crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
++        crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
++        crate::benchmark::fast_draw();
++        crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
++        crate::mesh_emu::STAT_DIRECT_VERTS.fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
++        if !fast.used.swap(true, Ordering::Relaxed) {
++            tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast direct executed");
++        }
++        inc_drawn();
++        true
++    }
++
++    fn execute_indirect_mesh_fast(
++        &mut self,
++        list: &HostList,
++        p: &HostPipeline,
++        emu: &crate::pipeline::host::EmulatedMeshPipeline,
++        fast: &crate::pipeline::host::FastMeshPipeline,
++        bufs: &crate::mesh_emu::Buffers,
++        args_base: u64,
++        args_off: u32,
++        cap: u32,
++        safe_max: u32,
++        stride: u32,
++        count_base: u64,
++        count_off: u32,
++        has_count: u32,
++    ) -> bool {
++        let single = safe_max == 1 && has_count == 0;
++        list.flush_mesh_emu();
++        self.sync_mesh_emu_flush(list);
++        let slot = bufs.next_slot();
++        let l = &list.list;
++        crate::mesh_emu::uav_barrier_all(l);
++        let ind_before = list.mesh_emu_take_indirect(slot.index);
++        let out_before = list.mesh_emu_take_output(slot.index);
++        let ib_before = list.mesh_emu_take_compact(slot.index);
++        crate::mesh_emu::transitions(l, &[
++            (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++            (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++            (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++        ]);
++        let (base, map) = if single {
++            (0, bufs.dummy_srv_va)
++        } else {
++            let map_before = list.mesh_emu_take_slot_map(slot.index);
++            crate::mesh_emu::transition(l, &slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++            (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
++        };
++        unsafe {
++            if single {
++                let prep = [cap, emu.info.max_primitives, args_off, 0];
++                l.SetComputeRootSignature(&bufs.prep_fast_root);
++                l.SetPipelineState(&bufs.prep_fast_pso);
++                l.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
++                l.SetComputeRootShaderResourceView(1, args_base);
++                l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
++            } else {
++                let prep = [safe_max, stride, cap, emu.info.max_primitives, args_off, count_off, has_count, 0];
++                l.SetComputeRootSignature(&bufs.prep_root);
++                l.SetPipelineState(&bufs.prep_pso);
++                l.SetComputeRoot32BitConstants(0, 8, prep.as_ptr().cast(), 0);
++                l.SetComputeRootShaderResourceView(1, args_base);
++                l.SetComputeRootShaderResourceView(2, count_base);
++                l.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
++                l.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
++            }
++            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect prep slot={} single={} {}", slot.index, single, p.name));
++            crate::cardzones::own(list, "mesh fast indirect prepare");
++            l.Dispatch(1, 1, 1);
++        }
++        if !single {
++            crate::mesh_emu::transition(l, &slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++        }
++        self.host_roots[1] = 0;
++        self.host_pipeline = 0;
++        crate::mesh_emu::transition(l, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
++        if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
++            crate::mesh_emu::transitions(l, &[
++                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
++            ]);
++            return false;
++        }
++        unsafe {
++            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
++            l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
++            if let Some(param) = emu.cs_base_param {
++                l.SetComputeRoot32BitConstant(param, base, 0);
++            }
++            if let Some(param) = emu.cs_map_param {
++                l.SetComputeRootShaderResourceView(param, map);
++            }
++            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect compute slot={} {}", slot.index, p.name));
++            crate::cardzones::own(list, "mesh fast indirect compute");
++            l.ExecuteIndirect(&bufs.dispatch_sig, 1, &slot.indirect, 0, None, 0);
++        }
++        crate::mesh_emu::transitions(l, &[
++            (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++            (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
++        ]);
++        if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
++            return false;
++        }
++        self.targets_used(list);
++        unsafe {
++            self.sent.set(list, false, fast.gfx_srv_param, Arg::Srv, slot.output_va);
++            l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, base, 0);
++            l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, map);
++            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            if !crate::mesh_emu::skip_draw() {
++                crate::mesh_emu::note_dred(list, || format!("mesh fast indirect raster slot={} {}", slot.index, p.name));
++                crate::cardzones::own(list, "mesh fast indirect raster");
++                if fast.indexed {
++                    l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
++                        BufferLocation: slot.compact_va,
++                        SizeInBytes: cap * emu.info.max_primitives * 12,
++                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
++                    }));
++                    self.input_index = None;
++                    l.ExecuteIndirect(&bufs.draw_indexed_sig, 1, &slot.indirect, crate::mesh_emu::INDIRECT_DRAW_OFFSET, None, 0);
++                } else {
++                    l.ExecuteIndirect(&bufs.draw_sig, 1, &slot.indirect, crate::mesh_emu::INDIRECT_DRAW_OFFSET, None, 0);
++                }
++            }
++        }
++        if self.topology_set && self.topology != 4 {
++            let t = self.topology;
++            self.topology_set = false;
++            self.set_topology(list, t);
++        }
++        crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
++        crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
++        crate::benchmark::fast_draw();
++        if !fast.used.swap(true, Ordering::Relaxed) {
++            tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast indirect executed");
++        }
++        inc_drawn();
++        true
++    }
++
++    /// Runs an indirect `DispatchMesh` through `PREP_FAST`/`PREP` CS ->
++    /// indirect compute dispatch -> indirect `DrawInstanced`, using 3-phase
++    /// 32-draw batching for `single_fast` read-only draws.
++    #[allow(clippy::too_many_arguments)]
++    fn execute_indirect_mesh_emulated(
++        &mut self,
++        list: &HostList,
++        p: &HostPipeline,
++        stride: u32,
++        max: u32,
++        args: &std::sync::Arc<crate::shadow::Shadow>,
++        arguments: u64,
++        counter: Option<(std::sync::Arc<crate::shadow::Shadow>, u64)>,
++    ) -> bool {
++        let Some(emu) = p.mesh_emu.as_ref() else {
++            return false;
++        };
++        let Some(bufs) = crate::mesh_emu::buffers() else {
++            return false;
++        };
++        if max == 0 {
++            return true;
++        }
++        if stride < 4 || stride % 4 != 0 || arguments % 4 != 0
++            || args.offset_in(arguments).is_none()
++            || counter.as_ref().is_some_and(|(c, address)| {
++                address % 4 != 0 || c.offset_in(*address).is_none() || c.left(*address) < 4
++            })
++        {
++            return false;
++        }
++        let cap = bufs.group_cap(emu.info.group_bytes());
++        if cap == 0 {
++            return false;
++        }
++        self.sync_mesh_emu_flush(list);
++        let args_gpu = args.gpu(arguments);
++        let args_base = args_gpu & !15;
++        let args_off = (args_gpu - args_base) as u32;
++        let safe_max = crate::mesh_emu::safe_indirect_count(args.left(arguments), stride, max, args_off);
++        if safe_max == 0 {
++            return true;
++        }
++        let len = u64::from(stride) * u64::from(safe_max - 1) + 4;
++        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
++        list.keep(&args.buffer);
++
++        let single_fast = safe_max == 1 && counter.is_none();
++        let (count_base, count_off, has_count) = if let Some((c, c_addr)) = &counter {
++            c.refresh(list, *c_addr, 4, Ask::sized(Who::Indirect, 4));
++            list.keep(&c.buffer);
++            let c_gpu = c.gpu(*c_addr);
++            let c_base = c_gpu & !15;
++            (c_base, (c_gpu - c_base) as u32, 1u32)
++        } else {
++            (args_base, 0u32, 0u32)
++        };
++        if let Some(fast) = emu.fast.as_ref()
++            && emu.fast_indirect_safe
++            && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
++            && let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info))
++        {
++            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
++        }
++        let batching = crate::mesh_emu::batch_enabled();
++        let can_batch = single_fast
++            && crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
++            && emu.batch_safe;
++
++        if can_batch {
++            self.ensure_mesh_emu_heaps(list);
++            let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage) else {
++                return false;
++            };
++            let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
++            for stage in &p.stages {
++                let Some(resolved) = self.resolve_stage_for_batch(list, stage) else {
++                    return false;
++                };
++                gfx_bindings.push(resolved);
++            }
++            self.targets_used(list);
++            let kept_key = (list.id(), self.pipeline);
++            if self.mesh_emu_kept != kept_key {
++                self.mesh_emu_kept = kept_key;
++                list.used_pipeline(&p.name);
++                list.keep(&emu.cs_pso);
++                list.keep(&emu.cs_root);
++                list.keep(&p.pso);
++                list.keep(&p.root);
++                if let Some(indexed_pso) = &emu.indexed_pso {
++                    list.keep(indexed_pso);
++                }
++                if let Some(fused) = &emu.fused_direct {
++                    list.keep(&fused.cs_pso);
++                    list.keep(&fused.cs_root);
++                }
++            }
++            let slot = bufs.next_slot();
++            list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
++                slot_index: slot.index,
++                direct_groups: 0,
++                direct_base: 0,
++                args_base,
++                args_resource: crate::mesh_emu::scoped_barriers_enabled().then(|| args.buffer.clone()),
++                args_off,
++                cap,
++                max_primitives: emu.info.max_primitives,
++                group_bytes: emu.info.group_bytes(),
++                cs_pso: emu.cs_pso.clone(),
++                pruned_outputs: emu.pruned_outputs,
++                cs_root: emu.cs_root.clone(),
++                cs_uav_param: emu.cs_uav_param,
++                cs_base_param: emu.cs_base_param,
++                cs_map_param: emu.cs_map_param,
++                cs_binding,
++                gfx_pso: p.pso.clone(),
++                indexed_pso: emu.indexed_pso.clone(),
++                max_vertices: emu.info.max_vertices,
++                indexed_guard: emu.indexed_guard,
++                fused_index_param: None,
++                gfx_root: p.root.clone(),
++                gfx_srv_param: emu.gfx_srv_param,
++                gfx_bindings,
++                pre_om: Vec::new(),
++                dred_label: HostList::close_trace_enabled().then(|| p.name.clone()),
++                profile_label: crate::mesh_emu::pipeline_profile_enabled().then(|| p.name.clone()),
++            });
++            if batching {
++                crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
++            } else {
++                crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
++            }
++            inc_drawn();
++            return true;
++        }
++
++        // Immediate fallback for multi-command / counted / UAV-writing indirect draws.
++        crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
++        list.flush_mesh_emu();
++        self.sync_mesh_emu_flush(list);
++
++
++        let slot = bufs.next_slot();
++        let l = &list.list;
++        crate::mesh_emu::uav_barrier_all(l);
++        let ind_before = list.mesh_emu_take_indirect(slot.index);
++        let out_before = list.mesh_emu_take_output(slot.index);
++        if single_fast {
++            crate::mesh_emu::transitions(
++                l,
++                &[
++                    (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                    (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                ],
++            );
++            let fast_consts: [u32; 4] = [cap, emu.info.max_primitives, args_off, 0];
++            // SAFETY: an open list with live fast prep root signature, PSO and buffers.
++            unsafe {
++                l.SetComputeRootSignature(&bufs.prep_fast_root);
++                l.SetPipelineState(&bufs.prep_fast_pso);
++                l.SetComputeRoot32BitConstants(0, 4, fast_consts.as_ptr().cast(), 0);
++                l.SetComputeRootShaderResourceView(1, args_base);
++                l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
++                crate::mesh_emu::note_dred(list, || format!(
++                    "mesh_emu prep immediate slot={} args={:#x}+{} cap={} {}",
++                    slot.index, args_base, args_off, cap, p.name
++                ));
++                l.Dispatch(1, 1, 1);
++            }
++            crate::mesh_emu::transition(
++                l,
++                &slot.indirect,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++            );
++        } else {
++            let map_before = list.mesh_emu_take_slot_map(slot.index);
++            crate::mesh_emu::transitions(
++                l,
++                &[
++                    (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                    (&slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                    (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                ],
++            );
++            let prep_consts: [u32; 8] = [
++                safe_max,
++                stride,
++                cap,
++                emu.info.max_primitives,
++                args_off,
++                count_off,
++                has_count,
++                0,
++            ];
++            // SAFETY: an open list with live prep root signature, PSO and buffers.
++            unsafe {
++                l.SetComputeRootSignature(&bufs.prep_root);
++                l.SetPipelineState(&bufs.prep_pso);
++                l.SetComputeRoot32BitConstants(0, 8, prep_consts.as_ptr().cast(), 0);
++                l.SetComputeRootShaderResourceView(1, args_base);
++                l.SetComputeRootShaderResourceView(2, count_base);
++                l.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
++                l.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
++                crate::mesh_emu::note_dred(list, || format!(
++                    "mesh_emu prep immediate slot={} args={:#x}+{} cap={} {}",
++                    slot.index, args_base, args_off, cap, p.name
++                ));
++                l.Dispatch(1, 1, 1);
++            }
++            crate::mesh_emu::transitions(
++                l,
++                &[
++                    (&slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
++                    (&slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++                ],
++            );
++        }
++        self.host_roots[1] = 0;
++        self.host_pipeline = 0;
++
++        if !self.bind_inner(
++            list,
++            p,
++            &emu.cs_pso,
++            &emu.cs_root,
++            std::slice::from_ref(&emu.cs_stage),
++            false,
++            true,
++        ) {
++            crate::mesh_emu::transition(
++                l,
++                &slot.output,
++                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++            );
++            return false;
++        }
++        if emu.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
++        // SAFETY: an open list with `emu.cs_root` bound and live indirect buffers.
++        unsafe {
++            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
++            if let Some(base_param) = emu.cs_base_param {
++                let base_val = if single_fast {
++                    0
++                } else {
++                    larp_shader::emit::INDIRECT_SLOT_MAP_FLAG
++                };
++                l.SetComputeRoot32BitConstant(base_param, base_val, 0);
++            }
++            if let Some(map_param) = emu.cs_map_param {
++                let map_va = if single_fast {
++                    bufs.dummy_srv_va
++                } else {
++                    slot.slot_map_va
++                };
++                l.SetComputeRootShaderResourceView(map_param, map_va);
++            }
++            crate::mesh_emu::note_dred(list, || format!(
++                "mesh_emu cs immediate slot={} out={:#x} ind={:#x} cap={} {}",
++                slot.index, slot.output_va, slot.indirect_va, cap, p.name
++            ));
++            l.ExecuteIndirect(
++                &bufs.dispatch_sig,
++                1,
++                &slot.indirect,
++                crate::mesh_emu::INDIRECT_DISPATCH_OFFSET,
++                None,
++                0,
++            );
++        }
++
++        crate::mesh_emu::transition(
++            l,
++            &slot.output,
++            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++        );
++
++        if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
++            return false;
++        }
++        // SAFETY: an open list with `p.pso` bound and live indirect draw args.
++        unsafe {
++            crate::mesh_emu::note_dred(list, || format!(
++                "mesh_emu draw immediate indirect slot={} out={:#x} ind={:#x} cap={} max_prims={} stride={} {}",
++                slot.index, slot.output_va, slot.indirect_va, cap, emu.info.max_primitives, emu.info.group_bytes(), p.name
++            ));
++            if !crate::mesh_emu::skip_draw() {
++                l.ExecuteIndirect(
++                    &bufs.draw_sig,
++                    1,
++                    &slot.indirect,
++                    crate::mesh_emu::INDIRECT_DRAW_OFFSET,
++                    None,
++                    0,
++                );
++            }
++        }
++
++        if self.topology_set && self.topology != 4 {
++            let t = self.topology;
++            self.topology_set = false;
++            self.set_topology(list, t);
++        }
++        inc_drawn();
++        true
++    }
++
++    fn roots_ref(&self, compute: bool) -> &Vec<Root> {
++        if compute {
++            &self.compute
++        } else {
++            &self.graphics
++        }
+     }
+ 
+     fn probe_view_words(
+@@ -6088,9 +7125,6 @@ impl State {
+             if crate::descriptor::host::is_texture_view(&view) {
+                 crate::texlevels::bind(std::ptr::from_ref(list) as usize, handle);
+             }
+-        });
+-        if policy == Policy::KeepAll {
+-            return false;
+         }
+     }
+ 
+@@ -6100,26 +7134,13 @@ impl State {
+     fn past_host(&self, u: &UsedResource, compute: bool) -> bool {
+         let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
+             return false;
+-        }
+-        let Some(vp) = self.viewports.first() else {
++        };
++        let end = table + u64::from(u.table_offset_dwords) * 4;
++        let Some(heap) = self.heap_of(table) else {
+             return false;
+         };
+-        if !(vp.Width > 0.0 && vp.Width == vp.Height) {
++        let (Some(host), Some(index)) = (heap.host(), heap.index(end)) else {
+             return false;
+-        }
+-        let (tex_w, tex_h, first_slice) = self.depth_shadow_meta;
+-        let cascade_idx = if first_slice > 0 {
+-            first_slice
+-        } else if tex_w > 0
+-            && tex_h > 0
+-            && (tex_w as f32 > vp.Width + 0.5 || tex_h as f32 > vp.Height + 0.5)
+-        {
+-            let cols = ((tex_w as f32 / vp.Width).round() as u32).max(1);
+-            let col = (vp.TopLeftX / vp.Width).round().max(0.0) as u32;
+-            let row = (vp.TopLeftY / vp.Height).round().max(0.0) as u32;
+-            row.saturating_mul(cols).saturating_add(col)
+-        } else {
+-            0
+         };
+         index >= host.count()
+     }
+@@ -8054,6 +9075,19 @@ impl State {
+             },
+             None => None,
+         };
++        if kind == MESH && p.mesh_emu.is_some() {
++            let p = self.quad_pipeline(p);
++            if p.mesh_emu.is_some() {
++                if self.is_shadow_mesh_pass() {
++                    crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
++                    return true;
++                }
++                list.note_gpu_work();
++                list.bump_indirect_epoch();
++                return self.execute_indirect_mesh_emulated(list, p, stride, records, &args, arguments, counter);
++            }
++        }
++        list.flush_mesh_emu();
+         let offset = args.offset(arguments);
+         // A dispatch by a program that takes the number of its first group,
+         // which may have more groups than the host runs in one dimension:
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index d34d784..8350985 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -831,6 +831,7 @@ pub(crate) struct HostPipeline {
+     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
+     pub(crate) group_base: Option<(u32, u32)>,
++    pub(crate) mesh_emu: Option<EmulatedMeshPipeline>,
+ }
+ 
+ /// Logs a pipeline that gets no host pipeline, once per reason.
+@@ -948,14 +949,14 @@ impl HostPipeline {
+         // writing packed vertices/primitives to `u0, space 3`) and a plain graphics
+         // pipeline (generated unpack VS_6_6 reading `t0, space 3` + optional title PS).
+         if let Some(ms_shader) = mesh
+-            && let Some(ms_translated) = translation(ms_shader, false)
++            && let Some(ms_translated) = translation(ms_shader, false, fallback)
+             && let Some(emu_meta) = ms_translated.host.mesh_emu.clone()
+         {
+             let Some(g) = g else {
+                 return refuse("graphics state not kept (emulated mesh)", shaders);
+             };
+             let sample_mask = if quad { u32::MAX } else { g.sample_mask };
+-            let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
++            let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe().to_owned() };
+ 
+             // Helper to append one stage's root parameters and static samplers.
+             let push_stage = |shader: &Arc<Shader>,
+@@ -965,7 +966,7 @@ impl HostPipeline {
+                               ranges: &mut Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
+                               samplers: &mut Vec<D3D12_STATIC_SAMPLER_DESC>|
+              -> Option<Stage> {
+-                let translated = translation(shader, stage_quad)?;
++                let translated = translation(shader, stage_quad, fallback)?;
+                 let t = &translated.host;
+                 let mut stage = Stage {
+                     shader: shader.clone(),
+@@ -977,6 +978,7 @@ impl HostPipeline {
+                         && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                     heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                     quad: stage_quad,
++                    fallback: fallback && !stage_quad && shader.translated().is_some_and(|t| t.replaced),
+                     plan: Plan::of(translated),
+                 };
+                 let dwords = t.user_data_dwords();
+@@ -1130,7 +1132,7 @@ impl HostPipeline {
+                     return None;
+                 }
+             };
+-            let ps_translated = stages.get(1).and_then(|&(s, _, sq)| translation(s, sq));
++            let ps_translated = stages.get(1).and_then(|&(s, _, sq)| translation(s, sq, fallback));
+             let ps_dxil = ps_translated.map(|t| t.host.dxil.as_slice());
+             let create_cs = |dxil: &[u8]| {
+                 let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+@@ -1523,18 +1525,22 @@ impl HostPipeline {
+             return Some(HostPipeline {
+                 compute: false,
+                 mesh: true,
++                pso_unk: gfx_pso.cast::<windows::core::IUnknown>().ok(),
++                root_unk: gfx_root.cast::<windows::core::IUnknown>().ok(),
+                 pso: gfx_pso,
+                 root: gfx_root,
+                 stages: gfx_bound,
+-                name: format!("{shaders:?}"),
++                name: format!("{shaders:?}").into(),
+                 slots: 0,
+-                inputs: Vec::new(),
+-                rects: false,
++                inputs: Arc::from([]),
++                input_ranges: [(0, 0); 32],
++                rects: RectMode::None,
+                 state,
+                 samples: g.samples.Count.max(1),
+                 sample_mask: g.sample_mask,
+                 quad_stage: quad_stage.is_some(),
+                 card_name: std::sync::OnceLock::new(),
++                group_base: None,
+                 mesh_emu: Some(EmulatedMeshPipeline {
+                     pruned_outputs,
+                     batch_safe,
+@@ -1858,6 +1864,7 @@ impl HostPipeline {
+                 quad_stage: false,
+                 card_name: std::sync::OnceLock::new(),
+                 group_base,
++                mesh_emu: None,
+             });
+         }
+         let Some(g) = g else {
+@@ -1939,6 +1946,7 @@ impl HostPipeline {
+                 quad_stage: quad_stage.is_some(),
+                 card_name: std::sync::OnceLock::new(),
+                 group_base: None,
++                mesh_emu: None,
+             });
+         }
+ 
+@@ -1959,7 +1967,7 @@ impl HostPipeline {
+             tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) rectangle expansion active");
+         }
+         let mut bary_gs = None;
+-        if let Some(ps) = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad))
++        if let Some(ps) = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, fallback))
+             && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
+         {
+             if rect_gs.is_some() || !(g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || g.topology.0 == QUADS) {
+@@ -2120,6 +2128,7 @@ impl HostPipeline {
+             quad_stage: quad_stage.is_some(),
+             card_name: std::sync::OnceLock::new(),
+             group_base: None,
++            mesh_emu: None,
+             state: {
+                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
 diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
 index 9b8e67b..719bb8c 100644
 --- a/crates/larp-shader/src/emit/mod.rs
