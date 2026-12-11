@@ -7,7 +7,7 @@ Credit: [itszzshotz](https://github.com/itszzshotz), who provided six patch sets
 | Control-flow facts and dead PHI incoming edges (patch 05) | Adapted to our optimizer. Explicit `LARP_SHADER_OPT=255` only; default 127 unchanged, separate shader/pipeline cache keys. Added edge and deterministic translation tests, and bounded the reachability cache. |
 | Batch direct/indirect mesh dispatches | Already present in our implementation. |
 | Index-only CS and recomputed VS | Existing opt-in fast mesh path; not enabled by default. |
-| Independent compute-side descriptor caches | Promising, but the descriptor ownership and command-list model differ; needs a dedicated lifetime-safe port and benchmarks. |
+| Independent compute-side descriptor caches | Our compute and graphics halves run on the same host list; separate copies of a standing descriptor table would defeat the existing reuse. The first safe adaptation caches the null-only scratch list by host-list ID and heap, clearing it when dynamic slots are released or the title list is reset. The populated-table caching layout remains unchanged. |
 | Barycentric interpolation | Exact emulation already exists as an opt-in; the contributor's geometry-shader and corner-output approach is useful for comparison, not a verified fix for all GPUs. |
 | Hot-path diagnostics | Adopt useful low-risk guards independently rather than replacing the complete host path. |
 | Ray-query clean miss | Already supported; retain the optional non-RT lighting approximation rather than changing all users' lighting. |
@@ -22,3 +22,7 @@ The contributor's GTX 1080 Ti Series S comparison shows the phone UI functioning
 - Capture defaults first, then change only `LARP_EMULATE_BARYCENTRICS=1` on a separate run, verifying cache rebuild and startup logs. This tests interpolation independently of global exposure.
 - Only after that, compare non-RT lighting settings against a matched native-DXR capture on a capable GPU. Record phone luminance and text/icon contrast separately from the surrounding scene; do not globally increase exposure to hide a phone-specific error.
 - The optimizer experiment is independent of these visual comparisons.
+
+## Follow-up development
+
+The non-RT slow room mean now drops stale light and invalidates old directional probes after a validated camera displacement of at least 15 metres or a non-consecutive frame, preserving continuous-frame smoothing. This targets a possible cause of lighting transients, not the phone shader itself. The production WARP fixture checks continuous smoothing, a camera cut, and a skipped frame. The FSR/DittoSR temporal history resets after skipped or reversed known frame tokens, and the mip budget refreshes after 50 ms without a new frame (GPU retirement rules are unchanged). All are changes to development defaults; physical-GPU comparisons remain necessary.

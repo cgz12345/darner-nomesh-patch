@@ -1598,8 +1598,8 @@ struct Store {
     /// Bytes dropped that the system may count still: submissions started
     /// and the frame at the drop, the bytes.
     going: VecDeque<(u64, u64, u64)>,
-    /// The frame of the last look at the card's memory ([`Store::trim`]).
-    looked: Option<u64>,
+    /// The frame and monotonic time of the last look at the card's memory ([`Store::trim`]).
+    looked: Option<(u64, u64)>,
     /// The kept-side ceiling at that look (zero without a budget).
     limit: u64,
 }
@@ -1680,20 +1680,21 @@ impl Store {
     /// textures' heaps have the free space the card's budget asks for
     /// (module comment, "The limit"; the bytes dropped whose textures may
     /// not have gone yet count as free). With no budget reported, nothing
-    /// is kept. The card is queried once a frame. The ceiling is enforced
+    /// is kept. The card is queried once a frame or every 50 ms when the frame is stalled. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
     fn trim(&mut self) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
-        if self.looked == Some(frame) {
+        let now = crate::host::now_ms();
+        if !trim_due(self.looked, frame, now) {
             self.trim_to_limit(frame);
             return;
         }
-        self.looked = Some(frame);
+        self.looked = Some((frame, now));
         let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        self.going.retain(|&(started, at, _)| finished < started || frame.saturating_sub(at) < GOING_FRAMES);
         let Some(f) = crate::cardmem::figures() else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
@@ -1739,6 +1740,18 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+fn trim_due(last: Option<(u64, u64)>, frame: u64, now: u64) -> bool {
+    last.is_none_or(|(old_frame, old_ms)| frame != old_frame || now.saturating_sub(old_ms) >= 50)
+}
+
+#[test]
+fn mip_trim_refreshes_while_frames_are_stalled() {
+    assert!(trim_due(None, 1, 100));
+    assert!(!trim_due(Some((1, 100)), 1, 149));
+    assert!(trim_due(Some((1, 100)), 1, 150));
+    assert!(trim_due(Some((1, 100)), 2, 101));
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling,

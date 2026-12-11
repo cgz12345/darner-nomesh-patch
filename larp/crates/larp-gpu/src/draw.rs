@@ -511,6 +511,7 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    null_list: Option<(u64, usize, u32)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -887,6 +888,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.null_list = None;
         self.tables_gone = true;
     }
 }
@@ -2627,6 +2629,7 @@ impl State {
             lent,
             singles,
             list_views,
+            null_list,
             tables_gone,
             upload_blocks,
             part,
@@ -2700,6 +2703,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        *null_list = None;
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -7017,10 +7021,14 @@ impl State {
             }
         }
         // A stage that reads no view table here still reads its view.
-        let lone = starts.is_empty();
-        if lone {
-            words.push(host.title_null());
-            starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
+        if starts.is_empty() {
+            if let Some(view) = self.null_list_view(list.id(), heap_key) {
+                return Some(host.gpu_handle(view));
+            }
+            let (chunk, _) = self.put(list, heap_key, host, &[host.title_null()])?;
+            let view = *self.list_views.get(&(heap_key, chunk))?;
+            self.null_list = Some((list.id(), heap_key, view));
+            return Some(host.gpu_handle(view));
         }
         // The stage's own lists, together.
         if !words.is_empty() {
@@ -7085,9 +7093,7 @@ impl State {
                 return None;
             }
         };
-        if !lone {
-            made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
-        }
+        made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         Some(host.gpu_handle(view))
     }
 
@@ -7487,6 +7493,10 @@ impl State {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
         }
+    }
+
+    fn null_list_view(&self, list: u64, heap: usize) -> Option<u32> {
+        self.null_list.filter(|&(id, key, _)| id == list && key == heap).map(|(_, _, view)| view)
     }
 
     /// The list at `at` (a root slot's of graphics or of compute, or a
@@ -9548,6 +9558,18 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn null_descriptor_list_reuse_is_scoped_to_host_list_and_heap() {
+        let mut state = State::default();
+        state.null_list = Some((3, 8, 42));
+        assert_eq!(state.null_list_view(3, 8), Some(42));
+        assert_eq!(state.null_list_view(4, 8), None);
+        assert_eq!(state.null_list_view(3, 9), None);
+        state.tables_done();
+        assert_eq!(state.null_list_view(3, 8), None);
+    }
+
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).

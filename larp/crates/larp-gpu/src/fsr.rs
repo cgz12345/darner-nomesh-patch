@@ -462,12 +462,13 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             d.pre_exposure = valid_pre_exposure(d.pre_exposure);
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             let mut history = runtime.history.lock().unwrap_or_else(|e| e.into_inner());
-            temporal_reset = history.reset(title.render, title.upscale, temporal_reset);
+            let frame = crate::frame::current();
+            temporal_reset = history.reset(title.render, title.upscale, frame, temporal_reset);
             d.reset = u8::from(temporal_reset);
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
             let dispatched = unsafe { (api.dispatch)(&mut *context, &d.header) };
-            history.record(title.render, title.upscale, dispatched == ffx::OK);
+            history.record(title.render, title.upscale, frame, dispatched == ffx::OK);
             result = Some(dispatched);
         } else {
             SKIPPED.fetch_add(1, Relaxed);

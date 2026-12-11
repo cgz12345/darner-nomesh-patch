@@ -447,6 +447,7 @@ RWStructuredBuffer<float4> points : register(u2);
 #define SNAP_DEPTH (HIST_META + 6)
 #define HIST_DEPTH (SNAP_DEPTH + HX * HY)
 #define TRACE (HIST_DEPTH + HX * HY)
+#define MEAN_META (TRACE + TX * TY)
 
 uint2 probe_grid() {
     return hybrid != 0 ? uint2(TX, TY) : uint2(PX, PY);
@@ -681,8 +682,20 @@ void mean(uint tid : SV_GroupIndex) {
     if (tid == 0) {
         float4 was = cells[CELLS];
         float3 now = sh_mean[0] / CELLS;
+        float4 meta = cells[MEAN_META];
+        uint old_lo = asuint(meta.x), old_hi = asuint(meta.y);
+        bool same = frame_lo == old_lo && frame_hi == old_hi;
+        bool adjacent = old_lo == 0xffffffffu ? frame_lo == 0 && frame_hi == old_hi + 1
+                                            : frame_lo == old_lo + 1 && frame_hi == old_hi;
+        bool cut = camera_valid != 0 && meta.z == 1.0 && !same &&
+            (!adjacent || length(cells[MEAN_META + 1].xyz - camera_at.xyz) >= 15.0);
         float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
-        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+        cells[CELLS] = float4(was.a > 0.0 && !cut ? lerp(was.rgb, now, rate) : now, 1.0);
+        if (cut) points[POINTS_READY] = 0;
+        if (!same || meta.z == 0.0) {
+            cells[MEAN_META] = float4(asfloat(frame_lo), asfloat(frame_hi), float(camera_valid), 0.0);
+            cells[MEAN_META + 1] = camera_at;
+        }
     }
 }
 #endif
@@ -1040,7 +1053,7 @@ const LEAST: usize = 13;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 2) * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 

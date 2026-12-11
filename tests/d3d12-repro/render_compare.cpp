@@ -196,7 +196,7 @@ static int compact_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
 static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     constexpr UINT cx = 64, cy = 36, hx = 320, hy = 180, tx = 80, ty = 45;
     constexpr UINT cs = cx * cy, snap = 2*cs+1+25*cs, hist = snap+6, sd = hist+6,
-                   hd = sd+hx*hy, traced = hd+hx*hy, count = traced+tx*ty, ready = 160*90*3;
+                   hd = sd+hx*hy, traced = hd+hx*hy, count = traced+tx*ty+2, ready = 160*90*3;
     constexpr UINT64 bytes = UINT64(count)*16, pbytes = UINT64(ready+1)*16;
     auto raw = read("ambient_source.hlsl");
     std::string body(raw.begin(), raw.end());
@@ -221,16 +221,20 @@ static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     auto snapshot = compile("SNAPSHOT","snapshot"), link = compile("LINK_HISTORY","link_history");
     auto trace = compile("TRACE_DIFFUSE","trace_diffuse"), place = compile("PLACE","place"), gather = compile("GATHER","gather");
     auto raise = compile("RAISE","raise");
+    auto mean = compile("KEEP","mean");
     auto uav = [](UINT64 n) { auto x = buffer(n); x.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS; return x; };
     auto cells = make(dev,D3D12_HEAP_TYPE_DEFAULT,uav(bytes),D3D12_RESOURCE_STATE_COPY_DEST);
     auto points = make(dev,D3D12_HEAP_TYPE_DEFAULT,uav(pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
-    auto input = make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(bytes+pbytes),D3D12_RESOURCE_STATE_GENERIC_READ);
+    auto input = make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(bytes+pbytes+16),D3D12_RESOURCE_STATE_GENERIC_READ);
     auto output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(2*bytes+pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
+    auto mean_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(4*32),D3D12_RESOURCE_STATE_COPY_DEST);
     void* mapped = nullptr;
     check(input->Map(0,nullptr,&mapped),"ambient input");
     std::memset(mapped,0,size_t(bytes+pbytes));
     auto* initial = static_cast<float*>(mapped);
     for (UINT i=0;i<=cs;++i) { initial[4*i]=.4f; initial[4*i+1]=.3f; initial[4*i+2]=.2f; initial[4*i+3]=1.f; }
+    float bright[4]={4.f,3.f,2.f,1.f};
+    std::memcpy(static_cast<char*>(mapped)+bytes+pbytes,bright,16);
     input->Unmap(0,nullptr);
     D3D12_RESOURCE_DESC texture{};
     texture.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D; texture.Width=64; texture.Height=36;
@@ -319,6 +323,29 @@ static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     dispatch(trace.Get(),10,6); dispatch(link.Get(),1,1);
     transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->CopyBufferRegion(output.Get(),bytes+pbytes,cells.Get(),0,bytes);
+    transition(cells.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyBufferRegion(cells.Get(),UINT64(cs)*16,input.Get(),bytes+pbytes,16);
+    transition(cells.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto mean_sample=[&](UINT slot) {
+        dispatch(mean.Get(),1,1);
+        transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        transition(points.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyBufferRegion(mean_output.Get(),slot*32,cells.Get(),UINT64(cs)*16,16);
+        list->CopyBufferRegion(mean_output.Get(),slot*32+16,points.Get(),UINT64(ready)*16,16);
+        transition(cells.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        transition(points.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    };
+    mean_sample(0);
+    words[15]=14;
+    mean_sample(1);
+    words[15]=15; f(32,20.f);
+    mean_sample(2);
+    dispatch(gather.Get(),5,6);
+    transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyBufferRegion(cells.Get(),UINT64(cs)*16,input.Get(),bytes+pbytes,16);
+    transition(cells.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    words[15]=17;
+    mean_sample(3);
     check(list->Close(),"ambient close");
     ID3D12CommandList* lists[]={list.Get()}; queue->ExecuteCommandLists(1,lists);
     ComPtr<ID3D12Fence> fence; check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"ambient fence");
@@ -346,6 +373,17 @@ static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     for (UINT i=0;i<tx*ty*4;++i)
         if (stale[traced*4+i]!=0.f) throw std::runtime_error("ambient stale trace");
     output->Unmap(0,nullptr);
+    check(mean_output->Map(0,nullptr,&mapped),"ambient mean readback");
+    const auto* means=static_cast<const float*>(mapped);
+    if (std::abs(means[0]-3.964f)>.002f || std::abs(means[8]-3.92836f)>.002f ||
+        means[4]!=1.f || means[12]!=1.f) throw std::runtime_error("ambient mean continuous history");
+    for (UINT slot=2;slot<4;++slot) {
+        const float* v=means+8*slot;
+        if (std::abs(v[0]-.4f)>.001f || std::abs(v[1]-.3f)>.001f ||
+            std::abs(v[2]-.2f)>.001f || v[3]!=1.f || v[4]!=0.f)
+            throw std::runtime_error("ambient mean invalidated after cut or gap");
+    }
+    mean_output->Unmap(0,nullptr);
     check(light_readback->Map(0,nullptr,&mapped),"ambient light readback");
     for (UINT y=0;y<36;++y) for (UINT x=0;x<64;++x) {
         UINT packed_light=0;

@@ -17,3 +17,4 @@ larp-nomesh-preview-regression.patch
 larp-nomesh-shader-source-test.patch
 larp-nomesh-stability-followup.patch
 larp-nomesh-contributor-optimizer.patch
+larp-nomesh-temporal-descriptor-followup.patch

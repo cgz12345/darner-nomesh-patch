@@ -101,15 +101,16 @@ class Visibility(unittest.TestCase):
         snapshot_depth = history+6
         history_depth = snapshot_depth+320*180
         trace = history_depth+320*180
-        count = trace+80*45
-        self.assertEqual(count,181021)
+        count = trace+80*45+2
+        self.assertEqual(count,181023)
         for text in ("RootConstants(num32BitConstants=40, b0)",
                      "const WORDS: usize = 40",
                      "#define HIST_META (SNAP_META + 6)",
                      "#define SNAP_DEPTH (HIST_META + 6)",
                      "#define HIST_DEPTH (SNAP_DEPTH + HX * HY)",
                      "#define TRACE (HIST_DEPTH + HX * HY)",
-                     "2 * 320 * 180 + 80 * 45",
+                     "#define MEAN_META (TRACE + TX * TY)",
+                     "2 * 320 * 180 + 80 * 45 + 2",
                      "run(&pass.gather, 5, 6, 1)",
                      "run(&pass.gather, 10, 12, 1)",
                      "run(&h.trace, 10, 6, 1)",
