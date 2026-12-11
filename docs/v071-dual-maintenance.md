@@ -33,6 +33,8 @@ Compare one variable per run, using identical save data, scripted input, camera,
 
 Start with only one candidate, reset it for the next run. Use LARP_CARD_TIMES=1 and LARP_CARD_MESH_PIPELINES=1 for a separate profiling run, with LARP_BENCH_CSV pointing to a new path. Keep FG cadence and render rate separately; a single cadence guard log is not evidence of permanent interpolation disablement.
 
+- Missing or unsupported mono impulse responses now use the existing dry gain path instead of silence. Vodka preserves asynchronous processing and copies overlapping synchronous input before convolution. Stereo formats are left unchanged pending confirmed input-buffer layout.
+
 ## Validation
 
 Portable extracted Rust regressions passed: LARP 68, Vodka 27; benchmark analyzer 13. Windows-target typecheck (Rust, including diagnostic tests) passed in both trees, with native C/C++ compilation bypassed locally. Native Windows build, WARP checks and final packaging are tracked by the two branch CI workflows; physical NVIDIA/AMD game rendering and soak tests remain required. No benchmark savings claimed.

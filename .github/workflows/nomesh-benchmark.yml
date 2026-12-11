@@ -17,6 +17,7 @@ jobs:
       - working-directory: larp
         run: cargo test --locked --release -p larp-formats bcpack_throughput_compare -- --ignored --nocapture
       - run: python tools/test-nomesh-bench.py
+      - run: python tools/test-dsp-portable.py larp
       - run: python tools/test-nomesh-mvfg.py
       - run: python tools/test-package-dittosr.py
       - run: python tools/test-package-xess.py
