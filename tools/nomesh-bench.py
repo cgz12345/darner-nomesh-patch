@@ -214,7 +214,7 @@ def quality_ok(result, criteria):
 def render_environment(env):
     exact = {"LARP_AMBIENT", "LARP_FRAME_GENERATION", "LARP_UPSCALER", "LARP_RT", "LARP_RT_MISS",
              "LARP_MESH_EMULATION", "LARP_SKIP_SHADOW_MESH", "LARP_SHADER_OPT", "LARP_HOST_FLOAT",
-             "LARP_MESH_FAST", "LARP_MESH_SCOPED_BARRIERS", "LARP_MESH_PRUNE_OUTPUTS",
+             "LARP_MESH_FAST", "LARP_MESH_SCOPED_BARRIERS", "LARP_MESH_PRUNE_OUTPUTS", "LARP_MESH_INDIRECT_SPLIT", "LARP_KEPT_BY_HEAP", "LARP_KEPT_MIPS_MB",
              "LARP_NO_BARYCENTRICS", "LARP_NO_LIVE_QUADS", "LARP_HEAP_FIRST_LANE", "LARP_ONE_QUEUE",
              "LARP_D3D12_DEBUG", "LARP_D3D12_GBV", "LARP_D3D12_DRED"}
     return {key: env[key] for key in sorted(env) if key in exact or key.startswith(("LARP_AMBIENT_", "LARP_MESH_EMU_"))}

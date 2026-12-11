@@ -343,6 +343,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib texture_heap_trim_starts_before_budget_exhaustion
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib texture_heap_tracking_warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib texture_trim_warp_keeps_live_allocations
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:LARP_D3D12_DEBUG = '1'

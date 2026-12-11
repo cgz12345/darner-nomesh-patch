@@ -1713,6 +1713,9 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
+        if free < asked && crate::texheap::kept_by_heap() {
+            free += self.drop_by_heap(frame, asked - free);
+        }
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame, asked - free) else { break };
             free += bytes;
@@ -1735,6 +1738,26 @@ impl Store {
                 .filter_map(|(&since, name)| self.by_name.get(name).map(|s| (since, s.bytes)))
                 .min_by_key(|&(since, bytes)| eviction_order(since, bytes, needed))?.0
         };
+        self.drop_at(frame, since)
+    }
+
+    fn drop_by_heap(&mut self, frame: u64, need: u64) -> u64 {
+        let mut groups: HashMap<u64, (u64, Vec<(u64, u64)>)> = HashMap::new();
+        for (&since, name) in &self.kept {
+            let Some(s) = self.by_name.get(name) else { continue };
+            let Some((heap, allocated)) = s.hosted.made().and_then(crate::texheap::heap_of) else { continue };
+            let group = groups.entry(heap).or_default();
+            group.0 = group.0.saturating_add(allocated);
+            group.1.push((since, s.bytes));
+        }
+        let candidates = groups.into_iter().filter_map(|(heap, (allocated, ticks))| {
+            let used = crate::texheap::heap_used(heap);
+            (used != 0 && allocated <= used).then_some((used, allocated == used, ticks))
+        }).collect();
+        heap_plan(candidates, need).into_iter().filter_map(|since| self.drop_at(frame, since)).sum()
+    }
+
+    fn drop_at(&mut self, frame: u64, since: u64) -> Option<u64> {
         let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
@@ -2838,4 +2861,30 @@ pub(crate) fn line(frames: f64) {
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
     }
+}
+
+fn heap_plan(mut heaps: Vec<(u64, bool, Vec<(u64, u64)>)>, mut need: u64) -> Vec<u64> {
+    heaps.sort_unstable_by_key(|h| (!h.1, h.0, h.2.first().map_or(u64::MAX, |t| t.0)));
+    let mut plan = Vec::new();
+    for (_, whole, ticks) in heaps {
+        if need == 0 {
+            break;
+        }
+        for (since, bytes) in ticks {
+            if need == 0 && !whole {
+                break;
+            }
+            plan.push(since);
+            need = need.saturating_sub(bytes);
+        }
+    }
+    plan
+}
+
+#[test]
+fn heap_eviction_prefers_releasable_heaps() {
+    let heaps = || vec![(3, false, vec![(1, 2)]), (10, true, vec![(2, 4), (3, 6)]), (30, false, vec![(5, 20)])];
+    assert_eq!(heap_plan(heaps(), 3), vec![2, 3]);
+    assert_eq!(heap_plan(heaps(), 15), vec![2, 3, 1, 5]);
+    assert!(heap_plan(heaps(), 0).is_empty());
 }

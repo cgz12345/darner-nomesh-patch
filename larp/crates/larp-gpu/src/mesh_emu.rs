@@ -1311,8 +1311,9 @@ void main() {
     // Fast path for single-record indirect mesh dispatches without a count
     // buffer (nearly 100% of GTA VI's indirect mesh draws): no loop and no
     // slot_map writes 鈥?the mesh CS uses local_group directly (base_group = 0).
-    if (max_cmds == 1u && has_count_buf == 0u) {
-        uint gx = args_buf.Load(args_offset);
+    if (max_cmds == 1u) {
+        uint gx = 0;
+        if (has_count_buf == 0u || count_buf.Load(count_offset) != 0u) gx = args_buf.Load(args_offset);
         uint emitted = (gx > first_group && gx <= 65535u) ? min(gx - first_group, group_cap) : 0u;
         out_ind.Store3(0, uint3(emitted, 1, 1));
         out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
@@ -2491,10 +2492,10 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
         unsafe { h.device.CreateDepthStencilView(&dsv_tex, None, dsv_cpu) };
 
         use crate::hostmem::Pool;
-        let (args, args_data) = h.upload_buffer(Pool::Upload, 8).expect("args");
+        let (args, args_data) = h.upload_buffer(Pool::Upload, 12).expect("args");
         let args_va = unsafe { args.GetGPUVirtualAddress() };
         unsafe {
-            std::ptr::copy_nonoverlapping([2u32, 3].as_ptr().cast::<u8>(), args_data, 8);
+            std::ptr::copy_nonoverlapping([2u32, 3, 0].as_ptr().cast::<u8>(), args_data, 12);
         }
         let group_bytes = emu.group_bytes();
         let mut words = vec![0u32; (5 * group_bytes / 4) as usize];
@@ -2573,7 +2574,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
         for i in 0..128u32 {
             let slot = bufs.slot(i as usize % bufs.slot_count());
             let direct = i % 4 == 0;
-            let groups = if direct { 5 } else { 2 };
+            let counted_window = !compact && i % 16 == 0;
+            let counted_zero = !compact && i % 16 == 8;
+            let groups = if counted_window { 1 } else if counted_zero { 0 } else if direct { 5 } else { 2 };
             transition(&list, &slot.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
             unsafe { list.CopyBufferRegion(&slot.output, 0, &output, 0, output_bytes) };
             transition(&list, &slot.output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -2640,7 +2643,7 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
                 unsafe {
                     if direct {
                         transition(&list, &slot.slot_map, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                        let c = [2u32, 4, 5, emu.max_primitives, 0, 0, u32::from(i % 8 == 0), 0];
+                        let c = if counted_window || counted_zero { [1u32, 4, 5, emu.max_primitives, 0, if counted_zero { 8 } else { 0 }, 1, 1] } else { [2u32, 4, 5, emu.max_primitives, 0, 0, u32::from(i % 8 == 0), 0] };
                         list.SetComputeRootSignature(&bufs.prep_root);
                         list.SetPipelineState(&bufs.prep_pso);
                         list.SetComputeRoot32BitConstants(0, 8, c.as_ptr().cast(), 0);
@@ -2742,7 +2745,9 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
         unsafe { readback.Map(0, None, Some(&mut data)).expect("readback map") };
         let results = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), (128 * read_stride / 4) as usize) };
         for (i, result) in results.chunks_exact((read_stride / 4) as usize).enumerate() {
-            let groups = if i % 4 == 0 { 5u32 } else { 2 };
+            let counted_window = !compact && i % 16 == 0;
+            let counted_zero = !compact && i % 16 == 8;
+            let groups = if counted_window { 1u32 } else if counted_zero { 0 } else if i % 4 == 0 { 5 } else { 2 };
             if indexed {
                 if i % 4 != 0 || !inline_indices {
                     assert_eq!(&result[..6], &[groups * 64 * 3, 1, 0, 0, 0, groups * 64]);
@@ -2768,13 +2773,13 @@ void main(uint3 group : SV_GroupID, uint3 lane : SV_GroupThreadID) {
                 assert_eq!(&result[..3], &[groups, 1, 1]);
                 assert_eq!(&result[4..8], &[groups * emu.max_primitives * 3, 1, 0, 0]);
                 assert_eq!(result[8], 0, "indexed StartInstanceLocation for draw {i}");
-                if i % 4 == 0 {
+                if i % 4 == 0 && !counted_window && !counted_zero {
                     assert_eq!(&result[9..14], &[0, 1, 0, 1, 2], "group map for draw {i}");
                 }
             }
         }
         unsafe { readback.Unmap(0, None) };
-        eprintln!("mesh E2E: 128 nonempty draws, indirect argument/readback assertions, compact={compact}: PASSED!");
+        eprintln!("mesh E2E: 128 draws (including counted/split/zero), indirect argument/readback assertions, compact={compact}: PASSED!");
 
     }
 }

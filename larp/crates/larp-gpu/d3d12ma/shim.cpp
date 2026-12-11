@@ -22,9 +22,64 @@
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
 // the texture, whoever held it last.
 #include "D3D12MemAlloc.h"
+#include <atomic>
+#include <mutex>
+#include <new>
+#include <unordered_map>
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
+
+static const GUID PIECE_SELF = { 0x7a1d2f60, 0x4c8b, 0x4e3a, { 0x9f, 0x5d, 0x6b, 0x8c, 0x1e, 0x0a, 0x2d, 0x73 } };
+
+static std::atomic<int> g_track{0};
+static std::mutex g_used_mutex;
+static std::unordered_map<ID3D12Heap*, UINT64> g_used;
+
+class Piece final : public IUnknown {
+public:
+    Piece(D3D12MA::Allocation* allocation, ID3D12Heap* heap, UINT64 bytes) : allocation_(allocation), heap_(heap), bytes_(bytes) {
+        if (heap_) {
+            std::lock_guard<std::mutex> lock(g_used_mutex);
+            g_used[heap_] += bytes_;
+        }
+    }
+    ~Piece() {
+        if (heap_) {
+            std::lock_guard<std::mutex> lock(g_used_mutex);
+            auto it = g_used.find(heap_);
+            if (it != g_used.end()) {
+                if (it->second <= bytes_) g_used.erase(it);
+                else it->second -= bytes_;
+            }
+        }
+        allocation_->Release();
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+        if (!out) return E_POINTER;
+        if (IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, PIECE_SELF)) {
+            *out = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG refs = --refs_;
+        if (!refs) delete this;
+        return refs;
+    }
+    ID3D12Heap* heap() const { return heap_; }
+    UINT64 bytes() const { return bytes_; }
+
+private:
+    std::atomic<ULONG> refs_{1};
+    D3D12MA::Allocation* allocation_;
+    ID3D12Heap* heap_;
+    UINT64 bytes_;
+};
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
@@ -133,6 +188,18 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     }
     if (FAILED(hr)) return hr;
     hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    if (SUCCEEDED(hr) && g_track.load(std::memory_order_relaxed)) {
+        Piece* held = new (std::nothrow) Piece(piece, *how == 2 ? nullptr : piece->GetHeap(), piece->GetSize());
+        if (held) {
+            hr = (*texture)->SetPrivateDataInterface(PIECE, held);
+            held->Release();
+            if (FAILED(hr)) {
+                (*texture)->Release();
+                *texture = nullptr;
+            }
+            return hr;
+        }
+    }
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
     // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
@@ -206,4 +273,30 @@ extern "C" void larp_d3d12ma_destroy(Heaps* heaps) {
         pool->Release();
     heaps->allocator->Release();
     delete heaps;
+}
+
+extern "C" UINT64 larp_d3d12ma_texture_heap(ID3D12Resource* texture, UINT64* bytes) {
+    *bytes = 0;
+    IUnknown* data = nullptr;
+    UINT size = sizeof(data);
+    if (!texture || FAILED(texture->GetPrivateData(PIECE, &size, &data)) || !data) return 0;
+    UINT64 at = 0;
+    Piece* piece = nullptr;
+    if (SUCCEEDED(data->QueryInterface(PIECE_SELF, reinterpret_cast<void**>(&piece)))) {
+        at = reinterpret_cast<UINT64>(piece->heap());
+        *bytes = piece->bytes();
+        piece->Release();
+    }
+    data->Release();
+    return at;
+}
+
+extern "C" UINT64 larp_d3d12ma_heap_used(UINT64 heap) {
+    std::lock_guard<std::mutex> lock(g_used_mutex);
+    auto it = g_used.find(reinterpret_cast<ID3D12Heap*>(heap));
+    return it == g_used.end() ? 0 : it->second;
+}
+
+extern "C" void larp_d3d12ma_set_tracking(int enabled) {
+    g_track.store(enabled != 0, std::memory_order_relaxed);
 }

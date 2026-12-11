@@ -6345,7 +6345,7 @@ impl State {
         } else {
             let map_before = list.mesh_emu_take_slot_map(slot.index);
             crate::mesh_emu::transition(l, &slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
+            if safe_max == 1 { (0, bufs.dummy_srv_va) } else { (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va) }
         };
         unsafe {
             if single {
@@ -6496,7 +6496,7 @@ impl State {
         } else {
             (args_base, 0u32, 0u32)
         };
-        let split = safe_max == 1 && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
+        let split = safe_max == 1 && (!emu.info.reads_group_id || emu.cs_base_param.is_some()) && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
         if !split
             && let Some(fast) = emu.fast.as_ref()
             && emu.fast_indirect_safe
@@ -6686,7 +6686,7 @@ impl State {
             unsafe {
                 l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
                 if let Some(base_param) = emu.cs_base_param {
-                    let base_val = if single_fast {
+                    let base_val = if safe_max == 1 {
                         first_group
                     } else {
                         larp_shader::emit::INDIRECT_SLOT_MAP_FLAG
@@ -6694,7 +6694,7 @@ impl State {
                     l.SetComputeRoot32BitConstant(base_param, base_val, 0);
                 }
                 if let Some(map_param) = emu.cs_map_param {
-                    let map_va = if single_fast {
+                    let map_va = if safe_max == 1 {
                         bufs.dummy_srv_va
                     } else {
                         slot.slot_map_va
