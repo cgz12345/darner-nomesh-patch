@@ -46,6 +46,19 @@ No new generated title shader replacements, runtimes, game files or game caches 
 - Game and HLE Windows-target Rust checks passed with native C builds bypassed only for local type-checking. Eight CPU resource-management regressions passed (copy spans, write-range indexing and descriptor generation/reuse; extracted standalone harness).
 - The next migration incorporates the independent 0.7.1 crash-fixes branch, pinned at `7fd98478ad1c2320ee404cd5dcad9539c7fb68c4`.
 
+## Seventh integration checkpoint: v0.7.1 stability backport
+
+Source branch `v071-crash-fixes`, pinned at `7fd98478ad1c2320ee404cd5dcad9539c7fb68c4`, relative to `fd650bb970f16ac4f08de8f9e99a187ee6c4d6b9`. Adapted commits `38de399`, `33e3e70` and `7fd9847`; the legacy source branch is unchanged.
+
+- `v071-crash-source.patch`: normalize global barriers, saturate subresource indices, retain exact GPU resources for copies and legacy barriers, clear staging descriptors after retirement, and fix cross-cursor contiguous allocation in Vodka's existing packed-bitset allocator.
+- `v071-storage-source.patch`: reject reads beyond EOF before allocating scratch or acquiring the destination, preserving memory-source requests.
+- `v071-visual-source.patch`: corrected VOP1/CMPX, packed wave operations and DPP/ballot lowering, fog tile bounds, and the exact clean-miss phone luminance corrections. Vodka's full shader source fingerprint already covers own_bits; preserve its native water rule.
+- `v071-xess-source.patch`: query driver-supported quality ranges, validate dispatch input, hold resources and context to retirement, propagate history reset, and include the official third-party notice in the existing hash-checked runtime installer. Retain Vodka's SR/FG selector IDs, jitter convention, XeSS-FG and XeLL; no legacy selector IDs are substituted. The original 0.7.1 XeSS package helper is redundant for this target.
+- Frame-generation list backlog is already bounded and the device-removal sentinel is handled in the earlier migration. These changes do not establish the cause of device removal.
+- Local Windows-target Rust checking of HLE, game and diagnostic GPU tests passed (native C/C++ compilation bypassed locally); native CPU shader tests: 209 passed, 7 ignored; fog bounds tests: 3 passed. Nested materialization verified all changed files byte-for-byte. Physical D3D12/long-run game checks and native app compilation remain required.
+
+Provenance for the exact backports and regression scope: [crash fixes](https://github.com/cgz12345/larp-nomesh-patch/blob/7fd98478ad1c2320ee404cd5dcad9539c7fb68c4/docs/v071-crash-fixes.md), [XeSS](https://github.com/cgz12345/larp-nomesh-patch/blob/7fd98478ad1c2320ee404cd5dcad9539c7fb68c4/docs/v071-xess.md), [visual fixes](https://github.com/cgz12345/larp-nomesh-patch/blob/7fd98478ad1c2320ee404cd5dcad9539c7fb68c4/docs/v071-upstream-followup.md).
+
 ## Work remaining
 
 - Complete semantic integration of Mesh emulation into Vodka's translated graphics/compute recording, preserving thin-list replay, ordered submission, coalesced sends and native close parking.

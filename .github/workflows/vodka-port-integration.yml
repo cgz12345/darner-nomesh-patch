@@ -84,6 +84,15 @@ jobs:
         run: |
           cargo check --locked -p larp-gpu --features diagnostics --tests 2>&1 | Tee-Object -FilePath ../migration-diagnostics-check.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run shader and fog regression tests
+        if: always()
+        working-directory: vodka-integration
+        shell: pwsh
+        run: |
+          cargo test --locked -p larp-shader --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-shader --test fog_tile_bounds
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: always()
         with:
