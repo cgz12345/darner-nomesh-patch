@@ -5848,16 +5848,6 @@ impl State {
         }
     }
 
-    fn mesh_emu_batch_safe(stage: &crate::pipeline::host::Stage) -> bool {
-        let t = stage.translated();
-        !t.stores
-            && !t.stores_images
-            && stage.root_uavs.is_empty()
-            && !stage.plan.memory
-            && !stage.plan.structures
-            && !stage.heap_structures
-            && !stage.walks_listed
-    }
 
     /// Pre-resolves all descriptor tables, root constants, and root CBV/SRV/Table
     /// bindings for one read-only shader stage so it can be replayed inside a
@@ -6034,8 +6024,7 @@ impl State {
             return false;
         }
         if let Some(fast) = emu.fast.as_ref()
-            && Self::mesh_emu_batch_safe(&emu.cs_stage)
-            && p.stages.iter().all(Self::mesh_emu_batch_safe)
+            && emu.batch_safe
         {
             let fast_cap = bufs.fast_group_cap(&emu.info);
             if fast_cap != 0 {
@@ -6044,8 +6033,7 @@ impl State {
         }
         let batching = crate::mesh_emu::batch_enabled();
         let can_batch = crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
-            && Self::mesh_emu_batch_safe(&emu.cs_stage)
-            && p.stages.iter().all(Self::mesh_emu_batch_safe);
+            && emu.batch_safe;
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);
@@ -6492,9 +6480,7 @@ impl State {
             (args_base, 0u32, 0u32)
         };
         if let Some(fast) = emu.fast.as_ref()
-            && Self::mesh_emu_batch_safe(&emu.cs_stage)
-            && p.stages.iter().all(Self::mesh_emu_batch_safe)
-            && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
+            && emu.fast_indirect_safe
             && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
             && let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info))
         {
@@ -6503,8 +6489,7 @@ impl State {
         let batching = crate::mesh_emu::batch_enabled();
         let can_batch = single_fast
             && crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
-            && Self::mesh_emu_batch_safe(&emu.cs_stage)
-            && p.stages.iter().all(Self::mesh_emu_batch_safe);
+            && emu.batch_safe;
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);

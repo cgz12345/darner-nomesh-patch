@@ -191,6 +191,14 @@ pub fn unpack_vertex_shader_indexed(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Re
     unpack_vertex_shader_mode(emu, ps_dxil, true)
 }
 
+fn packed_invalid_mask(max_vertices: u32) -> Option<u32> {
+    if !max_vertices.is_power_of_two() || max_vertices > 512 {
+        return None;
+    }
+    let lane = 0x1ff & !(max_vertices - 1);
+    Some(0x8000_0000 | lane | (lane << 10) | (lane << 20))
+}
+
 fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: bool) -> Result<Vec<u8>, ShaderError> {
     if emu.max_vertices == 0 || emu.max_primitives == 0 {
         return Err(ShaderError::Unsupported {
@@ -285,7 +293,14 @@ fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: boo
             )
         };
         let packed = s.m.extract(e, idx_load, 0);
-        let mut culled = s.m.cmp(e, pred::SLT, packed, zero_i);
+        let invalid_mask = packed_invalid_mask(emu.max_vertices);
+        let mut culled = if let Some(bits) = invalid_mask {
+            let bits = s.m.i32(bits);
+            let invalid = s.m.bin(e, Bin::And, packed, bits);
+            s.m.cmp(e, pred::NE, invalid, zero_i)
+        } else {
+            s.m.cmp(e, pred::SLT, packed, zero_i)
+        };
         let mask = s.m.i32(0x1ff);
         let max_vertices = s.m.i32(emu.max_vertices);
         let mut indices = Vec::with_capacity(3);
@@ -293,8 +308,10 @@ fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: boo
             let shift = s.m.i32(k * 10);
             let bits = s.m.bin(e, Bin::LShr, packed, shift);
             let idx = s.m.bin(e, Bin::And, bits, mask);
-            let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
-            culled = s.m.bin(e, Bin::Or, culled, past);
+            if invalid_mask.is_none() {
+                let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
+                culled = s.m.bin(e, Bin::Or, culled, past);
+            }
             indices.push(idx);
         }
 
@@ -940,6 +957,30 @@ mod tests {
         let mut malformed = emu.clone();
         malformed.vertex_outputs[0].dword_offset = 1;
         assert_eq!(malformed.position_guard_layout(), None);
+    }
+
+    #[test]
+    fn packed_power_of_two_index_mask_matches_all_three_range_checks() {
+        for vertices in [1u32, 2, 4, 8, 16, 32, 64, 128, 256, 512] {
+            let mask = packed_invalid_mask(vertices).unwrap();
+            let reference = |v: u32| v & 0x8000_0000 != 0
+                || (0..3).any(|k| (v >> (k*10)) & 0x1ff >= vertices);
+            for lane in 0..3 {
+                for val in 0..1024 {
+                    let packed = val << (lane*10);
+                    assert_eq!(packed & mask != 0, reference(packed));
+                    assert_eq!((packed | 0x8000_0000) & mask != 0, reference(packed | 0x8000_0000));
+                }
+            }
+            let mut rng = 1u32;
+            for _ in 0..65536 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                assert_eq!(rng & mask != 0, reference(rng));
+            }
+        }
+        for v in [0, 3, 48, 63, 65, 511, 513, 1024] {
+            assert!(packed_invalid_mask(v).is_none());
+        }
     }
 
     #[test]

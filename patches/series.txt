@@ -51,3 +51,4 @@ larp-nomesh-packed-gather-uniform-barrier.patch
 larp-nomesh-fast-resolve-probe-grid.patch
 larp-nomesh-ao-sample-variants.patch
 larp-nomesh-global-submit-index-profile.patch
+larp-nomesh-mesh-static-safety-index-mask.patch

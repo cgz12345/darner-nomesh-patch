@@ -546,6 +546,13 @@ impl Plan {
 }
 
 impl Stage {
+    fn mesh_batch_safe(&self) -> bool {
+        let t = self.translated();
+        !t.stores && !t.stores_images && self.root_uavs.is_empty()
+            && !self.plan.memory && !self.plan.structures
+            && !self.heap_structures && !self.walks_listed
+    }
+
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
@@ -582,6 +589,8 @@ fn mesh_fast_interface_matches(a: &larp_shader::emit::HostShader, b: &larp_shade
 /// Compute + unpack-VS pipeline state for a mesh shader emulated on GPUs
 /// without hardware mesh shaders (`LARP_MESH_EMULATION=1`).
 pub(crate) struct EmulatedMeshPipeline {
+    pub(crate) batch_safe: bool,
+    pub(crate) fast_indirect_safe: bool,
     pub(crate) info: larp_shader::emit::MeshEmu,
     pub(crate) cs_pso: ID3D12PipelineState,
     pub(crate) cs_root: ID3D12RootSignature,
@@ -1234,6 +1243,8 @@ impl HostPipeline {
                     used: std::sync::atomic::AtomicBool::new(false),
                 })
             })();
+            let batch_safe = cs_stage.mesh_batch_safe() && gfx_bound.iter().all(Stage::mesh_batch_safe);
+            let fast_indirect_safe = batch_safe && fast.as_ref().is_some_and(|f| f.gfx_stages.iter().all(Stage::mesh_batch_safe));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1250,6 +1261,8 @@ impl HostPipeline {
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
                 mesh_emu: Some(EmulatedMeshPipeline {
+                    batch_safe,
+                    fast_indirect_safe,
                     info: emu_meta,
                     cs_pso,
                     cs_root,
