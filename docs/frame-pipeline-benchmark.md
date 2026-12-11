@@ -11,3 +11,23 @@ CPU sanity command: `python tools/frame-pipeline-report.py --assert-reproduction
 Windows CI compiles the D3D12 test against Agility 1.620.2 with the debug layer, runs the release then candidate, and exports CSV and JSON. Locally use its same build commands and `frame_pipeline.exe --frame baseline.hlsl baseline 1920 1080 hardware:0`, then repeat for candidate with identical settings. Choose the DXGI adapter index for the intended GPU. For GPU performance use repeated alternating runs, not a single WARP run; the serial-fence fixture is not pipelined gameplay. Do not consider a candidate an improvement solely because it lifts neutral global brightness.
 
 A later lighting change needs to improve offscreen red retention and reduce offscreen RMSE, preserve visible reflection, avoid spreading wrong light to unrelated pixels, and pass D3D12 validation. A performance change must reduce total frame time rather than just one pass, with stable output. Real game validation still requires fixed save, route, resolution, SR and FG disabled; use V100 with cache warmed and at least three A/B pairs, and include white-glare, mirror, indoor/exposure and traffic-light scenes.
+
+## Measured baseline (WARP, 256x144, 32 frames)
+
+The release run on Windows reported 47.26 ms mean GPU frame time, 56.02 ms p99, 36.03 ms median gather and 8.44 ms median raise. There were 23 on-screen and 9 offscreen source frames; visible red contrast retention was 1.0, offscreen 0.0, and offscreen red RMSE 0.41150. The AO/neutral-hold candidate ran at 46.07 ms mean GPU time but did not improve red retention or RMSE. These are measured synthetic WARP results, not V100 FPS.
+
+## Experimental controls
+
+`LARP_AMBIENT_COHERENT_GATHER=1` enables a 2x2 weighted spatial-cell aggregate only for similar depth and color regions. Incoherent cells are processed individually. `LARP_AMBIENT_WORLD_CACHE=1` enables four sparse world-space bright chromatic proxies in non-RT mode. Radiance and depth must have matching frame and validated camera pose. A cached source expires within 2.2 seconds, with strict discontinuity/teleport invalidation; no last-frame reflection pixels are reused. A depth-validated low-resolution directional estimate contributes only near/outside the current view, is bounded, and does not perform real ray tracing or occlusion. Both switches are experimental and default off until gameplay validation; the neutral miss fallback remains when exact opaque depth/camera inputs cannot be identified.
+
+The fixture can enable these exact production shader variants with `LARP_FIXTURE_COHERENT=1` and `LARP_FIXTURE_WORLD=1`. It writes raw synthetic actual/reference frames to compare diffuse errors independently of the reflection fix. The gate requires an offscreen red retention above 0.10, reduced offscreen RMSE, retained visible reflection, bounded diffuse p99 error and low red spill beyond the reference highlight.
+
+## Real-game temporal rendering measurements
+
+For a traffic-light scene, capture at least two frames before, during and after the turn, **in a separate quality run** with the same fixed time of day, save, exposure settings and FG off. Track the same physical reflector and a nearby unaffected surface in each screenshot using per-frame polygon coordinates; do not use identical pixel coordinates when the camera moves. Create a JSON file with this structure (repeat the frame object for all phases, using real coordinates/times):
+
+```json
+{"scene":"traffic signal","frame_generation":"off","signal":"red","frames":[{"time_s":0,"visibility":"on","image":"frame000.png","target_polygon":[[100,200],[160,200],[160,230],[100,230]],"control_polygon":[[200,200],[260,200],[260,230],[200,230]]}]}
+```
+
+Run `python tools/temporal-light-report.py capture.json --out temporal.json`. It reports local color contrast normalized to the control luminance, offscreen/return retention, luminance, clipped fraction, and blue-white fraction. Report all of these alongside the native FPS capture. This is an image-observation metric, not a measurement of physical scene radiance.

@@ -93,6 +93,9 @@ def main():
     p.add_argument("--candidate")
     p.add_argument("--assert-reproduction",action="store_true")
     p.add_argument("--output",type=Path)
+    p.add_argument("--width",type=int,default=256)
+    p.add_argument("--height",type=int,default=144)
+    p.add_argument("--require-improvement",action="store_true")
     args=p.parse_args()
     baseline=summarize(read(args.baseline)) if args.baseline else summarize(cpu_reference(),False)
     result={"baseline":baseline,"kind":"D3D12 fixture" if args.baseline else "CPU geometry/reference model (no FPS)"}
@@ -104,6 +107,26 @@ def main():
         result["delta"]={"offscreen_retention":cand["offscreen_retention"]-baseline["offscreen_retention"],
                          "offscreen_red_rmse":cand["offscreen_red_rmse"]-baseline["offscreen_red_rmse"],
                          "gpu_ms_percent":100*(cand["gpu_ms"]["mean"]/baseline["gpu_ms"]["mean"]-1)}
+        def load_raw(csv_path, suffix):
+            path=Path(csv_path).with_suffix(suffix)
+            a=np.fromfile(path,dtype="<f4")
+            if a.size!=32*args.width*args.height*4 or not np.isfinite(a).all():
+                raise ValueError(f"{path}: invalid raw frame sequence")
+            return a.reshape(32,args.height,args.width,4)
+        baseline_truth=load_raw(args.baseline,".truth.bin")
+        candidate_truth=load_raw(args.candidate,".truth.bin")
+        candidate_actual=load_raw(args.candidate,".actual.bin")
+        diffuse_error=np.abs(candidate_truth[...,:3]-baseline_truth[...,:3])
+        outside=baseline_truth[...,3]<.015
+        spill=np.maximum(candidate_actual[...,3],0)[outside]
+        result["quality"]={"diffuse_mae":float(diffuse_error.mean()),
+                           "diffuse_p99_abs_error":float(np.quantile(diffuse_error,.99)),
+                           "outside_highlight_red_p99":float(np.quantile(spill,.99))}
+        if args.require_improvement and not (
+            cand["offscreen_retention"]>.10 and cand["offscreen_red_rmse"]<baseline["offscreen_red_rmse"]
+            and cand["visible_retention"]>.95 and result["quality"]["diffuse_p99_abs_error"]<.04
+            and result["quality"]["outside_highlight_red_p99"]<.06):
+            raise SystemExit("candidate failed lighting acceptance gate: "+json.dumps(result))
     data=json.dumps(result,indent=2)
     print(data)
     if args.output:

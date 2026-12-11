@@ -52,7 +52,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/frame-pipeline-report.py --baseline baseline.csv --candidate candidate.csv --assert-reproduction --output frame-report.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Content frame-report.json >> $env:GITHUB_STEP_SUMMARY
+          $env:LARP_FIXTURE_COHERENT = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl coherent 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline candidate.csv --candidate coherent.csv --output coherent-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_FIXTURE_WORLD = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl combined 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline baseline.csv --candidate combined.csv --require-improvement --output combined-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content frame-report.json,coherent-report.json,combined-report.json >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -61,4 +71,8 @@ jobs:
             baseline.csv
             candidate.csv
             frame-report.json
+            coherent.csv
+            coherent-report.json
+            combined.csv
+            combined-report.json
           if-no-files-found: ignore

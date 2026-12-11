@@ -4778,7 +4778,7 @@ impl State {
             }
             return false;
         };
-        if role == Role::Miss && crate::ambient::fill_asked() {
+        if role == Role::Miss && crate::ambient::fill_asked() && !crate::ambient::world_cache_asked() {
             return crate::ambient::without_depth(list, &Views {
                 image,
                 depth: image,
@@ -4812,6 +4812,22 @@ impl State {
                     && d.DepthOrArraySize == 1;
                 let usual = (!stencil_at(MISS_DEPTH)).then(|| entry(ResourceType::Srv, MISS_DEPTH)).flatten()
                     .filter(|(d, _)| appropriate(d));
+                if crate::ambient::fill_asked() {
+                    let opaque = self.roots_ref(true).iter().filter_map(|root| match root {
+                        Root::Constants(values) => values.first().copied(),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    if let Some((desc, handle)) = usual.filter(|_| opaque.as_slice() == [crate::ambient::MISS_OPAQUE]) {
+                        return crate::ambient::reflection_fill(list, &Views {
+                            image, depth: handle, size: [of.Width as u32, of.Height], slices: 1,
+                            depth_size: [desc.Width as u32, desc.Height], history_depth: false,
+                        }, true);
+                    }
+                    return crate::ambient::without_depth(list, &Views {
+                        image, depth: image, size: [of.Width as u32, of.Height], slices: 1,
+                        depth_size: [of.Width as u32, of.Height], history_depth: false,
+                    });
+                }
                 let found = usual.or_else(|| {
                     t.used
                         .iter()
