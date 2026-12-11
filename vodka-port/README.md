@@ -27,6 +27,13 @@ No new generated title shader replacements, runtimes, game files or game caches 
 - Windows-target shader crate type checked with Rust 1.98.1 and pure BLAKE3. CPU-side shader suite: 203 passed, 0 failed, 7 ignored; Windows DXIL validation and D3D12 execution not performed.
 - The GPU Rust crate still has many unresolved API/ownership conflicts; native C++ build/link and gameplay remain unverified. Do not publish this checkpoint as a release.
 
+## Fourth integration checkpoint
+
+- Reconciled the GPU crate with Vodka's descriptor generation/retirement tracking, pooled buffer heap allocation and copy-span planner. Preserved staged/direct alias-copy plan validation, mesh PSO cache scope, legacy buffer state finish/reset, and root signature flags.
+- Restored streaming pressure snapshots and telemetry, allocator reclamation, HDR tuning, resolution validation for FSR and DLSS, and DLSS-FG reset handling. FSR-FG uses the pinned Vodka implementation while the incomplete legacy car/edge mask integration is deferred.
+- The Windows-target GPU Rust crate and its test code now type-check (135 initial errors to zero). This is a Rust-only cross-check: the native C++ shim compilation was bypassed locally, and no Windows GPU test was executed. The committed build script remains intact.
+- Remaining legacy features and conflict ledger still need semantic review and real-game validation; this is not a release.
+
 ## Work remaining
 
 - Complete semantic integration of Mesh emulation into Vodka's translated graphics/compute recording, preserving thin-list replay, ordered submission, coalesced sends and native close parking.
