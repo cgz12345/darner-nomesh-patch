@@ -1,7 +1,7 @@
 name: Build RDNA1 test package
 on:
   push:
-    branches: [test, fsr-fg-fixes, v061-stability-followup, v063-legacy-barriers, vodka-perf, v070-release-prep, v070-low-fps]
+    branches: [test, fsr-fg-fixes, v061-stability-followup, v063-legacy-barriers, vodka-perf, v070-release-prep, v070-low-fps, v071-view-light]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,14 +10,14 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    if: github.ref == 'refs/heads/test' || github.ref == 'refs/heads/fsr-fg-fixes' || github.ref == 'refs/heads/v061-stability-followup' || github.ref == 'refs/heads/v063-legacy-barriers' || github.ref == 'refs/heads/vodka-perf' || github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps'
+    if: github.ref == 'refs/heads/test' || github.ref == 'refs/heads/fsr-fg-fixes' || github.ref == 'refs/heads/v061-stability-followup' || github.ref == 'refs/heads/v063-legacy-barriers' || github.ref == 'refs/heads/vodka-perf' || github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps' || github.ref == 'refs/heads/v071-view-light'
     runs-on: windows-2025
     timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
       LARP_COMMIT: ${{ github.sha }}
       RELEASE_CANDIDATE: ${{ (github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps') && 'v0.7.0' || '' }}
-      BUILD_PROFILE: ${{ (github.ref == 'refs/heads/vodka-perf' || github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps') && 'vodka-perf' || 'release' }}
+      BUILD_PROFILE: ${{ (github.ref == 'refs/heads/vodka-perf' || github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps' || github.ref == 'refs/heads/v071-view-light') && 'vodka-perf' || 'release' }}
     steps:
       - uses: actions/checkout@v4
       - name: Fetch pinned FidelityFX shader sources
@@ -115,7 +115,7 @@ jobs:
           Write-Host "Verified $($sourceFiles.Count) package files; SHA256 $sha"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ (github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps') && 'larp-nomesh-v0.7.0-candidate' || github.ref == 'refs/heads/vodka-perf' && 'larp-nomesh-vodka-perf-win64' || 'larp-nomesh-test-win64' }}
+          name: ${{ (github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps') && 'larp-nomesh-v0.7.0-candidate' || github.ref == 'refs/heads/v071-view-light' && 'larp-nomesh-view-light-test-win64' || github.ref == 'refs/heads/vodka-perf' && 'larp-nomesh-vodka-perf-win64' || 'larp-nomesh-test-win64' }}
           path: |
             dist/larp-nomesh-*.zip
             dist/SHA256SUMS.txt

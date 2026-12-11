@@ -10,6 +10,7 @@ on:
       - vodka-perf
       - v070-release-prep
       - v070-low-fps
+      - v071-view-light
   workflow_dispatch:
 permissions:
   contents: read

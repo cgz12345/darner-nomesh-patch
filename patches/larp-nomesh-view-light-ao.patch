@@ -1,0 +1,174 @@
+diff --git a/larp/crates/larp-gpu/src/ambient.rs b/larp/crates/larp-gpu/src/ambient.rs
+index fc37601..b50344b 100644
+--- a/larp/crates/larp-gpu/src/ambient.rs
++++ b/larp/crates/larp-gpu/src/ambient.rs
+@@ -427,7 +427,7 @@ cbuffer Set : register(b0) {
+     uint frame_lo;
+     uint frame_hi; uint camera_valid; float camera_near; float camera_tan;
+     float4 camera_right; float4 camera_up; float4 camera_forward; float4 camera_at;
+-    float camera_far; float camera_aspect; uint no_ray; float unused1;
++    float camera_far; float camera_aspect; uint no_ray; uint time_ms;
+ };
+ Texture2D<float> depth : register(t0);
+ // Cells: the light they send out (then, at CELLS, the slow mean), from
+@@ -547,6 +547,29 @@ float3 stable_miss(float4 room, float4 recent, float share) {
+     return max(luma, 0.0) * max(share, 0.0);
+ }
+ 
++float turn_hold(float previous, float before, float recent, float seconds, float alignment, float moved, bool continuous) {
++    if (!continuous || !finite1(previous) || !finite1(before) || !finite1(recent) ||
++        !finite1(seconds) || !finite1(alignment) || !finite1(moved) ||
++        moved > 1.25 || alignment < 0.5 || seconds > 0.5) return 0.0;
++    float held = max(previous - max(seconds, 0.0) * 0.025, 0.0);
++    if (alignment < 0.99995 && recent < before) held = max(held, 0.25 * (before - recent));
++    return min(held, 0.04);
++}
++
++float visible_turn_hold() {
++    if (camera_valid == 0 || no_ray == 0) return 0.0;
++    float4 meta = cells[MEAN_META];
++    uint lo = asuint(meta.x), hi = asuint(meta.y);
++    bool same = frame_lo == lo && frame_hi == hi;
++    bool adjacent = lo == 0xffffffffu ? frame_lo == 0 && frame_hi == hi + 1
++                                      : frame_lo == lo + 1 && frame_hi == hi;
++    float4 previous = cells[MEAN_META + 3];
++    float seconds = float(time_ms - asuint(meta.w)) * 0.001;
++    return turn_hold(previous.w, 0.0, 0.0, seconds,
++        dot(previous.xyz, camera_forward.xyz), length(cells[MEAN_META + 1].xyz - camera_at.xyz),
++        meta.z == 1.0 && (same || adjacent));
++}
++
+ float3 blend_trace(float3 found, float4 traced, float scale) {
+     if (!finite4(traced) || traced.w <= 0.0) return found;
+     float confidence = saturate(traced.w);
+@@ -729,6 +752,7 @@ void mean(uint tid : SV_GroupIndex) {
+     if (tid == 0) {
+         float4 was = cells[CELLS];
+         float3 now = sh_mean[0] / CELLS;
++        float4 recent = cells[MEAN_META + 2];
+         cells[MEAN_META + 2] = float4(now, 1.0);
+         float4 meta = cells[MEAN_META];
+         uint old_lo = asuint(meta.x), old_hi = asuint(meta.y);
+@@ -740,8 +764,16 @@ void mean(uint tid : SV_GroupIndex) {
+         float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
+         cells[CELLS] = float4(was.a > 0.0 && !cut ? lerp(was.rgb, now, rate) : now, 1.0);
+         if (cut) points[POINTS_READY] = 0;
++        if (camera_valid == 0 || no_ray == 0) cells[MEAN_META + 3] = 0.0;
+         if (!same || meta.z == 0.0) {
+-            cells[MEAN_META] = float4(asfloat(frame_lo), asfloat(frame_hi), float(camera_valid), 0.0);
++            float4 previous = cells[MEAN_META + 3];
++            float seconds = float(time_ms - asuint(meta.w)) * 0.001;
++            float held = turn_hold(previous.w, dot(max(recent.rgb, 0.0), LUMA),
++                dot(max(now, 0.0), LUMA), seconds, dot(previous.xyz, camera_forward.xyz),
++                length(cells[MEAN_META + 1].xyz - camera_at.xyz),
++                no_ray != 0 && camera_valid != 0 && meta.z == 1.0 && adjacent && recent.a > 0.0 && !cut);
++            cells[MEAN_META + 3] = float4(camera_forward.xyz, held);
++            cells[MEAN_META] = float4(asfloat(frame_lo), asfloat(frame_hi), float(camera_valid), asfloat(time_ms));
+             cells[MEAN_META + 1] = camera_at;
+         }
+     }
+@@ -808,7 +840,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+     points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
+     points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
+     // The UAV barrier after this dispatch makes the points and flag visible together.
+-    if (at0 == 0) points[POINTS_READY] = float4(1, float2(grid), 0);
++    if (at0 == 0) points[POINTS_READY] = float4(1, float2(grid), visible_turn_hold());
+ }
+ #endif
+ 
+@@ -902,6 +934,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
+ 
+ #ifdef BOUND
+ RWTexture2D<float3> reflected : register(u0);
++groupshared float bound_held;
+ // The same image where the scene's depth was not among the program's tables
+ // (no point, no normal, so no reflected direction): each texel takes the
+ // light the points around the surface seen there hold, whatever its
+@@ -909,11 +942,14 @@ RWTexture2D<float3> reflected : register(u0);
+ // `level` and `constant` as above.
+ [RootSignature(RS)]
+ [numthreads(8, 8, 1)]
+-void bound_light(uint3 at : SV_DispatchThreadID) {
++void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
++    if (tid == 0) bound_held = visible_turn_hold();
++    GroupMemoryBarrierWithGroupSync();
+     uint w, h;
+     reflected.GetDimensions(w, h);
+     if (at.x >= w || at.y >= h) return;
+     float3 found = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
++    found = max(found, bound_held * max(level, 0.0));
+ #ifdef BOUND_SKY
+     reflected[at.xy] = mix_specular(found, reflected[at.xy], constant);
+ #else
+@@ -924,6 +960,20 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
+ 
+ #ifdef RAISE
+ RWTexture2D<uint> light : register(u0);
++static const float2 AO_OFFSETS[12] = {
++    float2(0.2041241452, 0.0000000000),
++    float2(-0.2606992121, 0.2388219437),
++    float2(0.0399039924, -0.4546878102),
++    float2(0.3285948361, 0.4285931641),
++    float2(-0.6030114935, -0.1066636711),
++    float2(0.5712246176, -0.3633672655),
++    float2(-0.1910626154, 0.7107473135),
++    float2(-0.3643801251, -0.7015889996),
++    float2(0.7905572032, 0.2887085760),
++    float2(-0.8224417843, 0.3394940030),
++    float2(0.3964696782, -0.8472377436),
++    float2(0.2929848062, 0.9340734643)
++};
+ float3 unpack(uint v) {
+     return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+ }
+@@ -956,9 +1006,12 @@ void raise(uint3 at : SV_DispatchThreadID) {
+     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+         float sum = 0.0;
+         const int N = 12;
++        float si, co;
++        sincos(noise * 6.2831853, si, co);
++        [unroll]
+         for (int i = 0; i < N; i++) {
+-            float a = i * 2.399963 + noise * 6.2831853;
+-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
++            float2 v0 = AO_OFFSETS[i];
++            float2 o = float2(co * v0.x - si * v0.y, si * v0.x + co * v0.y) * px;
+             float3 v = seen(p + int2(round(o)), size) - c;
+             float vv = dot(v, v);
+             float over = dot(v, n) - 0.004 * c.z - 0.005;
+@@ -1033,6 +1086,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
+         ? min(FLOOR, max(min(FLOOR, 0.01), room_luma * 0.25))
+         : 0.0;
+     float3 floor_light = floor_tint * (adaptive_floor * open);
++    if (no_ray != 0) floor_light = max(floor_light, points[POINTS_READY].w * level * open);
+     found = (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
+     float3 was = unpack(light[p]);
+     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+@@ -1084,7 +1138,7 @@ const LEAST: usize = 13;
+ 
+ /// Bytes of the cells' buffer and of the points'.
+ const CELLS: u64 = 64 * 36;
+-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 3) * 16;
++const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 4) * 16;
+ // Includes the readiness element at POINTS_READY in the shaders.
+ const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
+ 
+@@ -1560,6 +1614,10 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
+     for (to, v) in words.iter_mut().zip([share, sky]) {
+         *to = v.to_bits();
+     }
++    words[38] = u32::from(!crate::rt::on());
++    if words[38] != 0 {
++        camera_words(&mut words, views.size, crate::frame::current(), crate::dlssfg::current_camera());
++    }
+     let l = &list.list;
+     // SAFETY: an open list with the heap of the view set; the title's
+     // program has just used the image through this view, so its texture is in the
+@@ -1584,6 +1642,7 @@ fn camera_words(words: &mut [u32; WORDS], size: [u32; 2], frame: u64, camera: Op
+     words[15] = frame as u32;
+     words[16] = (frame >> 32) as u32;
+     words[17] = 0;
++    words[39] = crate::host::now_ms() as u32;
+     let Some(c) = camera else { return };
+     if frame == 0 || size.contains(&0) || !c.matrix.iter().flatten().all(|v| v.is_finite()) {
+         return;
