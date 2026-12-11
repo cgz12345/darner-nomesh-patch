@@ -75,6 +75,7 @@ fn build() -> &'static [u8; 32] {
         // default differs under Wine (`LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`).
         hash.update(&[
             u8::from(larp_shader::emit::host_uses_wave32()),
+            u8::from(larp_shader::emit::host_wave64_only()),
             if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
             u8::from(larp_shader::emit::no_barycentrics()),
         u8::from(larp_shader::emit::barycentrics_emulated()),

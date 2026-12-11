@@ -127,7 +127,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_nvidia, set_ps_keep_waterfall_default};
+pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia, host_uses_wave32, host_wave64_only, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_wave_range, set_host_nvidia, set_ps_keep_waterfall_default};
 pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, mesh_position_guard_enabled, unpack_vertex_shader, unpack_vertex_shader_indexed};
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -487,7 +487,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
     // that does not translate for 64 lanes is translated once more with the forms for 32
     // lanes, the ones tested on NVIDIA. Every program that translates stays as it was.
-    if matches!(first, Err(ShaderError::Unsupported { .. })) && lower::host_runs_wave64() && !host_uses_wave32() {
+    if matches!(first, Err(ShaderError::Unsupported { .. })) && lower::host_runs_wave64() && !host_uses_wave32() && !host_wave64_only() {
         if let Ok(shader) = lower::with_forced_wave32(|| translate_for_host(container)) {
             return Ok(shader);
         }

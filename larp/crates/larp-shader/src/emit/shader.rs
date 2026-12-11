@@ -356,6 +356,7 @@ pub(crate) struct Shader {
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    pub wave32_on_64: bool,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -379,7 +380,11 @@ impl Shader {
     pub fn flat_group(&self) -> bool {
         match (self.threads, self.wave_size, self.mesh) {
             (Some(t), Some(wave), None) => {
-                wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
+                if self.wave32_on_64 {
+                    t[1] != 1 || t[2] != 1
+                } else {
+                    wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
+                }
             }
             _ => false,
         }
@@ -454,6 +459,7 @@ impl Shader {
             coherent_views: false,
             threads: None,
             wave_size: None,
+            wave32_on_64: false,
             lds_dwords: 0,
             lds: None,
             main,
@@ -508,7 +514,127 @@ impl Shader {
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
     pub fn uses_lds(&self) -> bool { self.lds.is_some() }
 
+    fn dxil_wave_size(&self) -> Option<u32> {
+        if self.wave32_on_64 { None } else { self.wave_size }
+    }
+
+    fn physical_half(&mut self, block: usize) -> V {
+        use super::bitcode::Bin;
+        let lane = self.raw_op(block, "waveGetLaneIndex", Attr::ReadOnly, self.t.i32, 111, &[]);
+        let mask = self.m.i32(32);
+        self.m.bin(block, Bin::And, lane, mask)
+    }
+
+    fn upper_half(&mut self, block: usize) -> V {
+        let half = self.physical_half(block);
+        let zero = self.m.i32(0);
+        self.m.cmp(block, super::bitcode::pred::NE, half, zero)
+    }
+
+    pub fn wave_ballot(&mut self, block: usize, bit: V) -> (V, V) {
+        self.flags |= flags::WAVE_OPS;
+        let four = self.m.named_struct("dx.types.fouri32", vec![self.t.i32; 4]);
+        let raw = self.raw_op(block, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        let lo = self.m.extract(block, raw, 0);
+        let hi = self.m.extract(block, raw, 1);
+        if self.wave32_on_64 {
+            let upper = self.upper_half(block);
+            let selected = self.m.select(block, upper, hi, lo);
+            (selected, self.m.i32(0))
+        } else {
+            (lo, hi)
+        }
+    }
+
+    fn wave32_op(&mut self, block: usize, name: &str, attr: Attr, ret: Ty, opcode: u32, args: &[V]) -> V {
+        use super::bitcode::{Bin, pred};
+        self.flags |= flags::WAVE_OPS;
+        match opcode {
+            111 => {
+                let lane = self.raw_op(block, name, attr, ret, opcode, args);
+                let mask = self.m.i32(31);
+                self.m.bin(block, Bin::And, lane, mask)
+            }
+            113 | 114 => {
+                let bit = if opcode == 114 {
+                    let yes = self.m.bool(true);
+                    self.m.bin(block, Bin::Xor, args[0], yes)
+                } else { args[0] };
+                let (mask, _) = self.wave_ballot(block, bit);
+                let zero = self.m.i32(0);
+                self.m.cmp(block, if opcode == 114 { pred::EQ } else { pred::NE }, mask, zero)
+            }
+            117 => {
+                let mask = self.m.i32(31);
+                let lane = self.m.bin(block, Bin::And, args[1], mask);
+                let half = self.physical_half(block);
+                let physical = self.m.bin(block, Bin::Or, lane, half);
+                self.raw_op(block, name, attr, ret, opcode, &[args[0], physical])
+            }
+            118 => {
+                let yes = self.m.bool(true);
+                let (mask, _) = self.wave_ballot(block, yes);
+                let first = self.raw_op(block, "unaryBits.i32", Attr::ReadNone, self.t.i32, 32, &[mask]);
+                let half = self.physical_half(block);
+                let physical = self.m.bin(block, Bin::Or, first, half);
+                self.raw_op(block, "waveReadLaneAt.i32", Attr::NoUnwind, ret, 117, &[args[0], physical])
+            }
+            119..=121 => {
+                let operation = self.m.int_value(args[1]).expect("constant wave operation");
+                let unsigned = opcode != 120 && self.m.int_value(args[2]) == Some(1);
+                let identity = if opcode == 120 {
+                    self.m.i32(if operation == 0 { u32::MAX } else { 0 })
+                } else if ret == self.t.i32 {
+                    self.m.i32(match (operation, unsigned) {
+                        (0, _) => 0,
+                        (2, true) => u32::MAX,
+                        (2, false) => i32::MAX as u32,
+                        (3, true) => 0,
+                        (3, false) => i32::MIN as u32,
+                        _ => unreachable!("unsupported wave reduction"),
+                    })
+                } else if ret == self.t.f32 {
+                    self.m.f32(match operation {
+                        0 => 0,
+                        2 => f32::INFINITY.to_bits(),
+                        3 => f32::NEG_INFINITY.to_bits(),
+                        _ => unreachable!("unsupported float wave reduction"),
+                    })
+                } else {
+                    assert_eq!(operation, 0);
+                    let zero = self.m.i32(0);
+                    self.raw_op(block, "makeDouble.f64", Attr::ReadNone, ret, 101, &[zero, zero])
+                };
+                let upper = self.upper_half(block);
+                let lo_arg = self.m.select(block, upper, identity, args[0]);
+                let hi_arg = self.m.select(block, upper, args[0], identity);
+                let mut masked = args.to_vec();
+                masked[0] = lo_arg;
+                let lo = self.raw_op(block, name, attr, ret, opcode, &masked);
+                masked[0] = hi_arg;
+                let hi = self.raw_op(block, name, attr, ret, opcode, &masked);
+                self.m.select(block, upper, hi, lo)
+            }
+            _ => unreachable!("unsupported logical wave operation"),
+        }
+    }
+
     pub fn op(
+        &mut self,
+        block: usize,
+        name: &str,
+        attr: Attr,
+        ret: Ty,
+        opcode: u32,
+        args: &[V],
+    ) -> V {
+        if self.wave32_on_64 && matches!(opcode, 111 | 113 | 114 | 117..=121) {
+            return self.wave32_op(block, name, attr, ret, opcode, args);
+        }
+        self.raw_op(block, name, attr, ret, opcode, args)
+    }
+
+    fn raw_op(
         &mut self,
         block: usize,
         name: &str,
@@ -861,7 +987,7 @@ impl Shader {
                 && std::env::var_os("LARP_MESH_EMU_HEAP_FIRST_LANE").is_some_and(|v| v == "1")
         };
         let nonuniform = nonuniform || (self.threads.is_some() && !self.pixel
-            && !matches!(index, V::Const(_)) && heap_nonuniform_here());
+            && !matches!(index, V::Const(_)) && (self.wave32_on_64 || heap_nonuniform_here()));
         self.heap_handle_with_first_lane(
             block,
             index,
@@ -1415,7 +1541,7 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        if let Some(n) = self.dxil_wave_size() {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1522,7 +1648,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.host_threads().unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size: self.dxil_wave_size(),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);
@@ -1652,6 +1778,103 @@ mod tests {
         }
         s.m.terminate(b, Term::Ret);
         s.finish()
+    }
+
+    #[test]
+    fn wave64_only_logical_wave32_dxil() {
+        use crate::dxbc::{Container, FourCC, u32_at};
+        use crate::emit::bitcode::{Cast, pred};
+
+        let fixture = |virtual_wave32| {
+            let mut s = Shader::new(false);
+            s.threads = Some([8, 8, 1]);
+            s.wave_size = Some(32);
+            s.wave32_on_64 = virtual_wave32;
+            assert_eq!(s.host_threads(), Some([64, 1, 1]));
+            let b = s.entry;
+            let i32t = s.t.i32;
+            let i1t = s.t.i1;
+            let f32t = s.t.f32;
+            let voidt = s.t.void;
+            let flat = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+            let lane = s.op(b, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+            let first = s.op(b, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
+            let seven = s.m.i32(7);
+            let read = s.op(b, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[flat, seven]);
+            let bit = s.m.cmp(b, pred::IULT, lane, seven);
+            let (lo, hi) = s.wave_ballot(b, bit);
+            if virtual_wave32 {
+                assert_eq!(s.m.int_value(hi), Some(0));
+            }
+            let any = s.op(b, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
+            let all = s.op(b, "waveAllTrue", Attr::NoUnwind, i1t, 114, &[bit]);
+            let any = s.m.cast(b, Cast::ZExt, any, i32t);
+            let all = s.m.cast(b, Cast::ZExt, all, i32t);
+            let mut results = vec![lane, first, read, lo, hi, any, all];
+            let zero = s.m.i8(0);
+            let one = s.m.i8(1);
+            for (code, unsigned) in [(0, 1), (2, 1), (2, 0), (3, 1), (3, 0)] {
+                let operation = s.m.i8(code);
+                let sign = s.m.i8(unsigned);
+                results.push(s.op(b, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[flat, operation, sign]));
+            }
+            for code in 0..3 {
+                let operation = s.m.i8(code);
+                results.push(s.op(b, "waveActiveBit.i32", Attr::NoUnwind, i32t, 120, &[flat, operation]));
+            }
+            results.push(s.op(b, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[flat, zero, one]));
+            let float = s.m.cast(b, Cast::UiToFp, flat, f32t);
+            for code in [0, 2, 3] {
+                let operation = s.m.i8(code);
+                let r = s.op(b, "waveActiveOp.f32", Attr::NoUnwind, f32t, 119, &[float, operation, zero]);
+                results.push(s.m.cast(b, Cast::Bitcast, r, i32t));
+            }
+            let r = s.op(b, "wavePrefixOp.f32", Attr::NoUnwind, f32t, 121, &[float, zero, one]);
+            results.push(s.m.cast(b, Cast::Bitcast, r, i32t));
+            let h = s.root_uav_handle(0);
+            let stride = s.m.i32(results.len() as u32 * 4);
+            let base = s.m.bin(b, Bin::Mul, flat, stride);
+            let undef = s.m.undef(i32t);
+            let mask = s.m.i8(1);
+            let align = s.m.i32(4);
+            for (k, result) in results.into_iter().enumerate() {
+                let offset = s.m.i32(k as u32 * 4);
+                let address = s.m.bin(b, Bin::Add, base, offset);
+                s.op(b, "rawBufferStore.i32", Attr::NoUnwind, voidt, 140, &[h, address, undef, result, undef, undef, undef, mask, align]);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.finish()
+        };
+
+        for virtual_wave32 in [false, true] {
+            let (dxil, ops) = super::recording(|| fixture(virtual_wave32));
+            let c = Container::parse(&dxil).expect("DXIL container");
+            let psv = c.part(FourCC::PSV0).expect("PSV metadata").data;
+            let expected = if virtual_wave32 { (0, u32::MAX) } else { (32, 32) };
+            assert_eq!((u32_at(psv, 20).unwrap(), u32_at(psv, 24).unwrap()), expected);
+            let count = |name: &str| ops.iter().filter(|op| op.as_str() == name).count();
+            assert_eq!(count("waveActiveOp.i32"), if virtual_wave32 { 10 } else { 5 });
+            assert_eq!(count("wavePrefixOp.i32"), if virtual_wave32 { 2 } else { 1 });
+            assert_eq!(count("waveReadLaneFirst.i32"), if virtual_wave32 { 0 } else { 1 });
+            assert_eq!(count("waveReadLaneAt.i32"), if virtual_wave32 { 2 } else { 1 });
+            #[cfg(windows)]
+            if let Ok(mut v) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+                v.validate(&mut dxil.clone()).expect("logical Wave32 DXIL validation");
+            }
+        }
+    }
+
+    #[test]
+    fn logical_wave32_heap_indices_are_nonuniform() {
+        let mut s = Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        s.wave_size = Some(32);
+        s.wave32_on_64 = true;
+        let b = s.entry;
+        let index = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+        HEAP_HANDLES.with(|h| h.borrow_mut().clear());
+        let _ = s.heap_handle(b, index, false, false, (11, 0));
+        HEAP_HANDLES.with(|h| assert_eq!(&*h.borrow(), &[(false, true)]));
     }
 
     #[test]

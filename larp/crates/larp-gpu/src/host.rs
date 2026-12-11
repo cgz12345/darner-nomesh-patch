@@ -3302,7 +3302,10 @@ fn create() -> windows::core::Result<Host> {
             let requested = std::env::var("LARP_HOST_MAX_WAVE").ok();
             let effective = effective_host_max_wave(o1.WaveLaneCountMin, o1.WaveLaneCountMax, requested.as_deref());
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, effective, requested = ?requested, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(effective);
+            larp_shader::emit::set_host_wave_range(o1.WaveLaneCountMin, effective);
+            if larp_shader::emit::host_wave64_only() {
+                tracing::info!("Wave64-only adapter: partition physical waves into logical 32-lane waves for console Wave32 shaders");
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())

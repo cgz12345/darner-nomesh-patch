@@ -2378,6 +2378,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// The widest wave the host GPU runs (0: not known – no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOST_MIN_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 #[cfg(test)]
 thread_local! {
@@ -2574,7 +2575,30 @@ pub(super) fn heap_first_lane_for(
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
-    HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+    set_host_wave_range(0, lanes);
+}
+
+pub fn set_host_wave_range(min: u32, max: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    HOST_MIN_WAVE.store(min, Relaxed);
+    HOST_MAX_WAVE.store(max, Relaxed);
+}
+
+fn fixed_wave64(min: u32, max: u32) -> bool {
+    min == 64 && max == 64
+}
+
+pub fn host_wave64_only() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    fixed_wave64(HOST_MIN_WAVE.load(Relaxed), HOST_MAX_WAVE.load(Relaxed))
+}
+
+#[test]
+fn wave64_only_requires_both_hardware_bounds() {
+    assert!(fixed_wave64(64, 64));
+    assert!(!fixed_wave64(32, 64));
+    assert!(!fixed_wave64(32, 32));
+    assert!(!fixed_wave64(0, 64));
 }
 
 thread_local! {
@@ -3303,7 +3327,8 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            s.wave32_on_64 = !x.native.wave64 && host_wave64_only();
+            if console_lanes || one_wave && s.lds_dwords > 0 || s.wave32_on_64 {
                 s.wave_size = Some(wave);
             }
         }
@@ -3324,6 +3349,7 @@ impl<'a> Lower<'a> {
                 if wave == 32 || !host_uses_wave32() {
                     s.wave_size = Some(wave);
                 }
+                s.wave32_on_64 = wave == 32 && host_wave64_only();
                 s.inputs.clear();
                 s.outputs.clear();
                 s.prims.clear();
@@ -3357,6 +3383,7 @@ impl<'a> Lower<'a> {
                         half: false,
                     }];
                     s.vertex_lanes = true;
+                    s.wave32_on_64 = false;
                     let mut group: HashSet<Value> =
                         x.io.inputs.iter().filter(|i| i.1 == Input::MeshGroup).map(|i| i.0).collect();
                     loop {
@@ -5435,13 +5462,8 @@ impl<'a> Lower<'a> {
                 let bit = self.boolean(m, at);
                 self.balloting.remove(&lo);
                 let bit = bit?;
-                let i32t = self.s.t.i32;
-                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let r = self
-                    .s
-                    .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+                let mut xy = self.s.wave_ballot(at, bit);
                 self.s.flags |= flags::WAVE_OPS;
-                let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
                 if self.exchange.is_some() {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     let b = self.def_block.get(&lo).copied();
@@ -7809,9 +7831,7 @@ impl<'a> Lower<'a> {
         let Some(g) = guard else {
             return (first, self.s.m.bool(true));
         };
-        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-        let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
-        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        let (lo, hi) = self.s.wave_ballot(c, g);
         let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
         // FirstbitLo (dx.op 32): the lowest set bit
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
