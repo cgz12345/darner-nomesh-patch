@@ -39,6 +39,13 @@ No new generated title shader replacements, runtimes, game files or game caches 
 - The GPU crate and test source also type-check with diagnostics enabled on the Windows target. Adapted the readback diagnostic regression to Vodka's shared submission-tail lifecycle and fixed a diagnostic-only borrow conflict.
 - Windows CI now fetches the hash-checked FidelityFX source prerequisites before the application check, and separately checks GPU diagnostic tests. Full local workspace check could not start because the offline Cargo cache lacks dependencies and crates.io is not reachable. Await native Windows CI results; no graphics hardware test ran.
 
+## Sixth integration checkpoint
+
+- Fixed materialization inside another Git worktree: Git had silently ignored manual patches in a nested untracked directory. Apply in an isolated temporary Git context, verify reverse application, then remove the temporary repository. Nested reproduction now matches standalone materialization.
+- Reconciled the game/HLE Rust frontend settings, preserving Vodka's screen-effects and weather implementation and the NoMesh FOV and HDR controls. Unconnected legacy film grain, lens flares, weather setting and first-run recommendation prompt remain deferred.
+- Game and HLE Windows-target Rust checks passed with native C builds bypassed only for local type-checking. Eight CPU resource-management regressions passed (copy spans, write-range indexing and descriptor generation/reuse; extracted standalone harness).
+- The next migration incorporates the independent 0.7.1 crash-fixes branch, pinned at `7fd98478ad1c2320ee404cd5dcad9539c7fb68c4`.
+
 ## Work remaining
 
 - Complete semantic integration of Mesh emulation into Vodka's translated graphics/compute recording, preserving thin-list replay, ordered submission, coalesced sends and native close parking.

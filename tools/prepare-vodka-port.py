@@ -11,7 +11,7 @@ VODKA = "8c65543e1b02bdb7c3c84e28a6f285f5685c7121"
 REPO = Path(__file__).resolve().parents[1]
 EXCLUDED = {".gitattributes", "Cargo.toml", "README.md"}
 DEFERRED = ("docs/", "locales/", "shaders/replace/")
-MANUAL = ("vodka-port/adapt-source.patch", "vodka-port/shader-source.patch", "vodka-port/gpu-source.patch", "vodka-port/diagnostics-source.patch")
+MANUAL = ("vodka-port/adapt-source.patch", "vodka-port/shader-source.patch", "vodka-port/gpu-source.patch", "vodka-port/diagnostics-source.patch", "vodka-port/frontend-source.patch")
 
 def run(args, cwd=None, check=True, **kw):
     return subprocess.run(args, cwd=cwd, check=check, **kw)
@@ -108,9 +108,14 @@ def materialize(vodka, destination, ledger, omit_manual=False):
             if (source / item).exists():
                 shutil.copy2(source / item, destination / item)
     if not omit_manual:
-        for patch in MANUAL:
-            git(destination, "apply", "--check", str(REPO / patch))
-            git(destination, "apply", str(REPO / patch))
+        git(destination, "init", "-q")
+        try:
+            for patch in MANUAL:
+                git(destination, "apply", "--check", str(REPO / patch))
+                git(destination, "apply", str(REPO / patch))
+                git(destination, "apply", "--reverse", "--check", str(REPO / patch))
+        finally:
+            shutil.rmtree(destination / ".git")
     counts = Counter(x["status"] for x in report.values())
     result = {"vodka_commit": VODKA, "nomesh_commit": git(REPO, "rev-parse", "HEAD", capture_output=True, text=True).stdout.strip(),
               "production_ready": False, "counts": dict(counts), "unresolved_hunks": sum(x.get("hunks", 0) for x in report.values()),

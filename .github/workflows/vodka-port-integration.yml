@@ -66,6 +66,7 @@ jobs:
           cargo check --locked -p larp-shader 2>&1 | Tee-Object -FilePath ../migration-shader-check.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Fetch hash-checked FSR3 SDK sources
+        if: always()
         working-directory: vodka-integration
         shell: pwsh
         run: ./tools/fetch-ffx.ps1

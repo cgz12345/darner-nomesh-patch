@@ -1,0 +1,262 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 2dee351..ee61a85 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -283,6 +283,7 @@ pub fn run(
+     crate::hooks::aim_vignette(&hash, image.base());
+     crate::hooks::rain_height_range(&hash, image.base());
+     crate::weather::install(&hash, image.base());
++    unsafe { larp_hle::fov::install(&hash, image.base()) };
+     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+     #[cfg(feature = "diagnostics")]
+     crate::hooks::mip_counts(&hash, image.base());
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 1f0fb2d..588b561 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -66,6 +66,9 @@ pub enum Target {
+     DisplayMode,
+     /// HDR10 output (`larp_gpu::hdr::ask_hdr`): 0 off (SDR), 1 on (HDR10).
+     Hdr,
++    HdrPaperWhite,
++    HdrPeakNits,
++    Fov(FovView),
+     /// Composite draw distance scale (`lod_scale`, `grass_lod`, and inverse
+     /// `small_cull_threshold` for `< 100%`) applied dynamically to un-overridden fields.
+     DrawScale,
+@@ -95,6 +98,9 @@ impl Target {
+             Target::ScreenEffect(_) => Some("on"),
+             Target::DisplayMode => Some("borderless"),
+             Target::Hdr => Some("off"),
++            Target::HdrPaperWhite => Some("150 nits"),
++            Target::HdrPeakNits => Some("the display's own"),
++            Target::Fov(_) => Some("the title's own"),
+             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
+         }
+     }
+@@ -117,12 +123,18 @@ impl Target {
+             | Target::ScreenEffect(_)
+             | Target::DisplayMode
+             | Target::Hdr
++            | Target::HdrPaperWhite
++            | Target::HdrPeakNits
++            | Target::Fov(_)
+             | Target::CrowdDensity
+             | Target::TrafficDensity => false,
+         }
+     }
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum FovView { ThirdOnFoot, ThirdVehicle, FirstOnFoot, FirstVehicle }
++
+ /// One of the title's screen effects the layer can leave out ([`Target::ScreenEffect`]).
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum ScreenEffect {
+@@ -498,7 +510,7 @@ pub const SETTINGS: &[Setting] = &[
+         page: Page::Picture,
+         label: "HDR10 output",
+         about: "The picture as HDR10 on a display Windows has in HDR mode; the title then makes its own HDR picture. Off is the SDR picture.",
+-        target: Target::HdrOutput,
++        target: Target::Hdr,
+         choices: SWITCH,
+         when: When::Start("the display is told to the title, and the swap chain's colour space chosen, once at start"),
+         env: Some("LARP_HDR"),
+@@ -605,46 +617,6 @@ pub const SETTINGS: &[Setting] = &[
+     fov("fov_third_vehicle", "FOV: third person, vehicle", "Width of the view behind a vehicle you are in, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::ThirdVehicle),
+     fov("fov_first_on_foot", "FOV: first person, on foot", "Width of the first-person view on foot, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::FirstOnFoot),
+     fov("fov_first_vehicle", "FOV: first person, vehicle", "Width of the first-person view in a vehicle, in horizontal degrees at 16:9. Default is the title's own. Game build 1.0.2.1 only. The number is exact for the title's normal view; where its camera is wider or tighter, so is yours.", FovView::FirstVehicle),
+-    Setting {
+-        key: "vignette",
+-        page: Page::Picture,
+-        label: "Vignette",
+-        about: "The darkened corners and edges of the picture, also when aiming or moving fast. Off removes them. Game build 1.0.2.1 only.",
+-        target: Target::Vignette,
+-        choices: SWITCH,
+-        when: When::Now,
+-        env: None,
+-    },
+-    Setting {
+-        key: "film_grain",
+-        page: Page::Picture,
+-        label: "Film grain",
+-        about: "Experimental: the noise the title lays over the picture. Off removes it. Not yet confirmed in game. Game build 1.0.2.1 only.",
+-        target: Target::FilmGrain,
+-        choices: SWITCH,
+-        when: When::Now,
+-        env: None,
+-    },
+-    Setting {
+-        key: "lens_flares",
+-        page: Page::Picture,
+-        label: "Lens flares",
+-        about: "Experimental: the flares bright lights and the sun leave on the lens. Off removes them. Not yet confirmed in game. Game build 1.0.2.1 only.",
+-        target: Target::LensFlares,
+-        choices: SWITCH,
+-        when: When::Now,
+-        env: None,
+-    },
+-    Setting {
+-        key: "weather_fix",
+-        page: Page::Picture,
+-        label: "Weather fix",
+-        about: "Experimental: puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
+-        target: Target::WeatherFix,
+-        choices: SWITCH,
+-        when: When::Start("the hook is placed once, before the title starts"),
+-        env: Some("LARP_WEATHER_FIX"),
+-    },
+     Setting {
+         key: "vignette",
+         page: Page::Picture,
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 9254181..01dcd1c 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -167,8 +167,9 @@ fn refresh_look(l: &mut Look) {
+     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+         return;
+     }
++    let Some(host) = crate::host::host_if_initialized() else { return };
+     let asked = ASKED.load(Relaxed);
+-    l.figures = crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
++    l.figures = host.video_memory().map(|[system, used, ..]| Figures {
+         budget: if asked == 0 { system } else { system.min(asked) },
+         system,
+         used,
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 5ecc854..496532b 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -226,7 +226,7 @@ fn pause_reserve_enabled() -> bool {
+ 
+ fn pause_recovery_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+-    *ON.get_or_init(|| std::env::var("LARP_STREAM_PAUSE_RECOVER").map_or(true, |v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")))
++    *ON.get_or_init(|| std::env::var("LARP_STREAM_PAUSE_RECOVER").is_ok_and(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "" | "0" | "off" | "false" | "no")))
+ }
+ 
+ fn recover_ceiling(previous: u64, fresh: u64, used: u64, previous_used: u64, room: u64, previous_room: u64, enabled: bool) -> u64 {
+@@ -1821,7 +1821,7 @@ static COMMITTED: AtomicU64 = AtomicU64::new(0);
+ 
+ fn add(i: usize, n: u64) {
+     FRAME[i].fetch_add(n, Relaxed);
+-    if matches!(i, REFUSED_BUDGET | REFUSED_MAPS | REFUSED_ROOM) { PRESSURE_REFUSED.fetch_add(n, Relaxed); }
++    if i == REFUSED_BUDGET { PRESSURE_REFUSED.fetch_add(n, Relaxed); }
+ }
+ 
+ /// The allocator's frame line, in every build, beside the line of changes
+diff --git a/crates/larp-hle/src/modules/xgamesave.rs b/crates/larp-hle/src/modules/xgamesave.rs
+index 196741d..09f70ff 100644
+--- a/crates/larp-hle/src/modules/xgamesave.rs
++++ b/crates/larp-hle/src/modules/xgamesave.rs
+@@ -510,7 +510,6 @@ impl Update {
+             return io_error(&self.dir, &e);
+         }
+         // A game save committed: the weather fix counts them (`crate::weather`).
+-        crate::weather::saved(&self.name);
+         // The old version is garbage now; a crash here leaves it for later.
+         if let Some(old) = &current {
+             let _ = std::fs::remove_dir_all(&old.dir);
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index 2f1995c..8932e0f 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -232,6 +232,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
+             }
+             _ => None,
+         },
++        Target::HdrPaperWhite => text.trim().parse::<f64>().ok().filter(|v| (80.0..=500.0).contains(v)),
++        Target::HdrPeakNits => text.trim().parse::<f64>().ok().filter(|v| (200.0..=10000.0).contains(v)),
++        Target::Fov(_) => text.trim().parse::<f64>().ok().filter(|v| v.is_finite() && (30.0..=160.0).contains(v)),
+         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
+         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
+     };
+@@ -296,6 +299,9 @@ fn ours(target: Target, value: Option<f64>) {
+         // Borderless fullscreen by default unless windowed is chosen.
+         Target::DisplayMode => larp_gpu::ask_display_mode(value.is_none_or(|v| v >= 0.5)),
+         Target::Hdr => larp_gpu::hdr::ask_hdr(value.is_some_and(|v| v >= 0.5)),
++        Target::HdrPaperWhite => larp_gpu::hdr::ask_paper_white(value.map(|v| v as f32)),
++        Target::HdrPeakNits => larp_gpu::hdr::ask_max_nits(value.map(|v| v as f32)),
++        Target::Fov(view) => crate::fov::set(view, value.map(|v| v as f32)),
+         Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+         Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
+         Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
+@@ -314,7 +320,8 @@ fn ours_status(target: Target) -> String {
+         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+         Target::DisplayMode => larp_gpu::display_mode_status(),
+-        Target::Hdr => larp_gpu::hdr::status(),
++        Target::Hdr | Target::HdrPaperWhite | Target::HdrPeakNits => larp_gpu::hdr::status(),
++        Target::Fov(_) => String::new(),
+         Target::CrowdDensity => crate::population::crowd_status(),
+         Target::TrafficDensity => crate::population::traffic_status(),
+         Target::FirstPerson
+@@ -340,7 +347,6 @@ pub fn load(path: PathBuf) {
+         Ok(text) => text,
+         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+             let text = file::default_text();
+-            FRESH.store(true, Ordering::Relaxed);
+             match save(&path, &text) {
+                 Ok(()) => println!(
+                     "settings       {} written with its defaults",
+@@ -648,6 +654,9 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             | Target::ScreenEffect(_)
+             | Target::DisplayMode
+             | Target::Hdr
++            | Target::HdrPaperWhite
++            | Target::HdrPeakNits
++            | Target::Fov(_)
+             | Target::DrawScale
+             | Target::CrowdDensity
+             | Target::TrafficDensity => None,
+@@ -683,6 +692,9 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             | Target::ScreenEffect(_)
+             | Target::DisplayMode
+             | Target::Hdr
++            | Target::HdrPaperWhite
++            | Target::HdrPeakNits
++            | Target::Fov(_)
+             | Target::DrawScale
+             | Target::CrowdDensity
+             | Target::TrafficDensity => {}
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 7a245b7..8c43640 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -246,20 +246,6 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+         return true;
+     }
+ 
+-    // The first start's question (`super::recommend::offer`): shown once the
+-    // title polls its input, what is held now not taken as a press.
+-    if s.menu.prompt_due && !s.menu.open {
+-        s.menu.prompt_due = false;
+-        if super::recommend::open(s, true) {
+-            s.menu.open = true;
+-            super::set_menu_open(true);
+-            s.menu.swallow = None;
+-            s.menu.held = held;
+-            show(s);
+-            return true;
+-        }
+-    }
+-
+     let pressed = held & !s.menu.held;
+     s.menu.held = held;
+     if pressed & FIRST_PERSON != 0
+diff --git a/crates/larp-hle/src/vehicle.rs b/crates/larp-hle/src/vehicle.rs
+index e151591..969bdbe 100644
+--- a/crates/larp-hle/src/vehicle.rs
++++ b/crates/larp-hle/src/vehicle.rs
+@@ -388,6 +388,10 @@ fn in_play(base: usize) -> bool {
+ }
+ 
+ /// Where the local player sits (`None` on foot, out of play, or unhooked).
++pub unsafe fn know_image(base: usize) { BASE.store(base, Ordering::Release); }
++
++pub fn playing() -> bool { let base = BASE.load(Ordering::Acquire); base != 0 && in_play(base) }
++
+ pub fn seat() -> Seat {
+     static LAST: AtomicU8 = AtomicU8::new(0);
+     static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
