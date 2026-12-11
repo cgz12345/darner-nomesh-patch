@@ -46,3 +46,4 @@ larp-nomesh-white-light-ditto-diagnostics.patch
 larp-nomesh-spatial-lighting-fg-disocclusion.patch
 larp-nomesh-view-light-ao.patch
 larp-nomesh-world-light-coherent-gather.patch
+larp-nomesh-packed-light-gather.patch

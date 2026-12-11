@@ -13,7 +13,7 @@ class Visibility(unittest.TestCase):
     def test_gather_all_lanes_reach_group_barriers(self):
         root = Path(__file__).resolve().parents[2]
         source = (root / "larp/crates/larp-gpu/src/ambient.rs").read_text(encoding="utf-8")
-        gather = source.split("void gather(", 1)[1].split("#endif", 1)[0]
+        gather = source.split("void gather(", 1)[1].split("#ifdef AIR", 1)[0]
         before_last_barrier = gather.rsplit("GroupMemoryBarrierWithGroupSync();", 1)[0]
         self.assertNotIn("return", before_last_barrier)
         self.assertIn("if (valid)", before_last_barrier)

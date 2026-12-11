@@ -28,6 +28,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -c "import pathlib,re; p=pathlib.Path; a='larp/crates/larp-gpu/src/ambient.rs'; [(p(out).write_text(re.search(r'const SOURCE: &str = r#\x22(.*?)\x22#;',p(src).read_text(encoding='utf-8'),re.S)[1],encoding='utf-8')) for src,out in [('baseline-v070/'+a,'baseline.hlsl'),(a,'candidate.hlsl')]]"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test-frame-pipeline-report.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/frame-pipeline-report.py --assert-reproduction
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build D3D12 fixture
@@ -57,12 +59,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/frame-pipeline-report.py --baseline candidate.csv --candidate coherent.csv --output coherent-report.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:LARP_FIXTURE_COHERENT
           $env:LARP_FIXTURE_WORLD = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl world 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline candidate.csv --candidate world.csv --require-improvement --output world-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_FIXTURE_COHERENT = '1'
           & .\frame_pipeline.exe --frame candidate.hlsl combined 256 144 warp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tools/frame-pipeline-report.py --baseline baseline.csv --candidate combined.csv --require-improvement --output combined-report.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-Content frame-report.json,coherent-report.json,combined-report.json >> $env:GITHUB_STEP_SUMMARY
+          Get-Content frame-report.json,coherent-report.json,world-report.json,combined-report.json >> $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -73,6 +81,8 @@ jobs:
             frame-report.json
             coherent.csv
             coherent-report.json
+            world.csv
+            world-report.json
             combined.csv
             combined-report.json
           if-no-files-found: ignore

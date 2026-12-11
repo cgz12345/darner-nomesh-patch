@@ -31,3 +31,13 @@ For a traffic-light scene, capture at least two frames before, during and after 
 ```
 
 Run `python tools/temporal-light-report.py capture.json --out temporal.json`. It reports local color contrast normalized to the control luminance, offscreen/return retention, luminance, clipped fraction, and blue-white fraction. Report all of these alongside the native FPS capture. This is an image-observation metric, not a measurement of physical scene radiance.
+
+For repeated hardware A/B fixture measurement (after building the same executable and extracting both sources), run:
+
+```powershell
+python tools/run-frame-pipeline.py --exe frame_pipeline.exe --baseline baseline.hlsl --candidate candidate.hlsl --out bench/fixture-v100 --adapter hardware:0 --width 1920 --height 1080 --pairs 3 --coherent --world
+```
+
+The runner alternates order A/B, B/A, A/B and reports median paired total GPU time change and red retention difference. It disables raw-frame disk output while retaining GPU timing and quality metrics; run the 256x144 CI-style image-quality test separately.
+
+First experiment: the dynamic nested coherent-gather loop reduced diffuse error (p99 absolute error 0.000122) but **increased** total WARP GPU time by about 19%. It is rejected. The chromatic proxy simultaneously improved offscreen retention to 0.2962 and reduced red RMSE to 0.30758 (25.3% less), with low red spill (outside-reference p99 0.00522). The next experiment replaces the nested loop with a single 64-lane prefix compaction of coherent/incoherent cells and a contiguous gather list. The report now separates world-only and packed-gather-only configurations and records actual packed cell count.

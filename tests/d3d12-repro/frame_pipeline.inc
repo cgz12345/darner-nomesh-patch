@@ -2,7 +2,8 @@
 
 static int frame_pipeline_test(ID3D12Device* dev, ID3D12InfoQueue* info, const char* source, const char* output, UINT w, UINT h) {
     if (w<64 || h<36 || w%2 || h%2 || w>3840 || h>2160) throw std::runtime_error("fixture dimensions");
-    constexpr UINT count=2*64*36+1+25*64*36+12+2*320*180+80*45+4+2*(64*36/4)+12+2*64*36+3+8+80*45;
+    constexpr UINT count=2*64*36+1+25*64*36+12+2*320*180+80*45+4+2*(64*36/4)+2*64*36+1+12+2*64*36+3+8+80*45;
+    constexpr UINT packed_count=2*64*36+1+25*64*36+12+2*320*180+80*45+4+2*(64*36/4)+2*64*36;
     constexpr UINT64 cb=UINT64(count)*16, pb=UINT64(160*90*3+1)*16;
     auto raw=read(source), scene=read("tests/d3d12-repro/frame_scene.hlsl");
     std::string ambient(raw.begin(),raw.end()), fixture(scene.begin(),scene.end());
@@ -30,7 +31,8 @@ static int frame_pipeline_test(ID3D12Device* dev, ID3D12InfoQueue* info, const c
          raise=compile(ambient,"RAISE","raise",root), bound=compile(ambient,world?"BOUND\n#define WORLD_BOUND":"BOUND","bound_light",root),
          depth_pso=compile(fixture,"SCENE_DEPTH","main",root), rad_pso=compile(fixture,"SCENE_RADIANCE","main",root),
          final_pso=compile(fixture,"SCENE_COMPOSITE","main",finish_root);
-    ComPtr<ID3D12PipelineState> world_update, world_reflect;
+    ComPtr<ID3D12PipelineState> world_update, world_reflect, compact;
+    if(coherent)compact=compile(ambient,"COMPACT_CELLS","compact_cells",root);
     if(world){world_update=compile(ambient,"WORLD_UPDATE","world_update",root);world_reflect=compile(ambient,"WORLD_REFLECT","world_reflect",root);}
     auto uav_buffer=[](UINT64 n){auto d=buffer(n);d.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;return d;};
     auto cells=make(dev,D3D12_HEAP_TYPE_DEFAULT,uav_buffer(cb),D3D12_RESOURCE_STATE_COPY_DEST);
@@ -74,11 +76,17 @@ static int frame_pipeline_test(ID3D12Device* dev, ID3D12InfoQueue* info, const c
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};UINT64 image_bytes=0;auto desc=actual->GetDesc();dev->GetCopyableFootprints(&desc,0,1,0,&fp,nullptr,nullptr,&image_bytes);
     image_bytes=(image_bytes+511)&~UINT64(511);
     auto images=make(dev,D3D12_HEAP_TYPE_READBACK,buffer(image_bytes*2),D3D12_RESOURCE_STATE_COPY_DEST);
+    auto packed_read=make(dev,D3D12_HEAP_TYPE_READBACK,buffer(16),D3D12_RESOURCE_STATE_COPY_DEST);
     auto copy=[&](ID3D12Resource* r,UINT64 offset){trans(r,U,C);D3D12_TEXTURE_COPY_LOCATION src{},dst{};src.pResource=r;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;dst.pResource=images.Get();dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dst.PlacedFootprint=fp;dst.PlacedFootprint.Offset=offset;list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);trans(r,C,U);};
     std::ofstream csv(std::string(output)+".csv");if(!csv)throw std::runtime_error("fixture csv");
-    std::ofstream actual_raw(std::string(output)+".actual.bin",std::ios::binary), truth_raw(std::string(output)+".truth.bin",std::ios::binary);
-    if(!actual_raw||!truth_raw)throw std::runtime_error("fixture raw output");
-    csv<<"frame,pitch,source_visible,wall_ms,gpu_ms,scene_ms,keep_ms,gather_ms,raise_ms,miss_ms,composite_ms,ideal_red,actual_red,red_rmse,rgb_rmse\n";
+    bool raw_images=GetEnvironmentVariableA("LARP_FIXTURE_METRICS_ONLY",nullptr,0)==0;
+    std::ofstream actual_raw, truth_raw;
+    if(raw_images) {
+        actual_raw.open(std::string(output)+".actual.bin",std::ios::binary);
+        truth_raw.open(std::string(output)+".truth.bin",std::ios::binary);
+        if(!actual_raw||!truth_raw)throw std::runtime_error("fixture raw output");
+    }
+    csv<<"frame,pitch,source_visible,wall_ms,gpu_ms,scene_ms,keep_ms,gather_ms,raise_ms,miss_ms,composite_ms,ideal_red,actual_red,red_rmse,rgb_rmse,gather_cells\n";
     for(UINT i=0;i<32;++i) {
         float angle=i<8?-10.f:i<20?-10.f-(i-7)*2.8f:-43.6f+(i-19)*2.8f;
         float yaw=20.f*3.14159265358979323846f/180.f,si=std::sin(yaw),co=std::cos(yaw);
@@ -95,7 +103,7 @@ static int frame_pipeline_test(ID3D12Device* dev, ID3D12InfoQueue* info, const c
         auto dx=(w+7)/8,dy=(h+7)/8;
         mark(0);run(depth_pso.Get(),1,dx,dy);trans(depth.Get(),U,S);run(rad_pso.Get(),2,dx,dy);mark(1);
         run(keep.Get(),2,8,9);run(mean.Get(),2,1,1);if(world)run(world_update.Get(),2,1,1);mark(2);
-        run(place.Get(),3,8,9);if(world)run(world_update.Get(),3,1,1);run(gather.Get(),3,5,6);mark(3);
+        run(place.Get(),3,8,9);if(world)run(world_update.Get(),3,1,1);if(coherent)run(compact.Get(),3,1,1);run(gather.Get(),3,5,6);mark(3);
         UINT clear[4]{};list->ClearUnorderedAccessViewUint(gpu(3),cpu(3,false),light.Get(),clear,0,nullptr);barrier();
         run(raise.Get(),3,dx,dy);mark(4);
         f(0,.75f);list->SetComputeRoot32BitConstants(0,40,words,0);if(world)run(world_reflect.Get(),4,10,6);run(bound.Get(),4,(w/2+7)/8,(h/2+7)/8);mark(5);
@@ -105,11 +113,17 @@ static int frame_pipeline_test(ID3D12Device* dev, ID3D12InfoQueue* info, const c
         trans(depth.Get(),S,U);trans(light.Get(),S,U);trans(miss.Get(),S,U);execute();
         double wall=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
         check(times->Map(0,nullptr,&map),"fixture timestamps");auto t=static_cast<UINT64*>(map);double ms[6];for(UINT j=0;j<6;++j){if(t[j+1]<t[j])throw std::runtime_error("fixture timestamp order");ms[j]=(t[j+1]-t[j])*1000.0/freq;}double total=(t[6]-t[0])*1000.0/freq;times->Unmap(0,nullptr);
-        check(alloc->Reset(),"fixture readback allocator");check(list->Reset(alloc.Get(),nullptr),"fixture readback list");copy(actual.Get(),0);copy(truth.Get(),image_bytes);execute();
+        check(alloc->Reset(),"fixture readback allocator");check(list->Reset(alloc.Get(),nullptr),"fixture readback list");copy(actual.Get(),0);copy(truth.Get(),image_bytes);
+        if(coherent){trans(cells.Get(),U,C);list->CopyBufferRegion(packed_read.Get(),0,cells.Get(),UINT64(packed_count)*16,16);trans(cells.Get(),C,U);}
+        execute();
+        float gather_cells=2304;
+        if(coherent){check(packed_read->Map(0,nullptr,&map),"fixture packed count");gather_cells=*static_cast<float*>(map);packed_read->Unmap(0,nullptr);if(!(gather_cells>=576&&gather_cells<=2304))throw std::runtime_error("fixture packed count bounds");}
         check(images->Map(0,nullptr,&map),"fixture image map");double ideal=0,got=0,red_err=0,rgb_err=0;UINT samples=0;
         for(UINT y=0;y<h;++y){
-            actual_raw.write(static_cast<const char*>(map)+y*fp.Footprint.RowPitch,w*16);
-            truth_raw.write(static_cast<const char*>(map)+image_bytes+y*fp.Footprint.RowPitch,w*16);
+            if(raw_images) {
+                actual_raw.write(static_cast<const char*>(map)+y*fp.Footprint.RowPitch,w*16);
+                truth_raw.write(static_cast<const char*>(map)+image_bytes+y*fp.Footprint.RowPitch,w*16);
+            }
             for(UINT x=0;x<w;++x){
             auto p=reinterpret_cast<const float*>(static_cast<const char*>(map)+y*fp.Footprint.RowPitch+x*16);
             auto q=reinterpret_cast<const float*>(static_cast<const char*>(map)+image_bytes+y*fp.Footprint.RowPitch+x*16);
@@ -124,7 +138,7 @@ static int frame_pipeline_test(ID3D12Device* dev, ID3D12InfoQueue* info, const c
         bool visible=z>0 && std::abs((3*co-5*si)/(z*.45f*w/h))<1 && std::abs((-(3*si+5*co)*sp-.7f*cp)/(z*.45f))<1;
         csv<<i<<','<<angle<<','<<int(visible)<<','<<wall<<','<<total;
         for(double x:ms)csv<<','<<x;
-        csv<<','<<ideal/samples<<','<<got/samples<<','<<std::sqrt(red_err/samples)<<','<<std::sqrt(rgb_err/(3.0*w*h))<<'\n';
+        csv<<','<<ideal/samples<<','<<got/samples<<','<<std::sqrt(red_err/samples)<<','<<std::sqrt(rgb_err/(3.0*w*h))<<','<<gather_cells<<'\n';
     }
     CloseHandle(evt);
     for(UINT64 i=0;i<info->GetNumStoredMessages();++i){SIZE_T n=0;info->GetMessage(i,nullptr,&n);std::vector<char> buf(n);auto msg=reinterpret_cast<D3D12_MESSAGE*>(buf.data());info->GetMessage(i,msg,&n);if(msg->Severity==D3D12_MESSAGE_SEVERITY_ERROR||msg->Severity==D3D12_MESSAGE_SEVERITY_CORRUPTION){std::fprintf(stderr,"%s\n",msg->pDescription);return 1;}}

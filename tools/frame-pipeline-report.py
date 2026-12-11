@@ -78,6 +78,8 @@ def summarize(rows, timed=True):
             values=[r[key] for r in measured]
             out[key]={"mean":statistics.mean(values),"p99":float(np.quantile(values,.99)),"fps_equivalent":1000/statistics.mean(values)}
         out["median_phase_ms"]={p:statistics.median(r[p] for r in measured) for p in PHASES}
+        if "gather_cells" in rows[0]:
+            out["median_gather_cells"]=statistics.median(r["gather_cells"] for r in measured)
         out["mean_rgb_rmse"]=statistics.mean(r["rgb_rmse"] for r in rows)
     return out
 
