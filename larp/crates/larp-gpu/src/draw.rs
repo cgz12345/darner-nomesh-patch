@@ -6496,7 +6496,7 @@ impl State {
         } else {
             (args_base, 0u32, 0u32)
         };
-        let split = single_fast && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
+        let split = safe_max == 1 && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
         if !split
             && let Some(fast) = emu.fast.as_ref()
             && emu.fast_indirect_safe
@@ -6636,7 +6636,7 @@ impl State {
                     args_off,
                     count_off,
                     has_count,
-                    0,
+                    first_group,
                 ];
                 // SAFETY: an open list with live prep root signature, PSO and buffers.
                 unsafe {

@@ -1298,7 +1298,7 @@ cbuffer PrepArgs : register(b0) {
     uint args_offset;
     uint count_offset;
     uint has_count_buf;
-    uint dispatch_arg_offset;
+    uint first_group;
 };
 
 ByteAddressBuffer args_buf  : register(t0);
@@ -1312,8 +1312,8 @@ void main() {
     // buffer (nearly 100% of GTA VI's indirect mesh draws): no loop and no
     // slot_map writes 鈥?the mesh CS uses local_group directly (base_group = 0).
     if (max_cmds == 1u && has_count_buf == 0u) {
-        uint gx = args_buf.Load(args_offset + dispatch_arg_offset);
-        uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+        uint gx = args_buf.Load(args_offset);
+        uint emitted = (gx > first_group && gx <= 65535u) ? min(gx - first_group, group_cap) : 0u;
         out_ind.Store3(0, uint3(emitted, 1, 1));
         out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
         out_ind.Store(32, 0u);
@@ -1325,13 +1325,16 @@ void main() {
         if (c < num_cmds) num_cmds = c;
     }
     uint emitted = 0;
+    uint skip = first_group;
     for (uint i = 0; i < num_cmds && emitted < group_cap; ++i) {
-        uint base = args_offset + i * stride_bytes + dispatch_arg_offset;
+        uint base = args_offset + i * stride_bytes;
         // The console supplies only X for indirect mesh dispatches; unfilled
         // slots can hold X > 65535 (see indirect.rs).
         uint gx = args_buf.Load(base);
         if (gx == 0 || gx > 65535u) continue;
-        for (uint g = 0; g < gx && emitted < group_cap; ++g) {
+        uint start = min(skip, gx);
+        skip -= start;
+        for (uint g = start; g < gx && emitted < group_cap; ++g) {
             slot_map.Store(emitted * 4, g);
             emitted++;
         }

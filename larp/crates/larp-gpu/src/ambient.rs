@@ -618,7 +618,7 @@ bool frame_matches(uint idx) {
     float4 pr=cells[idx+1];
     return camera_valid!=0 && v.z==1 && asuint(v.x)==frame_lo && asuint(v.y)==frame_hi &&
         abs(pr.x-camera_near)<max(1e-5,.001*camera_near) && abs(pr.y-camera_tan)<.005*camera_tan &&
-        abs(pr.z-camera_aspect)<.005*camera_aspect && dot(cells[idx+2].xyz,camera_right.xyz)>.9999 &&
+        abs(pr.z-camera_aspect)<.005*camera_aspect && abs(pr.w-camera_far)<.005*camera_far && dot(cells[idx+2].xyz,camera_right.xyz)>.9999 &&
         dot(cells[idx+3].xyz,camera_up.xyz)>.9999 && dot(cells[idx+4].xyz,camera_forward.xyz)>.9999 &&
         length(cells[idx+5].xyz-camera_at.xyz)<.05;
 }
@@ -1211,11 +1211,16 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float3 found = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
-    found = max(found, bound_held * max(level, 0.0));
+    if (no_ray != 0) {
+        float limit = dot(found, LUMA) * 1.25;
+        found = max(found, min(bound_held * max(level, 0.0), limit));
+    } else {
+        found = max(found, bound_held * max(level, 0.0));
+    }
 #ifdef WORLD_BOUND
     uint2 q=min(uint2((float2(at.xy)+.5)*float2(TX,TY)/float2(w,h)),uint2(TX-1,TY-1));
     float4 extra=cells[WORLD_RESULT+q.y*TX+q.x];
-    if(extra.w>0 && any(extra.rgb>0)) {
+    if(extra.w>0 && finite4(extra) && any(extra.rgb>0)) {
         float z=camera_seen(int2((float2(at.xy)+.5)*float2(width,height)/float2(w,h))).z;
         float compatible=1.0-smoothstep(.04,.12,abs(z-extra.w)/max(z,.01));
         found+=extra.rgb*compatible*max(level,0.0);

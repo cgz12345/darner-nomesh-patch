@@ -55,7 +55,7 @@ def rows(path):
     with Path(path).open(encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
         expected = {"elapsed_us", "window", "frame_us", "local_used_bytes", "local_budget_bytes", "shared_used_bytes", "fast_draws_total", "dropped_draws_total"}
-        optional = {"mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total", "mesh_fused_draws_total"}
+        optional = {"mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total", "mesh_fused_draws_total", "native_present_ok_total", "generated_present_ok_total", "present_nonzero_total"}
         fields = set(reader.fieldnames or [])
         if not expected <= fields <= expected | optional:
             raise ValueError(f"{path}: wrong frame CSV schema")
@@ -94,13 +94,17 @@ def summarize_frames(path, start_s, duration_s, window=None):
         if delta is None or abs((b - a) - delta) > 2:
             raise ValueError(f"{path}: interrupted frame sequence or incomplete CSV")
     metrics = frame_metrics(intervals)
-    for key in ("fast_draws_total", "dropped_draws_total", "mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total", "mesh_fused_draws_total"):
+    for key in ("fast_draws_total", "dropped_draws_total", "mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total", "mesh_fused_draws_total", "native_present_ok_total", "generated_present_ok_total", "present_nonzero_total"):
         if key not in samples[0]:
             continue
         series = [r[key] for r in samples]
         if None in series or series != sorted(series):
             raise ValueError(f"{path}: nonmonotonic {key}")
         metrics[key.removesuffix("_total")] = series[-1] - series[0]
+    if "native_present_ok" in metrics and "generated_present_ok" in metrics:
+        seconds = (times[-1] - times[0]) / 1e6
+        metrics["application_present_ok_fps"] = (metrics["native_present_ok"] + metrics["generated_present_ok"]) / seconds
+        metrics["explicit_generated_present_ok_fps"] = metrics["generated_present_ok"] / seconds
     metrics["dropped_per_frame"] = metrics["dropped_draws"] / len(intervals)
     mem = [r for r in in_range if r["local_used_bytes"] is not None and r["local_budget_bytes"] is not None and r["shared_used_bytes"] is not None]
     if len(mem) < max(2, math.floor(duration_s / 3)):

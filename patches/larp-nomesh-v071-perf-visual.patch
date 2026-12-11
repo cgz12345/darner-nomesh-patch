@@ -1,0 +1,203 @@
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+index d36df27..268476b 100644
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -618,7 +618,7 @@ bool frame_matches(uint idx) {
+     float4 pr=cells[idx+1];
+     return camera_valid!=0 && v.z==1 && asuint(v.x)==frame_lo && asuint(v.y)==frame_hi &&
+         abs(pr.x-camera_near)<max(1e-5,.001*camera_near) && abs(pr.y-camera_tan)<.005*camera_tan &&
+-        abs(pr.z-camera_aspect)<.005*camera_aspect && dot(cells[idx+2].xyz,camera_right.xyz)>.9999 &&
++        abs(pr.z-camera_aspect)<.005*camera_aspect && abs(pr.w-camera_far)<.005*camera_far && dot(cells[idx+2].xyz,camera_right.xyz)>.9999 &&
+         dot(cells[idx+3].xyz,camera_up.xyz)>.9999 && dot(cells[idx+4].xyz,camera_forward.xyz)>.9999 &&
+         length(cells[idx+5].xyz-camera_at.xyz)<.05;
+ }
+@@ -1211,11 +1211,16 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+     reflected.GetDimensions(w, h);
+     if (at.x >= w || at.y >= h) return;
+     float3 found = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
+-    found = max(found, bound_held * max(level, 0.0));
++    if (no_ray != 0) {
++        float limit = dot(found, LUMA) * 1.25;
++        found = max(found, min(bound_held * max(level, 0.0), limit));
++    } else {
++        found = max(found, bound_held * max(level, 0.0));
++    }
+ #ifdef WORLD_BOUND
+     uint2 q=min(uint2((float2(at.xy)+.5)*float2(TX,TY)/float2(w,h)),uint2(TX-1,TY-1));
+     float4 extra=cells[WORLD_RESULT+q.y*TX+q.x];
+-    if(extra.w>0 && any(extra.rgb>0)) {
++    if(extra.w>0 && finite4(extra) && any(extra.rgb>0)) {
+         float z=camera_seen(int2((float2(at.xy)+.5)*float2(width,height)/float2(w,h))).z;
+         float compatible=1.0-smoothstep(.04,.12,abs(z-extra.w)/max(z,.01));
+         found+=extra.rgb*compatible*max(level,0.0);
+diff --git a/crates/larp-gpu/src/benchmark.rs b/crates/larp-gpu/src/benchmark.rs
+index 815d7bc..b0846d4 100644
+--- a/crates/larp-gpu/src/benchmark.rs
++++ b/crates/larp-gpu/src/benchmark.rs
+@@ -18,6 +18,26 @@ struct Capture {
+ }
+ 
+ static CAPTURE: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
++static NATIVE_PRESENT: AtomicU64 = AtomicU64::new(0);
++static GENERATED_PRESENT: AtomicU64 = AtomicU64::new(0);
++static FAILED_PRESENT: AtomicU64 = AtomicU64::new(0);
++
++pub(crate) fn present_result(generated: bool, result: i32) {
++    let counter = if result != 0 { &FAILED_PRESENT } else if generated { &GENERATED_PRESENT } else { &NATIVE_PRESENT };
++    counter.fetch_add(1, Relaxed);
++}
++
++#[cfg(test)]
++#[test]
++fn successful_present_counts_exclude_nonzero_status() {
++    let before = [NATIVE_PRESENT.load(Relaxed), GENERATED_PRESENT.load(Relaxed), FAILED_PRESENT.load(Relaxed)];
++    present_result(false, 0);
++    present_result(true, 0);
++    present_result(true, -1);
++    present_result(false, 1);
++    assert_eq!([NATIVE_PRESENT.load(Relaxed), GENERATED_PRESENT.load(Relaxed), FAILED_PRESENT.load(Relaxed)], [before[0]+1,before[1]+1,before[2]+2]);
++}
++
+ static FAST: AtomicU64 = AtomicU64::new(0);
+ static DROPPED: AtomicU64 = AtomicU64::new(0);
+ static MESH_SCOPED: AtomicU64 = AtomicU64::new(0);
+@@ -101,7 +121,7 @@ fn capture() -> Option<&'static Mutex<Capture>> {
+                 return None;
+             }
+         });
+-        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total,mesh_pruned_draws_total,mesh_indexed_draws_total,mesh_fused_draws_total").and_then(|_| file.flush()).is_err() {
++        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total,mesh_pruned_draws_total,mesh_indexed_draws_total,mesh_fused_draws_total,native_present_ok_total,generated_present_ok_total,present_nonzero_total").and_then(|_| file.flush()).is_err() {
+             tracing::warn!(?path, "benchmark CSV header could not be written");
+             return None;
+         }
+@@ -127,9 +147,12 @@ pub(crate) fn record(window: usize, now: Instant, interval: Duration) {
+     let pruned = MESH_PRUNED.load(Relaxed);
+     let indexed = MESH_INDEXED.load(Relaxed);
+     let fused = MESH_FUSED.load(Relaxed);
++    let native = NATIVE_PRESENT.load(Relaxed);
++    let generated = GENERATED_PRESENT.load(Relaxed);
++    let nonzero = FAILED_PRESENT.load(Relaxed);
+     let written = match memory {
+-        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped},{pruned},{indexed},{fused}", local[1], local[0], shared[1]),
+-        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped},{pruned},{indexed},{fused}"),
++        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped},{pruned},{indexed},{fused},{native},{generated},{nonzero}", local[1], local[0], shared[1]),
++        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped},{pruned},{indexed},{fused},{native},{generated},{nonzero}"),
+     };
+     if written.and_then(|_| if sample { c.file.flush() } else { Ok(()) }).is_err() {
+         c.failed = true;
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 36fd468..170fb5b 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1709,15 +1709,17 @@ impl Presenting {
+             self.retire(Box::new(panel));
+         }
+         if ran {
+-            self.present();
++            self.present(shown);
+         }
+     }
+ 
+-    fn present(&self) {
++    fn present(&self, shown: Shown) {
+         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
+         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+-        PRESENTED.fetch_add(1, Relaxed);
++        let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
++        crate::benchmark::present_result(matches!(shown, Shown::Generated(_)), result.0);
++        crate::host::presented(result);
++        if result.0 == 0 { PRESENTED.fetch_add(1, Relaxed); }
+     }
+ 
+     fn reset_cadence(&mut self) {
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index e343db7..53a5720 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -6496,7 +6496,7 @@ impl State {
+         } else {
+             (args_base, 0u32, 0u32)
+         };
+-        let split = single_fast && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
++        let split = safe_max == 1 && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
+         if !split
+             && let Some(fast) = emu.fast.as_ref()
+             && emu.fast_indirect_safe
+@@ -6636,7 +6636,7 @@ impl State {
+                     args_off,
+                     count_off,
+                     has_count,
+-                    0,
++                    first_group,
+                 ];
+                 // SAFETY: an open list with live prep root signature, PSO and buffers.
+                 unsafe {
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index ed1f00d..7955084 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -18227,7 +18227,9 @@ impl Host {
+                 if streamline {
+                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
+                 }
+-                presented(p.swap_chain.Present(0, present_flags()));
++                let result = p.swap_chain.Present(0, present_flags());
++                crate::benchmark::present_result(false, result.0);
++                presented(result);
+                 if streamline {
+                     crate::slfg::after_present();
+                 }
+@@ -18502,8 +18504,8 @@ pub(crate) fn shown_dpi() -> Option<(u32, u32)> {
+ /// said once for each result, since a swap chain that shows nothing says
+ /// why only there.
+ pub(crate) fn presented(result: windows::core::HRESULT) {
+-    crate::overlay::perf::presented();
+     if result.0 == 0 {
++        crate::overlay::perf::presented();
+         return;
+     }
+     static SAID: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index 84b2784..0e5d22b 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -1298,7 +1298,7 @@ cbuffer PrepArgs : register(b0) {
+     uint args_offset;
+     uint count_offset;
+     uint has_count_buf;
+-    uint dispatch_arg_offset;
++    uint first_group;
+ };
+ 
+ ByteAddressBuffer args_buf  : register(t0);
+@@ -1312,8 +1312,8 @@ void main() {
+     // buffer (nearly 100% of GTA VI's indirect mesh draws): no loop and no
+     // slot_map writes 鈥?the mesh CS uses local_group directly (base_group = 0).
+     if (max_cmds == 1u && has_count_buf == 0u) {
+-        uint gx = args_buf.Load(args_offset + dispatch_arg_offset);
+-        uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
++        uint gx = args_buf.Load(args_offset);
++        uint emitted = (gx > first_group && gx <= 65535u) ? min(gx - first_group, group_cap) : 0u;
+         out_ind.Store3(0, uint3(emitted, 1, 1));
+         out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
+         out_ind.Store(32, 0u);
+@@ -1325,13 +1325,16 @@ void main() {
+         if (c < num_cmds) num_cmds = c;
+     }
+     uint emitted = 0;
++    uint skip = first_group;
+     for (uint i = 0; i < num_cmds && emitted < group_cap; ++i) {
+-        uint base = args_offset + i * stride_bytes + dispatch_arg_offset;
++        uint base = args_offset + i * stride_bytes;
+         // The console supplies only X for indirect mesh dispatches; unfilled
+         // slots can hold X > 65535 (see indirect.rs).
+         uint gx = args_buf.Load(base);
+         if (gx == 0 || gx > 65535u) continue;
+-        for (uint g = 0; g < gx && emitted < group_cap; ++g) {
++        uint start = min(skip, gx);
++        skip -= start;
++        for (uint g = start; g < gx && emitted < group_cap; ++g) {
+             slot_map.Store(emitted * 4, g);
+             emitted++;
+         }

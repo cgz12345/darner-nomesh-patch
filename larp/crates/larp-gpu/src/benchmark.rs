@@ -18,6 +18,26 @@ struct Capture {
 }
 
 static CAPTURE: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
+static NATIVE_PRESENT: AtomicU64 = AtomicU64::new(0);
+static GENERATED_PRESENT: AtomicU64 = AtomicU64::new(0);
+static FAILED_PRESENT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn present_result(generated: bool, result: i32) {
+    let counter = if result != 0 { &FAILED_PRESENT } else if generated { &GENERATED_PRESENT } else { &NATIVE_PRESENT };
+    counter.fetch_add(1, Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn successful_present_counts_exclude_nonzero_status() {
+    let before = [NATIVE_PRESENT.load(Relaxed), GENERATED_PRESENT.load(Relaxed), FAILED_PRESENT.load(Relaxed)];
+    present_result(false, 0);
+    present_result(true, 0);
+    present_result(true, -1);
+    present_result(false, 1);
+    assert_eq!([NATIVE_PRESENT.load(Relaxed), GENERATED_PRESENT.load(Relaxed), FAILED_PRESENT.load(Relaxed)], [before[0]+1,before[1]+1,before[2]+2]);
+}
+
 static FAST: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 static MESH_SCOPED: AtomicU64 = AtomicU64::new(0);
@@ -101,7 +121,7 @@ fn capture() -> Option<&'static Mutex<Capture>> {
                 return None;
             }
         });
-        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total,mesh_pruned_draws_total,mesh_indexed_draws_total,mesh_fused_draws_total").and_then(|_| file.flush()).is_err() {
+        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total,mesh_pruned_draws_total,mesh_indexed_draws_total,mesh_fused_draws_total,native_present_ok_total,generated_present_ok_total,present_nonzero_total").and_then(|_| file.flush()).is_err() {
             tracing::warn!(?path, "benchmark CSV header could not be written");
             return None;
         }
@@ -127,9 +147,12 @@ pub(crate) fn record(window: usize, now: Instant, interval: Duration) {
     let pruned = MESH_PRUNED.load(Relaxed);
     let indexed = MESH_INDEXED.load(Relaxed);
     let fused = MESH_FUSED.load(Relaxed);
+    let native = NATIVE_PRESENT.load(Relaxed);
+    let generated = GENERATED_PRESENT.load(Relaxed);
+    let nonzero = FAILED_PRESENT.load(Relaxed);
     let written = match memory {
-        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped},{pruned},{indexed},{fused}", local[1], local[0], shared[1]),
-        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped},{pruned},{indexed},{fused}"),
+        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped},{pruned},{indexed},{fused},{native},{generated},{nonzero}", local[1], local[0], shared[1]),
+        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped},{pruned},{indexed},{fused},{native},{generated},{nonzero}"),
     };
     if written.and_then(|_| if sample { c.file.flush() } else { Ok(()) }).is_err() {
         c.failed = true;
