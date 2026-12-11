@@ -53,7 +53,7 @@ files = {
     "host.rs": ["join_ranges", "join_copy_ranges", "joining_ranges_compacts_in_place_without_changing_coverage", "automatic_shader_modes", "automatic_shader_modes_respect_hardware_and_explicit_forcing"],
     "mesh_emu.rs": [
         "batch_enabled_for", "compact_enabled_for", "root_delta_enabled_for", "queue_enabled_for", "batch_limit_for",
-        "fast_enabled_for", "indexed_unpack_enabled_for", "mesh_output_size_for", "changed_view", "delta_view_bindings_match_exact_replay", "safe_indirect_count", "fast_index_capacity",
+        "fast_enabled_for", "indexed_unpack_enabled_for", "fused_index_enabled_for", "mesh_output_size_for", "changed_view", "delta_view_bindings_match_exact_replay", "safe_indirect_count", "fast_index_capacity",
         "compact_fits", "mesh_memory_limit", "mesh_ring_size", "mesh_pool_bytes",
         "mesh_pool_allowed", "bounded_group_cap", "mesh_switch_matrix",
         "mesh_indirect_count_and_compact_capacity_are_bounded", "mesh_pool_scales_slots_not_geometry_capacity",
