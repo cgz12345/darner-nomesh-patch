@@ -1,0 +1,611 @@
+{
+  "vodka_commit": "8c65543e1b02bdb7c3c84e28a6f285f5685c7121",
+  "nomesh_commit": "925809a882e552cf90727c064476606bb3ae0240",
+  "production_ready": false,
+  "counts": {
+    "review-metadata-or-replacement": 37,
+    "partial-vodka-conflicts-retained": 63,
+    "ported-clean": 42,
+    "review-vodka-deletion": 16,
+    "already-present": 1,
+    "review-add-add": 2,
+    "merged-clean": 16
+  },
+  "unresolved_hunks": 422,
+  "files": {
+    ".gitattributes": {
+      "status": "review-metadata-or-replacement"
+    },
+    "Cargo.toml": {
+      "status": "review-metadata-or-replacement"
+    },
+    "README.md": {
+      "status": "review-metadata-or-replacement"
+    },
+    "apps/larp/build.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 8
+    },
+    "apps/larp/build_support/dxc_path.rs": {
+      "status": "ported-clean"
+    },
+    "apps/larp/src/fgtools.rs": {
+      "status": "ported-clean"
+    },
+    "apps/larp/src/hooks.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 2
+    },
+    "apps/larp/src/main.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 4
+    },
+    "apps/larp/src/mods.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 3
+    },
+    "apps/larp/src/nvprofile.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "apps/larp/src/pieces.rs": {
+      "status": "ported-clean"
+    },
+    "apps/larp/src/recommend.rs": {
+      "status": "ported-clean"
+    },
+    "apps/larp/src/run.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 6
+    },
+    "apps/larp/tests/dxc_path.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-core/src/policy.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-formats/src/bcpack.rs": {
+      "status": "already-present"
+    },
+    "crates/larp-formats/src/bcpack/tests.rs": {
+      "status": "review-add-add"
+    },
+    "crates/larp-game/src/hooks.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 3
+    },
+    "crates/larp-game/src/settings.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 9
+    },
+    "crates/larp-gpu/Cargo.toml": {
+      "status": "merged-clean"
+    },
+    "crates/larp-gpu/build.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-gpu/build/patch.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/d3d12ma/D3D12MemAlloc.h": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/d3d12ma/shim.cpp": {
+      "status": "merged-clean"
+    },
+    "crates/larp-gpu/src/ambient.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/askwhy.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-gpu/src/barriers.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 9
+    },
+    "crates/larp-gpu/src/barriers/legacy.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/barriers/scope.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/benchmark.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/cardmem.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 7
+    },
+    "crates/larp-gpu/src/cardzones.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-gpu/src/copyback.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 2
+    },
+    "crates/larp-gpu/src/copyheaps.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/descriptor.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 16
+    },
+    "crates/larp-gpu/src/descriptor/entries.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/descriptor/host.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 3
+    },
+    "crates/larp-gpu/src/descriptor/stage.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 8
+    },
+    "crates/larp-gpu/src/descriptor/stage/range_filter.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/dlss.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 8
+    },
+    "crates/larp-gpu/src/dlssfg.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 33
+    },
+    "crates/larp-gpu/src/draw.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 35
+    },
+    "crates/larp-gpu/src/ffx.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 3
+    },
+    "crates/larp-gpu/src/fgcadence.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/fgcar/mask.hlsl": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/fgcar/mask.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/fgcar/mod.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/fgcar/swap.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/frame.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-gpu/src/fsr.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 7
+    },
+    "crates/larp-gpu/src/fsr/history.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/fsrfg.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 2
+    },
+    "crates/larp-gpu/src/hdr.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 6
+    },
+    "crates/larp-gpu/src/heapfeed.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 2
+    },
+    "crates/larp-gpu/src/heaps.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 8
+    },
+    "crates/larp-gpu/src/host.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 34
+    },
+    "crates/larp-gpu/src/host/copy_stream.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 2
+    },
+    "crates/larp-gpu/src/host/deferred_close.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/hudless.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-gpu/src/hwinfo.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/lib.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 5
+    },
+    "crates/larp-gpu/src/list.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 7
+    },
+    "crates/larp-gpu/src/memory.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 7
+    },
+    "crates/larp-gpu/src/mesh_emu.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/mfg.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-gpu/src/mips.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-gpu/src/mvfg.hlsl": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-gpu/src/mvfg.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-gpu/src/ownedslab.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/pager.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 16
+    },
+    "crates/larp-gpu/src/pipeline.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 3
+    },
+    "crates/larp-gpu/src/pipeline/blobs.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 7
+    },
+    "crates/larp-gpu/src/pipeline/blobs/tests.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-gpu/src/pipeline/created.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-gpu/src/pipeline/host.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 6
+    },
+    "crates/larp-gpu/src/pipeline/make.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 12
+    },
+    "crates/larp-gpu/src/pipeline/manifest.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 6
+    },
+    "crates/larp-gpu/src/poolheap.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-gpu/src/regions.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 2
+    },
+    "crates/larp-gpu/src/residency.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-gpu/src/resource.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 5
+    },
+    "crates/larp-gpu/src/resource/published.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/rt.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-gpu/src/safecopy.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-gpu/src/sessionwatch.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/shader_cache.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 7
+    },
+    "crates/larp-gpu/src/shader_replace.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 8
+    },
+    "crates/larp-gpu/src/shadow.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 13
+    },
+    "crates/larp-gpu/src/slfg.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-gpu/src/sparse.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-gpu/src/staging.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-gpu/src/stall.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-gpu/src/texevents.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-gpu/src/texheap.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 6
+    },
+    "crates/larp-gpu/src/texture.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 4
+    },
+    "crates/larp-gpu/src/wcdemand.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/src/wcheap.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-gpu/src/write_ranges.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-gpu/tests/build_patch.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-hle/src/fov.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-hle/src/lib.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 2
+    },
+    "crates/larp-hle/src/modules/dstorage.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 8
+    },
+    "crates/larp-hle/src/modules/dstorage/submit_bench.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-hle/src/modules/gameinput.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-hle/src/modules/gameinput/mouse.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-hle/src/modules/xgamesave.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-hle/src/mousehook.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-hle/src/screenfx.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-hle/src/settings.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 11
+    },
+    "crates/larp-hle/src/settings/extra.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-hle/src/settings/look.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-hle/src/settings/menu.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 8
+    },
+    "crates/larp-hle/src/settings/recommend.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-hle/src/vehicle.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-hle/src/weather.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-shader/examples/render_fixture.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-shader/src/emit/bary_gs.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-shader/src/emit/bitcode.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-shader/src/emit/bitcode/opt.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 13
+    },
+    "crates/larp-shader/src/emit/buffer_tests.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-shader/src/emit/by_hash.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 3
+    },
+    "crates/larp-shader/src/emit/by_hash/stripped_gone.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "crates/larp-shader/src/emit/by_hash/whole.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-shader/src/emit/host.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-shader/src/emit/lower.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 11
+    },
+    "crates/larp-shader/src/emit/lower/perm.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-shader/src/emit/mesh_emu.rs": {
+      "status": "ported-clean"
+    },
+    "crates/larp-shader/src/emit/mod.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 8
+    },
+    "crates/larp-shader/src/emit/rayquery.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-shader/src/emit/shader.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 3
+    },
+    "crates/larp-shader/src/emit/sites.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-shader/src/ir.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 5
+    },
+    "crates/larp-shader/src/ir/tests.rs": {
+      "status": "review-add-add"
+    },
+    "crates/larp-shader/src/lib.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 4
+    },
+    "crates/larp-shader/src/resource.rs": {
+      "status": "merged-clean"
+    },
+    "crates/larp-shader/tests/page_boundaries/dispatch.rs": {
+      "status": "review-vodka-deletion"
+    },
+    "crates/larp-shader/tests/sources.rs": {
+      "status": "partial-vodka-conflicts-retained",
+      "hunks": 1
+    },
+    "docs/controls-and-input.md": {
+      "status": "review-metadata-or-replacement"
+    },
+    "docs/controls.example.ini": {
+      "status": "review-metadata-or-replacement"
+    },
+    "docs/environment-variables.md": {
+      "status": "review-metadata-or-replacement"
+    },
+    "docs/faq.md": {
+      "status": "review-metadata-or-replacement"
+    },
+    "docs/frame-generation.md": {
+      "status": "review-metadata-or-replacement"
+    },
+    "docs/recommended-settings.md": {
+      "status": "review-metadata-or-replacement"
+    },
+    "docs/setup-and-quickstart.md": {
+      "status": "review-metadata-or-replacement"
+    },
+    "docs/troubleshooting-and-crashes.md": {
+      "status": "review-metadata-or-replacement"
+    },
+    "docs/weather.md": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/de.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/en.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/es.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/fr.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/it.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/pl.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/pt-BR.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/ru.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/tr.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/zh-CN.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "locales/zh-TW.json": {
+      "status": "review-metadata-or-replacement"
+    },
+    "patches/README.md": {
+      "status": "ported-clean"
+    },
+    "patches/fsr3-car-disocclusion.patch": {
+      "status": "ported-clean"
+    },
+    "patches/fsr3-car-shadow.patch": {
+      "status": "ported-clean"
+    },
+    "patches/fsr3-edge-fade.patch": {
+      "status": "ported-clean"
+    },
+    "shaders/replace/002e93a6cc2aa355.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/07c93bfb77fecebb.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/0e64f14fae060d04.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/136986812880cead.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/6871d6e4b3ac9a10.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/926c46bab3b86bd6.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/96ccb14ef981fd85.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/a10179ab7eda0dc3.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/b58eb3ca6ee46427.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/dbdbf36298727135.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/f22a76fcb967ee59.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/f607780aa8e502d0.compute.hlsl": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/no_ray_query.hlsli": {
+      "status": "review-metadata-or-replacement"
+    },
+    "shaders/replace/trace_shadow_rays.hlsli": {
+      "status": "review-metadata-or-replacement"
+    },
+    "tools/fetch-ffx.ps1": {
+      "status": "ported-clean"
+    }
+  }
+}

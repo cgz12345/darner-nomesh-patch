@@ -1,0 +1,72 @@
+name: Vodka base migration diagnostics
+on:
+  push:
+    branches: [v071-vodka-integration]
+    paths:
+      - 'vodka-port/**'
+      - 'tools/prepare-vodka-port.py'
+      - 'larp/**'
+      - 'patches/**'
+      - '.github/workflows/vodka-port-integration.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: vodka-port-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Obtain pinned base
+        run: |
+          git init vodka-base
+          git -C vodka-base remote add origin https://github.com/skuza-oss/vodka.git
+          git -C vodka-base fetch --depth=1 origin 8c65543e1b02bdb7c3c84e28a6f285f5685c7121
+          git -C vodka-base checkout --detach FETCH_HEAD
+      - name: Materialize exact migration and audit
+        run: python tools/prepare-vodka-port.py --vodka vodka-base --out vodka-integration --ledger migration.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: migration-ledger
+          path: migration.json
+  check:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Obtain pinned base
+        shell: pwsh
+        run: |
+          git init vodka-base
+          git -C vodka-base remote add origin https://github.com/skuza-oss/vodka.git
+          git -C vodka-base fetch --depth=1 origin 8c65543e1b02bdb7c3c84e28a6f285f5685c7121
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C vodka-base checkout --detach FETCH_HEAD
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Materialize exact migration and audit
+        shell: pwsh
+        run: |
+          python tools/prepare-vodka-port.py --vodka vodka-base --out vodka-integration --ledger migration.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check migrated shader compiler (diagnostic only)
+        working-directory: vodka-integration
+        shell: pwsh
+        run: |
+          cargo check --locked -p larp-shader 2>&1 | Tee-Object -FilePath ../migration-shader-check.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check migrated GPU and frontend (diagnostic only)
+        working-directory: vodka-integration
+        shell: pwsh
+        run: |
+          cargo check --locked -p larp 2>&1 | Tee-Object -FilePath ../migration-gpu-check.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: migration-compiler-diagnostics
+          path: |
+            migration.json
+            migration-*-check.log

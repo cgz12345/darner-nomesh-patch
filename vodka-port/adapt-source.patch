@@ -1,0 +1,337 @@
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 88256ac..797c742 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -148,18 +148,11 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+ /// Runs `f` with the host list and draw state of a title list, if there
+ /// is a host GPU, flushing any pending emulated mesh batch first.
+ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+-    // A title list written down: the list of ours, its stream translated so far.
+     let this = thin::for_external(this);
+-    if this.is_null() {
+-        return;
+-    }
+-    let ptr = this.cast_mut().cast::<List>();
+-    // SAFETY: the title passes one of our lists; a command list is recorded
+-    // by one thread at a time and `host` / `state` are disjoint fields.
+-    let Some(list) = (unsafe { (*ptr).host.as_ref() }) else { return };
++    let Some(list) = host_list_raw(this) else { return };
++    list.flush_mesh_emu();
+     #[cfg(feature = "diagnostics")]
+     let started = std::time::Instant::now();
+-    // SAFETY: the title passes one of our lists.
+     let state = unsafe { &(*this.cast::<List>()).state };
+     f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+     #[cfg(feature = "diagnostics")]
+@@ -170,6 +163,7 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
+ /// mesh dispatches, `ExecuteIndirect`, and lazy state setters that only flush
+ /// when their value actually changes).
+ fn with_state_mesh_emu(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
++    let this = thin::for_external(this);
+     let Some(list) = host_list_raw(this) else { return };
+     #[cfg(feature = "diagnostics")]
+     let started = std::time::Instant::now();
+@@ -213,14 +207,14 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
+ }
+ 
+ /// The host list behind a title list, if there is a host GPU.
+-pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+-    let this = thin::for_external(this);
++fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
+     if this.is_null() {
+         return None;
+     }
+     // SAFETY: the title passes one of our lists.
+     let host = unsafe { (*this.cast::<List>()).host.as_ref() }?;
+-    host.wait_close();
++    host.note_gpu_work();
++    host.bump_indirect_epoch();
+     Some(host)
+ }
+ 
+@@ -228,7 +222,7 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+ /// pending emulated mesh batch so subsequent barriers, copies, clears,
+ /// queries, or non-mesh draws observe exact command order.
+ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+-    let list = host_list_raw(this)?;
++    let list = host_list_raw(thin::for_external(this))?;
+     list.flush_mesh_emu();
+     Some(list)
+ }
+@@ -244,7 +238,6 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+     // SAFETY: the title passes one of our lists, closed: nothing records
+     // into it.
+     let list = unsafe { &*this.cast::<List>() };
+-    if let Some(host) = &list.host { host.wait_close(); }
+     list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+ }
+ 
+@@ -277,6 +270,7 @@ pub(crate) fn with_recording<R>(
+     // SAFETY: one of our lists, by its table.
+     let list = unsafe { &*this.cast::<List>() };
+     let host = list.host.as_ref()?;
++    host.flush_mesh_emu();
+     host.note_gpu_work();
+     host.bump_indirect_epoch();
+     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+@@ -672,8 +666,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+         // SAFETY: one of our lists, closed and submitted: nothing records
+         // into it until the title resets it.
+         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+-        if let Some(host) = &list.host { host.wait_close(); }
+-        let Some(host) = list.host.replace(fresh) else {
++            let Some(host) = list.host.replace(fresh) else {
+             continue;
+         };
+         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
+@@ -768,8 +761,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+         // SAFETY: one of our lists, closed and submitted: nothing records
+         // into it until the title resets it.
+         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+-        if let Some(host) = &list.host { host.wait_close(); }
+-        let Some(host) = list.host.replace(fresh) else {
++            let Some(host) = list.host.replace(fresh) else {
+             continue;
+         };
+         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
+@@ -953,7 +945,9 @@ extern "system" fn list_type(this: This) -> u32 {
+ }
+ extern "system" fn close(this: This) -> HRESULT {
+     let _zone = larp_tracy::zone!("list: close");
+-    if let Some(host) = host_list(this) {
++    let this = thin::for_external(this);
++    if let Some(host) = host_list_raw(this) {
++        host.flush_mesh_emu();
+         // SAFETY: the title passes one of our lists.
+         let state = unsafe { &(*this.cast::<List>()).state };
+         state.lock().unwrap_or_else(|e| e.into_inner()).flush_kept(host);
+@@ -977,7 +971,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
+         // SAFETY: the title passes one of our lists, and neither records
+         // into it nor submits it during its reset.
+         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+-        list.discard_hudless();
+         list.earlier.clear();
+         list.gate.clear();
+         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index efb1da1..7fa0f0c 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2000,13 +2000,11 @@ const DIRTY_CARD_FILLS: u16 = 1 << 11;
+ const DIRTY_CARD_DECLARED: u16 = 1 << 12;
+ const DIRTY_CARD_CLOSED: u16 = 1 << 13;
+ 
+-mod deferred_close;
+ 
+ /// A host command list, recorded from allocators of the threads that open
+ /// it (`crate::allocators`).
+ pub(crate) struct HostList {
+     pub(crate) list: ID3D12GraphicsCommandList,
+-    close_job: deferred_close::DeferredClose,
+     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
+     /// (`crate::barriers`): cast once when the list is made.
+     pub(crate) list7: ID3D12GraphicsCommandList7,
+@@ -11318,12 +11316,6 @@ impl Drop for HostList {
+     }
+ }
+ 
+-impl Drop for HostList {
+-    fn drop(&mut self) {
+-        self.wait_close();
+-    }
+-}
+-
+ impl HostList {
+     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
+     #[cfg(feature = "diagnostics")]
+@@ -11456,6 +11448,8 @@ impl HostList {
+     }
+ 
+     fn prepare_close(&self) {
++        self.flush_mesh_emu();
++        self.mesh_emu_common();
+         crate::query::close(self);
+         self.card_budget_out();
+         // The fills held for the close (`crate::fillclose`), on the thread
+@@ -11480,19 +11474,7 @@ impl HostList {
+                 self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+             }
+         }
+-        if defer {
+-            let list = self.list.clone();
+-            self.close_job.start(move || unsafe { list.Close() }.map_or_else(|e| e.code().0, |_| 0));
+-        } else {
+-            self.finish_close(unsafe { self.list.Close() });
+-        }
+-    }
+-
+-    pub(crate) fn wait_close(&self) {
+-        self.close_job.finish(|result| {
+-            let code = result.unwrap_or_else(|_| fail(format_args!("deferred command list close worker stopped")));
+-            self.finish_close(windows::core::HRESULT(code).ok());
+-        });
++        self.finish_close(unsafe { self.list.Close() });
+     }
+ 
+     fn finish_close(&self, result: windows::core::Result<()>) {
+@@ -11724,7 +11706,6 @@ impl HostList {
+     /// submission finished (a host list is submitted again only after
+     /// that), and with the list closed.
+     pub(crate) fn reset(&self) {
+-        self.wait_close();
+         #[cfg(feature = "diagnostics")]
+         let started = std::time::Instant::now();
+         self.finish_pending_close();
+@@ -11738,7 +11719,6 @@ impl HostList {
+     /// with nothing recorded since: it is opened, and holds nothing of what
+     /// it held before.
+     pub(crate) fn open(&self) {
+-        self.wait_close();
+         if let Err(e) = self.open_side(LEASE_LIST, &self.list) {
+             fail(format_args!("a host command list did not reset ({e})"));
+         }
+@@ -11797,7 +11777,6 @@ impl HostList {
+     /// What the list kept for its last recording goes. Only after the
+     /// list's last submission finished.
+     fn clear(&self) {
+-        self.wait_close();
+         self._alive.used();
+         self.id.store(fresh_id(), Ordering::Relaxed);
+         self.gpu_work.store(GPU_EMPTY, Ordering::Relaxed);
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index ec9b5a7..2b4fc64 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -954,7 +954,59 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+ /// Told when [`Presenting::waiting`] gains a picture.
+ static WAITING: Condvar = Condvar::new();
+ 
++fn completed_fence(value: u64) -> Option<u64> {
++    (value != u64::MAX).then_some(value)
++}
++
++#[test]
++fn frame_generation_fence_removal_is_not_completion() {
++    assert_eq!(completed_fence(0), Some(0));
++    assert_eq!(completed_fence(42), Some(42));
++    assert_eq!(completed_fence(u64::MAX), None);
++}
++
++const FG_LIST_LIMIT: usize = 8;
++
++fn fg_wait_target(sent: impl Iterator<Item = u64>, finished: u64) -> Option<u64> {
++    let mut count = 0;
++    let mut oldest = u64::MAX;
++    for value in sent {
++        if value <= finished {
++            return None;
++        }
++        count += 1;
++        oldest = oldest.min(value);
++    }
++    (count >= FG_LIST_LIMIT).then_some(oldest)
++}
++
++#[test]
++fn frame_generation_backpressure_waits_only_at_capacity() {
++    assert_eq!(fg_wait_target(1..8, 0), None);
++    assert_eq!(fg_wait_target(1..9, 0), Some(1));
++    assert_eq!(fg_wait_target(1..9, 1), None);
++    assert_eq!(fg_wait_target([17, 23, 15, 16, 24, 20, 21, 18].into_iter(), 14), Some(15));
++}
++
+ impl Presenting {
++    fn wait_value(&self, target: u64) {
++        let until = Instant::now() + Duration::from_secs(10);
++        while self.completed() < target {
++            if Instant::now() >= until {
++                crate::host::fail(format_args!(
++                    "frame generation: timed out waiting for fence {target}; context and textures still in use"
++                ));
++            }
++            std::thread::sleep(Duration::from_micros(200));
++        }
++    }
++
++    fn completed(&self) -> u64 {
++        completed_fence(unsafe { self.fence.GetCompletedValue() }).unwrap_or_else(|| {
++            crate::host::fail(format_args!("frame generation: fence reports device removal"))
++        })
++    }
++
+     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
+         // SAFETY: plain object creation.
+         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+@@ -980,7 +1032,7 @@ impl Presenting {
+ 
+     fn reap(&mut self) -> u64 {
+         // SAFETY: our fence.
+-        let finished = unsafe { self.fence.GetCompletedValue() };
++        let finished = self.completed();
+         self.retiring.retain(|(value, _)| *value > finished);
+         finished
+     }
+@@ -990,7 +1042,11 @@ impl Presenting {
+     /// signals our fence behind it. False if there was no list or it did
+     /// not run.
+     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
+-        let finished = self.reap();
++        let mut finished = self.reap();
++        if let Some(target) = fg_wait_target(self.lists.iter().map(|l| l.sent), finished) {
++            self.wait_value(target);
++            finished = self.reap();
++        }
+         let index = match self.lists.iter().position(|l| l.sent <= finished) {
+             Some(i) => i,
+             None => {
+@@ -1134,11 +1190,7 @@ impl Presenting {
+     /// Waits until every list of ours has run (bounded: a removed device
+     /// never signals).
+     fn wait(&self) {
+-        let until = Instant::now() + Duration::from_secs(2);
+-        // SAFETY: our fence.
+-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+-            std::thread::sleep(Duration::from_micros(200));
+-        }
++        self.wait_value(self.sent);
+     }
+ 
+     /// Our pictures for a frame of this size and format, with `count`
+diff --git a/crates/larp-shader/src/emit/mod.rs b/crates/larp-shader/src/emit/mod.rs
+index 9b8e67b..719bb8c 100644
+--- a/crates/larp-shader/src/emit/mod.rs
++++ b/crates/larp-shader/src/emit/mod.rs
+@@ -116,6 +116,8 @@ mod interphigh;
+ mod lower;
+ mod made;
+ mod meshexact;
++pub(crate) mod mesh_emu;
++pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, mesh_position_guard_enabled, unpack_vertex_shader, unpack_vertex_shader_indexed};
+ mod own_bits;
+ mod postfx;
+ pub use postfx::{Strips, postfx_strips_for, with_postfx_strips};
+@@ -131,10 +133,10 @@ use crate::native::{HwStage, NativeProgram, RootType};
+ use crate::{ShaderError, io, ir, resource, structure};
+ 
+ pub use sampler::StaticSampler;
+-pub use lower::{host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia, set_host_nvidia};
++pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_max_wave, host_nvidia, host_uses_wave32, host_wave64_only, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_wave_range, set_host_nvidia};
+ pub use rect::rect_list_gs;
+ pub use shader::{
+-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
++    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
+ };
+diff --git a/crates/larp-shader/src/lib.rs b/crates/larp-shader/src/lib.rs
+index 949685e..0ec5d07 100644
+--- a/crates/larp-shader/src/lib.rs
++++ b/crates/larp-shader/src/lib.rs
+@@ -66,6 +66,7 @@ pub fn sources() -> &'static [&'static str] {
+         include_str!("emit/made.rs"),
+         include_str!("emit/meshcounts.rs"),
+         include_str!("emit/meshexact.rs"),
++        include_str!("emit/mesh_emu.rs"),
+         include_str!("emit/mod.rs"),
+         include_str!("emit/own_bits.rs"),
+         include_str!("emit/postfx.rs"),
