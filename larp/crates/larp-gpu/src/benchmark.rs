@@ -20,6 +20,7 @@ struct Capture {
 static CAPTURE: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
 static FAST: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+static MESH_SCOPED: AtomicU64 = AtomicU64::new(0);
 const CPU_NAMES: [&str; 7] = ["submission", "plan_card_order", "late_blocked", "copyback_record", "mesh_batch_record", "heap_upload_send", "descriptor_sweep"];
 static CPU_NS: [AtomicU64; CPU_NAMES.len()] = [const { AtomicU64::new(0) }; CPU_NAMES.len()];
 static CPU_CALLS: [AtomicU64; CPU_NAMES.len()] = [const { AtomicU64::new(0) }; CPU_NAMES.len()];
@@ -79,6 +80,10 @@ pub(crate) fn dropped_draw() {
     DROPPED.fetch_add(1, Relaxed);
 }
 
+pub(crate) fn mesh_scoped_barrier() {
+    MESH_SCOPED.fetch_add(1, Relaxed);
+}
+
 fn capture() -> Option<&'static Mutex<Capture>> {
     CAPTURE.get_or_init(|| {
         let path = std::env::var_os("LARP_BENCH_CSV")?;
@@ -89,7 +94,7 @@ fn capture() -> Option<&'static Mutex<Capture>> {
                 return None;
             }
         });
-        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total").and_then(|_| file.flush()).is_err() {
+        if writeln!(file, "elapsed_us,window,frame_us,local_used_bytes,local_budget_bytes,shared_used_bytes,fast_draws_total,dropped_draws_total,mesh_scoped_barriers_total").and_then(|_| file.flush()).is_err() {
             tracing::warn!(?path, "benchmark CSV header could not be written");
             return None;
         }
@@ -111,9 +116,10 @@ pub(crate) fn record(window: usize, now: Instant, interval: Duration) {
     if sample { cpu_sample(&mut c, elapsed); }
     let fast = FAST.load(Relaxed);
     let dropped = DROPPED.load(Relaxed);
+    let scoped = MESH_SCOPED.load(Relaxed);
     let written = match memory {
-        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped}", local[1], local[0], shared[1]),
-        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped}"),
+        Some([local, shared]) => writeln!(c.file, "{elapsed},{window},{interval},{},{},{},{fast},{dropped},{scoped}", local[1], local[0], shared[1]),
+        None => writeln!(c.file, "{elapsed},{window},{interval},,,,{fast},{dropped},{scoped}"),
     };
     if written.and_then(|_| if sample { c.file.flush() } else { Ok(()) }).is_err() {
         c.failed = true;

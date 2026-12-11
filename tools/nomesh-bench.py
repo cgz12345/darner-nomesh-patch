@@ -54,7 +54,7 @@ def rows(path):
     with Path(path).open(encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
         expected = {"elapsed_us", "window", "frame_us", "local_used_bytes", "local_budget_bytes", "shared_used_bytes", "fast_draws_total", "dropped_draws_total"}
-        if set(reader.fieldnames or []) != expected:
+        if set(reader.fieldnames or []) not in (expected, expected | {"mesh_scoped_barriers_total"}):
             raise ValueError(f"{path}: wrong frame CSV schema")
         for row in reader:
             if None in row or any(v is None for v in row.values()):
@@ -91,7 +91,9 @@ def summarize_frames(path, start_s, duration_s, window=None):
         if delta is None or abs((b - a) - delta) > 2:
             raise ValueError(f"{path}: interrupted frame sequence or incomplete CSV")
     metrics = frame_metrics(intervals)
-    for key in ("fast_draws_total", "dropped_draws_total"):
+    for key in ("fast_draws_total", "dropped_draws_total", "mesh_scoped_barriers_total"):
+        if key not in samples[0]:
+            continue
         series = [r[key] for r in samples]
         if None in series or series != sorted(series):
             raise ValueError(f"{path}: nonmonotonic {key}")
@@ -156,7 +158,7 @@ def log_metrics(path):
         text = Path(path).read_text(encoding="utf-16", errors="replace")
     fast = [(float(a), float(b)) for a, b in re.findall(r"fast_direct=([\d.]+), fast_indirect=([\d.]+)", text)]
     phases = {}
-    for name, value in re.findall(r"(mesh (?:fast )?(?:direct |indirect )?(?:prepare|compute|raster|compaction))\s+([\d.]+)\s+\(", text):
+    for name, value in re.findall(r"(mesh (?:fast |emulation )?(?:direct |indirect )?(?:prepare|compute|raster|compact(?:ion)?))\s+([\d.]+)\s+\(", text):
         phases.setdefault(name, []).append(float(value))
     dropped = [int(x) for x in re.findall(r"dropped per frame:\s*(\d+) without a host pipeline", text)]
     failures = re.findall(r"DEVICE_HUNG|DEVICE_REMOVED|DXGI_ERROR_DEVICE_RESET|0xc0000005|benchmark capture failed|mesh E2E D3D12 debug error", text, re.I)
@@ -221,10 +223,10 @@ def record(args):
                 raise ValueError(f"{name}: golden image hash mismatch")
             golden_folder.mkdir(exist_ok=True)
             shutil.copyfile(golden, golden_folder / (name + ".png"))
-    manifest = {"scenario": scenario, "build": args.build, "mode": args.mode, "fast": args.fast, "profile": args.profile, "duration_s": args.duration, "command": command}
+    manifest = {"scenario": scenario, "build": args.build, "mode": args.mode, "fast": args.fast, "mesh_scoped": args.mesh_scoped, "profile": args.profile, "duration_s": args.duration, "command": command}
     write_json(directory / "manifest.json", manifest)
     env = os.environ.copy()
-    env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0", "LARP_BENCH_CPU": "1" if args.profile else "0"})
+    env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_MESH_SCOPED_BARRIERS": str(args.mesh_scoped), "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0", "LARP_BENCH_CPU": "1" if args.profile else "0"})
     for key in ("LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD", "LARP_DUMP_TARGETS"):
         env.pop(key, None)
     print(f"Recording {directory}. When in the warmed-up scene, run mark from another terminal. Exit the game normally after the measurement.", flush=True)
@@ -280,7 +282,7 @@ def compare(args):
     if any(m["profile"] for m in manifest_list):
         raise ValueError("profiling runs cannot be used for headline FPS comparison")
     for group in (reference, candidate):
-        if len({(r[1]["build"], r[1]["fast"]) for r in group}) != 1:
+        if len({(r[1]["build"], r[1]["fast"], r[1].get("mesh_scoped", 0)) for r in group}) != 1:
             raise ValueError("build or switch changed within a mode")
     failures, image_results, paired = [], [], []
     for i, (a, b) in enumerate(zip(reference, candidate), 1):
@@ -291,6 +293,10 @@ def compare(args):
                 failures.append(f"pair {i}: {r[1]['mode']} fast path not observed in measurement window")
             if not r[1]["fast"] and r[2]["fast_draws"]:
                 failures.append(f"pair {i}: unexpected fast path in {r[1]['mode']}")
+            if r[1].get("mesh_scoped", 0) and not r[2].get("mesh_scoped_barriers", 0):
+                failures.append(f"pair {i}: {r[1]['mode']} scoped barriers not observed in measurement window")
+            if not r[1].get("mesh_scoped", 0) and r[2].get("mesh_scoped_barriers", 0):
+                failures.append(f"pair {i}: unexpected scoped barriers in {r[1]['mode']}")
         if b[2]["dropped_per_frame"] > a[2]["dropped_per_frame"] + args.max_dropped_regression:
             failures.append(f"pair {i}: more dropped draws")
         paired.append({
@@ -421,6 +427,7 @@ def main():
     r.add_argument("--build", required=True)
     r.add_argument("--mode", choices=["baseline", "candidate"], required=True)
     r.add_argument("--fast", type=int, choices=[0, 1], required=True)
+    r.add_argument("--mesh-scoped", type=int, choices=[0, 1], default=0)
     r.add_argument("--duration", type=int, default=60)
     r.add_argument("--profile", action="store_true")
     r.add_argument("command", nargs=argparse.REMAINDER)

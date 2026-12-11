@@ -22,18 +22,20 @@ class BenchTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def make_run(self, name, mode, delta=20_000, color=(5, 10, 15), fast=True, dropped=0):
+    def make_run(self, name, mode, delta=20_000, color=(5, 10, 15), fast=True, dropped=0, scoped=None):
         folder = self.root / name
         folder.mkdir()
         (folder / "quality").mkdir()
         manifest = {"scenario": self.scenario, "mode": mode, "build": mode, "fast": int(fast), "profile": False, "duration_s": 10, "start_s": 2, "exit_code": 0}
+        if scoped is not None:
+            manifest["mesh_scoped"] = int(scoped)
         bench.write_json(folder / "manifest.json", manifest)
         with (folder / "frames.csv").open("w", newline="") as file:
             writer = csv.writer(file)
-            writer.writerow(["elapsed_us", "window", "frame_us", "local_used_bytes", "local_budget_bytes", "shared_used_bytes", "fast_draws_total", "dropped_draws_total"])
+            writer.writerow(["elapsed_us", "window", "frame_us", "local_used_bytes", "local_budget_bytes", "shared_used_bytes", "fast_draws_total", "dropped_draws_total"] + (["mesh_scoped_barriers_total"] if scoped is not None else []))
             for i, stamp in enumerate(range(0, 13_000_001, delta)):
                 memory = [2**30, 2**31, 2**28] if i % max(1, 1_000_000 // delta) == 0 else ["", "", ""]
-                writer.writerow([stamp, 100, delta, *memory, i if fast else 0, i * dropped])
+                writer.writerow([stamp, 100, delta, *memory, i if fast else 0, i * dropped] + ([i if scoped else 0] if scoped is not None else []))
         (folder / "game.log").write_text("mesh_emu/frame: fast_direct=1, fast_indirect=0" if fast else "mesh_emu/frame: fast_direct=0, fast_indirect=0")
         Image.new("RGB", (16, 16), color).save(folder / "quality" / "scene.png")
         return folder
@@ -96,6 +98,26 @@ class BenchTests(unittest.TestCase):
         failures = " ".join(bench.read_json(out)["failures"])
         self.assertIn("fast path not observed", failures)
         self.assertIn("more dropped draws", failures)
+
+    def test_scoped_barrier_activity_and_legacy_capture(self):
+        a1 = self.make_run("a1", "baseline", fast=False, scoped=False)
+        a2 = self.make_run("a2", "baseline", fast=False)
+        b1 = self.make_run("b1", "candidate", delta=18_000, fast=False, scoped=True)
+        b2 = self.make_run("b2", "candidate", delta=18_000, fast=False, scoped=True)
+        out = self.root / "report.json"
+        args = SimpleNamespace(baseline=[a1, a2], candidate=[b1, b2], out=out, min_fps_improvement=3, max_low_regression=3, max_memory_regression=128, max_dropped_regression=0)
+        self.assertEqual(bench.compare(args), 0)
+        path = b2 / "frames.csv"
+        with path.open(newline="") as file:
+            entries = list(csv.DictReader(file))
+        for entry in entries:
+            entry["mesh_scoped_barriers_total"] = "0"
+        with path.open("w", newline="") as file:
+            writer = csv.DictWriter(file, fieldnames=list(entries[0]))
+            writer.writeheader()
+            writer.writerows(entries)
+        self.assertEqual(bench.compare(args), 1)
+        self.assertIn("scoped barriers not observed", " ".join(bench.read_json(out)["failures"]))
 
     def test_profile_only_complete_intervals(self):
         path = self.root / "phases.csv"

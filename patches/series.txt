@@ -53,3 +53,4 @@ larp-nomesh-ao-sample-variants.patch
 larp-nomesh-global-submit-index-profile.patch
 larp-nomesh-mesh-static-safety-index-mask.patch
 larp-nomesh-mesh-scoped-prep.patch
+larp-nomesh-scoped-benchmark-capture.patch

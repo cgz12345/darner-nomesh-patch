@@ -445,6 +445,7 @@ fn batch_args_barrier(list: &ID3D12GraphicsCommandList, items: &[PendingMeshDraw
         if known {
             scoped_uav_barriers(list, resources[..count].iter().flatten().copied());
             STAT_SCOPED_BARRIERS.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::mesh_scoped_barrier();
             return;
         }
     }
@@ -856,6 +857,7 @@ pub(crate) fn flush_batch(
         if scoped_barriers_enabled() {
             scoped_uav_barriers(l, items.iter().filter(|item| indexed_draw(item)).map(|item| &bufs.slot(item.slot_index).compact));
             STAT_SCOPED_BARRIERS.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::mesh_scoped_barrier();
         } else {
             uav_barrier_all(l);
             STAT_GLOBAL_BARRIERS.fetch_add(1, Ordering::Relaxed);
