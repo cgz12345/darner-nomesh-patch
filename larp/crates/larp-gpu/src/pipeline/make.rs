@@ -52,6 +52,7 @@ pub(crate) struct Pending {
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
+    last_used: AtomicU64,
     /// It was made with nothing asking for it and released
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
@@ -100,6 +101,7 @@ impl Pending {
             made: OnceLock::new(),
             key,
             asked: AtomicU64::new(u64::MAX),
+            last_used: AtomicU64::new(0),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -121,6 +123,7 @@ impl Pending {
             made: OnceLock::new(),
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
+            last_used: AtomicU64::new(0),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
@@ -626,6 +629,9 @@ pub(crate) fn waiting() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
+    if p.last_used.load(Ordering::Relaxed) != frame {
+        p.last_used.fetch_max(frame, Ordering::Relaxed);
+    }
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
@@ -1279,18 +1285,18 @@ fn quad_key(key: &str) -> String {
 static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
 pub(super) fn cache_trim_allowed() -> bool {
-    !HOLD.load(Ordering::Relaxed) && LISTED_QUEUED.load(Ordering::Relaxed)
+    !HOLD.load(Ordering::Relaxed) && !AT_PHASES.load(Ordering::Relaxed) && LISTED_QUEUED.load(Ordering::Relaxed)
         && !preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref())
 }
 
-pub(super) fn trim_inactive(limit: usize) -> usize {
+pub(super) fn trim_inactive(limit: usize, idle: u64) -> usize {
     if !cache_trim_allowed() {
         return 0;
     }
     let removed = {
         let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
         let Some(map) = shared.as_mut() else { return 0 };
-        super::take_cache_only(map, limit)
+        super::take_old_cache(map, limit, crate::frame::current(), idle, |p| p.last_used.load(Ordering::Relaxed))
     };
     let count = removed.len();
     if count != 0 {

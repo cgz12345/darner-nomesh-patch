@@ -116,6 +116,10 @@ impl Staging {
         }
         let piece = len.max(1).next_multiple_of(16);
         if !self.has_room(piece) {
+            if let Some(i) = best_tail(self.arenas.iter().map(|a| a.as_ref().map(|a| a.used)), piece) {
+                self.current = Some(i);
+                return Ok(self.cut_current(piece));
+            }
             let finished = crate::host::finished();
             let free = self
                 .arenas
@@ -166,13 +170,17 @@ impl Staging {
     /// piece, else [`Staging::cut`]. What of `made` is not used stays in it,
     /// for the caller to drop with its lock let go.
     pub(crate) fn cut_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
+        let want = match self.cut(len) {
+            Ok(piece) => return Ok(piece),
+            Err(want) => want,
+        };
         match made.take().map(|m| self.cut_with(len, m)) {
             Some(Ok(piece)) => Ok(piece),
             Some(Err(m)) => {
                 *made = Some(m);
-                self.cut(len)
+                Err(want)
             }
-            None => self.cut(len),
+            None => Err(want),
         }
     }
 
@@ -225,6 +233,21 @@ impl Staging {
         }
         released
     }
+}
+
+fn best_tail(used: impl Iterator<Item = Option<u64>>, piece: u64) -> Option<usize> {
+    used.enumerate().filter_map(|(i, used)| {
+        let tail = ARENA.saturating_sub(used?);
+        (tail >= piece).then_some((tail, i))
+    }).min().map(|(_, i)| i)
+}
+
+#[test]
+fn upload_tail_reuse_prefers_the_smallest_available_tail() {
+    let used = [Some(ARENA), Some(ARENA - 32), None, Some(ARENA - 16)];
+    assert_eq!(best_tail(used.into_iter(), 16), Some(3));
+    assert_eq!(best_tail(used.into_iter(), 32), Some(1));
+    assert_eq!(best_tail(used.into_iter(), 48), None);
 }
 
 fn release_arena(expired: bool, current: bool, pressure: bool) -> bool {

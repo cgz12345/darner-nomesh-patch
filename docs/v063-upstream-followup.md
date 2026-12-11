@@ -55,3 +55,13 @@ Replayed the patch series and compared vendored changed files. New Windows test 
 - Descriptor entries use a deduplicated reverse index and unlink both resources of a UAV when either is released, avoiding accumulated counter-resource entries.
 - Under memory pressure, completed idle upload arenas and empty owned-copy slabs can be released. Live resources and in-flight submissions are not reclaimed.
 - Cross-project ideas: [DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot) (pressure-driven heap reclamation, allocator packing), adapted to our existing resource ownership and retirement rules. No new launch switches.
+
+## Pressure-driven allocator follow-up
+
+- Reclaim physically empty D3D12MA texture heap blocks when local usage reaches 87.5% of the effective budget, even if no subsequent texture is released. Keep live placements and minimum pool sizes intact; detach under the allocator lock and destroy outside it, up to four blocks per pool per maintenance pass.
+- Pack descriptor records into 1024-entry pages, prioritizing the fullest non-full page. Under system commit pressure, release empty page storage but retain generation metadata, so stale title records cannot point to newly allocated views.
+- Reuse unused upload-arena tails before recycling a completed arena or retaining a concurrently created allocation. Existing submission fences still control when occupied bytes can be overwritten.
+- Under system commit pressure, evict cache-only pipelines oldest first, with bounded batch sizes of 256/1024/2048 and idle windows of 600/300/120 frames. Preserve title-held references, recently used pipelines and startup/preload work; do not evict live host pipelines behind borrowed references.
+- Add regression gates for page reuse and stale generations, upload tail packing, oldest-first cache eviction, pressure thresholds and WARP texture-pool reclamation. No new switches. Real GPU memory and frame-time changes remain to be measured.
+
+[Issue #17 latest feedback](https://github.com/cgz12345/larp-nomesh-patch/issues/17#issuecomment-7614883725): GTX 1080 Ti fullscreen works via Alt+Enter; v0.4.0 had more stable visuals but a black phone screen, while v0.5.0–v0.6.0 improved FPS with interior/clothing shadow and texture artifacts. The v0.5.0 release combined an upstream update, mesh changes and indirect-lighting changes, so none is yet isolated as the cause. Screenshots and v0.6.1/v0.6.2 results are pending; allocator improvements are not evidence this visual regression is fixed.

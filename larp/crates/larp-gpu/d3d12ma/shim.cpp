@@ -193,3 +193,17 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *bytes += s.BlockBytes;
     }
 }
+
+extern "C" UINT64 larp_d3d12ma_trim_empty(Heaps* heaps) {
+    UINT64 bytes = 0;
+    for (D3D12MA::Pool* pool : heaps->pools)
+        bytes += pool->TrimEmptyBlocks(4);
+    return bytes;
+}
+
+extern "C" void larp_d3d12ma_destroy(Heaps* heaps) {
+    for (D3D12MA::Pool* pool : heaps->pools)
+        pool->Release();
+    heaps->allocator->Release();
+    delete heaps;
+}

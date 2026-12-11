@@ -1012,6 +1012,7 @@ public:
     \param[out] pStats %Statistics of the current pool.
     */
     void GetStatistics(Statistics* pStats);
+    UINT64 TrimEmptyBlocks(size_t maxBlocks);
 
     /** \brief Retrieves detailed statistics of the custom pool that are slower to calculate.
 

@@ -104,6 +104,43 @@ pub(crate) fn take_cache_only<K: Eq + std::hash::Hash, V>(
         .collect()
 }
 
+fn take_old_cache<K: Eq + std::hash::Hash + Ord + Clone, V>(
+    map: &mut HashMap<K, Arc<V>>, limit: usize, frame: u64, idle: u64, last: impl Fn(&V) -> u64,
+) -> Vec<Arc<V>> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut oldest = std::collections::BinaryHeap::new();
+    for (key, value) in &*map {
+        if Arc::strong_count(value) != 1 {
+            continue;
+        }
+        let used = last(value);
+        if used != 0 && frame.saturating_sub(used) < idle {
+            continue;
+        }
+        let candidate = (used, key);
+        if oldest.len() < limit {
+            oldest.push(candidate);
+        } else if oldest.peek().is_some_and(|newest| candidate < *newest) {
+            oldest.pop();
+            oldest.push(candidate);
+        }
+    }
+    let keys: Vec<K> = oldest.into_iter().map(|(_, key)| (*key).clone()).collect();
+    keys.into_iter().filter_map(|key| map.remove(&key)).collect()
+}
+
+#[test]
+fn pressure_pipeline_eviction_prefers_oldest_and_keeps_live_or_recent_entries() {
+    let active = Arc::new(0);
+    let mut map = HashMap::from([(0, active.clone()), (1, Arc::new(5)), (2, Arc::new(0)), (3, Arc::new(100)), (4, Arc::new(999))]);
+    let removed = take_old_cache(&mut map, 2, 1000, 200, |n| *n);
+    assert_eq!(removed.len(), 2);
+    assert!(!map.contains_key(&1) && !map.contains_key(&2));
+    assert!(map.contains_key(&0) && map.contains_key(&3) && map.contains_key(&4));
+}
+
 #[test]
 fn cache_reclaim_is_bounded_and_preserves_live_references() {
     let active = Arc::new(9);
@@ -143,11 +180,11 @@ fn trim_shaders(limit: usize) -> usize {
     removed.len()
 }
 
-pub(crate) fn trim_inactive_caches(limit: usize) {
+pub(crate) fn trim_inactive_caches(limit: usize, idle: u64) {
     if !make::cache_trim_allowed() {
         return;
     }
-    let pipelines = make::trim_inactive(limit);
+    let pipelines = make::trim_inactive(limit, idle);
     let shaders = trim_shaders(limit);
     if pipelines != 0 || shaders != 0 {
         tracing::info!(pipelines, shaders, "memory maintenance: released cache-only pipeline and shader entries");

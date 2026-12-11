@@ -10,6 +10,7 @@
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
 
+mod entries;
 pub(crate) mod host;
 #[cfg(test)]
 mod read_tests;
@@ -518,11 +519,10 @@ impl View {
 /// sizes of buffers, however often it moves them).
 struct Views {
     /// Each entry's view and generation.
-    list: Vec<(View, u32)>,
+    list: entries::Entries,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, std::collections::BTreeSet<u32>>,
-    free: Vec<u32>,
     /// Table entries of views with no resource, oldest first
     /// ([`Views::entry`]). A placed view that no longer fits in a record
     /// becomes one of these, and nothing else ever frees it.
@@ -533,14 +533,20 @@ struct Views {
 }
 
 static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
-    list: Vec::new(),
+    list: entries::Entries::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
-    free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+
+pub(crate) fn trim_empty_entries() {
+    let released = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).list.trim_empty();
+    if released != 0 {
+        tracing::info!(pages = released, "descriptor table: released empty entry pages");
+    }
+}
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
 /// them as one 64-bit key per slot). The top two bits of `generation` say
@@ -932,15 +938,14 @@ impl Views {
     /// frame, so telling the heap pass to remake them would null a slot
     /// the title has not replaced yet.
     fn free_ownerless(&mut self, i: u32, generation: u32) {
-        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+        let Some((view, current)) = self.list.get(i).map(|(view, generation)| (view.clone(), generation)) else {
             return;
         };
         if current != generation || self.index.get(&view) != Some(&i) {
             return;
         }
         self.index.remove(&view);
-        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        self.free.push(i);
+        self.list.release(i, generation);
     }
 
     fn entry_made(&mut self, view: View) -> ([u32; 2], bool) {
@@ -949,16 +954,7 @@ impl Views {
             Entry::Occupied(entry) => (*entry.get(), false),
             Entry::Vacant(entry) => {
                 let view = entry.key();
-                let i = match self.free.pop() {
-                    Some(i) => {
-                        self.list[i as usize].0 = view.clone();
-                        i
-                    }
-                    None => {
-                        self.list.push((view.clone(), 1));
-                        self.list.len() as u32 - 1
-                    }
-                };
+                let i = self.list.insert(view.clone());
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().insert(i);
                 }
@@ -966,7 +962,7 @@ impl Views {
                 (i, true)
             }
         };
-        ([i, self.list[i as usize].1], fresh)
+        ([i, self.list.get(i).expect("live descriptor entry").1], fresh)
     }
 
     fn unlink_other_resources(&mut self, i: u32, view: &View, released: usize) {
@@ -985,10 +981,9 @@ impl Views {
 #[test]
 fn counter_resource_reverse_index_does_not_accumulate_stale_views() {
     let mut views = Views {
-        list: Vec::new(),
+        list: entries::Entries::new(),
         index: Default::default(),
         by_resource: Default::default(),
-        free: Vec::new(),
         ownerless: Default::default(),
         shapes: 0,
     };
@@ -1055,7 +1050,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
-    for (view, _) in &views.list {
+    for view in views.list.views() {
         match view {
             View::Constant(..) => constants += 1,
             View::Placed(..) => placed += 1,
@@ -1064,8 +1059,8 @@ pub(crate) fn views_kept() -> [u64; 8] {
     }
     [
         views.list.len() as u64,
-        views.free.len() as u64,
-        views.list.capacity() as u64 * each
+        views.list.free_len() as u64,
+        views.list.bytes()
             + views.index.len() as u64 * each * 3 / 2
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
@@ -1507,15 +1502,14 @@ pub(crate) fn forget(resource: usize) {
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let Some((view, generation)) = views.list.get(i).map(|(view, generation)| (view.clone(), generation)) else { continue };
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        views.list.release(i, generation);
         views.unlink_other_resources(i, &view, resource);
-        views.free.push(i);
         if ended.len() == ENDED_LOG {
             ended.pop_front();
         }
@@ -1533,8 +1527,8 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
             let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
+            let (view, current) = views.list.get(i)?;
+            (current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
         PLACED | MIP => placed_of(i, generation),

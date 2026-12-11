@@ -504,6 +504,32 @@ fn memory_maintenance_uses_independent_known_pressure() {
     assert_eq!(maintenance_pressure(Some((5*g, 5*g)), Some((16*g, 16*g))), (true, true));
 }
 
+fn texture_trim_pressure(used: u64, budget: u64) -> bool {
+    budget != 0 && used >= budget - budget / 8
+}
+
+#[test]
+fn texture_heap_trim_starts_before_budget_exhaustion() {
+    assert!(!texture_trim_pressure(0, 0));
+    assert!(!texture_trim_pressure(6 << 30, 8 << 30));
+    assert!(texture_trim_pressure(7 << 30, 8 << 30));
+}
+
+fn pipeline_reclaim_budget(headroom: u64) -> (usize, u64) {
+    match headroom >> 20 {
+        0..=1023 => (2048, 120),
+        1024..=3071 => (1024, 300),
+        _ => (256, 600),
+    }
+}
+
+#[test]
+fn cache_reclaim_scales_with_memory_pressure() {
+    assert_eq!(pipeline_reclaim_budget(512 << 20), (2048, 120));
+    assert_eq!(pipeline_reclaim_budget(2 << 30), (1024, 300));
+    assert_eq!(pipeline_reclaim_budget(5 << 30), (256, 600));
+}
+
 fn memory_maintenance() {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static LAST: AtomicU64 = AtomicU64::new(0);
@@ -512,18 +538,25 @@ fn memory_maintenance() {
     if now.saturating_sub(last) < 5_000 || LAST.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
         return;
     }
-    let card = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    let figures = crate::cardmem::figures();
+    let card = figures.map(|f| (f.used, f.target()));
     let commit = crate::host::system_commit();
     let (card_pressure, commit_pressure) = maintenance_pressure(card, commit);
     crate::heaps::trim_idle(card_pressure, commit_pressure, now);
     if card_pressure {
         crate::ownedslab::trim_idle();
     }
+    if figures.is_some_and(|f| texture_trim_pressure(f.used, f.budget)) {
+        crate::texheap::trim_empty();
+    }
     if commit_pressure {
         let finished = crate::host::finished();
         crate::shadow::trim_uploads(finished, now, true);
         crate::heapfeed::trim_uploads(finished, now, true);
-        crate::pipeline::trim_inactive_caches(256);
+        crate::descriptor::trim_empty_entries();
+        let (used, limit) = commit.unwrap();
+        let (batch, idle) = pipeline_reclaim_budget(limit.saturating_sub(used));
+        crate::pipeline::trim_inactive_caches(batch, idle);
     }
 }
 
