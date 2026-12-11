@@ -1644,6 +1644,12 @@ impl Presenting {
         {
             return Some(p.clone());
         }
+        if self.pictures.as_ref().is_some_and(|p| p.made_for != key || p.generated.len() != count) {
+            self.wait();
+            self.land();
+            self.pictures = None;
+            release_finished(&mut self.retiring, self.sent);
+        }
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(size[0]),
@@ -2283,6 +2289,8 @@ pub(crate) fn present(
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
+    let completed = p.completed();
+    release_finished(&mut p.retiring, completed);
     // What still waits is shown in the window as it was when it was made.
     p.catch_up(host);
     p.window = (window, format);
@@ -2303,7 +2311,7 @@ pub(crate) fn present(
         p.earlier = None;
         false
     };
-    if plain {
+    if plain || (matches!(generator, Generator::Fsr | Generator::Ditto) && !software_fg_cadence_ok(p.step, p.interval)) {
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
@@ -2355,6 +2363,14 @@ pub(crate) fn present(
     };
     if p.refused == Some(wanted) {
         return aside(p, failed);
+    }
+    if p.feature.as_ref().is_some_and(|f| f.made_for != wanted) {
+        p.wait();
+        p.land();
+        p.feature = None;
+        release_finished(&mut p.retiring, p.sent);
+        p.anew = true;
+        p.earlier = None;
     }
     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
         give_up(
@@ -2640,6 +2656,20 @@ fn pace_from_made() -> bool {
 }
 
 /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
+fn software_fg_cadence_ok(step: Duration, smoothed: Duration) -> bool {
+    let limit = Duration::from_millis(45);
+    step <= limit && smoothed <= limit
+}
+
+#[test]
+fn software_fg_skips_slow_or_stalled_base_frames() {
+    let ms = Duration::from_millis;
+    assert!(software_fg_cadence_ok(ms(33), ms(40)));
+    assert!(!software_fg_cadence_ok(ms(50), ms(33)));
+    assert!(!software_fg_cadence_ok(ms(33), ms(50)));
+    assert!(!software_fg_cadence_ok(ms(500), ms(40)));
+}
+
 fn clamp_step(step: Duration) -> Duration {
     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
 }

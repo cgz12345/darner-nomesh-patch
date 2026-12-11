@@ -53,7 +53,7 @@ files = {
     "host.rs": ["join_ranges", "join_copy_ranges", "joining_ranges_compacts_in_place_without_changing_coverage", "automatic_shader_modes", "automatic_shader_modes_respect_hardware_and_explicit_forcing"],
     "mesh_emu.rs": [
         "batch_enabled_for", "compact_enabled_for", "root_delta_enabled_for", "queue_enabled_for", "batch_limit_for",
-        "fast_enabled_for", "mesh_output_size_for", "changed_view", "delta_view_bindings_match_exact_replay", "safe_indirect_count", "fast_index_capacity",
+        "fast_enabled_for", "indexed_unpack_enabled_for", "mesh_output_size_for", "changed_view", "delta_view_bindings_match_exact_replay", "safe_indirect_count", "fast_index_capacity",
         "compact_fits", "mesh_memory_limit", "mesh_ring_size", "mesh_pool_bytes",
         "mesh_pool_allowed", "bounded_group_cap", "mesh_switch_matrix",
         "mesh_indirect_count_and_compact_capacity_are_bounded", "mesh_pool_scales_slots_not_geometry_capacity",
@@ -63,7 +63,7 @@ files = {
     "pager.rs": ["stream_budget_starved", "refused", "starvation_requires_a_full_period_and_budget_refusals",
                  "auto_stream_budget", "auto_stream_budget_only_lowers_small_cards_without_an_asked_budget",
                  "category_budget", "category_budgets_keep_the_titles_by_default",
-                 "loan", "loan_ceiling", "repaid", "a_loan_fits_the_hand_out_and_a_step_up_to_the_ceiling",
+                 "loan", "loan_ceiling", "repaid", "pause_reserve_ceiling", "pause_reserve_is_bounded_by_commit_and_configured_budget", "a_loan_fits_the_hand_out_and_a_step_up_to_the_ceiling",
                  "the_ceiling_is_the_use_and_the_cards_room_never_the_budget",
                  "a_budget_lent_steps_back_with_the_use_and_never_under_it"],
     "cardmem.rs": ["publish_room", "read_room", "a_look_is_read_with_its_own_room", "room_of",

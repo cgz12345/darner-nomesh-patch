@@ -201,6 +201,27 @@ static CEILING: AtomicU64 = AtomicU64::new(0);
 static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
 static CEILING_ROOM: AtomicU64 = AtomicU64::new(0);
 static CEILING_USED: AtomicU64 = AtomicU64::new(0);
+static PAUSE_RESERVE: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn pause_reserve_ceiling(used: u64, lowered: u64, own: u64, headroom: u64) -> u64 {
+    let reserve = headroom.saturating_sub(768 << 20).min(256 << 20);
+    lowered.min(own).min(used.saturating_add(reserve)) & !0xFFFF
+}
+
+#[test]
+fn pause_reserve_is_bounded_by_commit_and_configured_budget() {
+    let m = 1 << 20;
+    assert_eq!(pause_reserve_ceiling(2100*m, 2400*m, 4000*m, 1100*m), 2356*m);
+    assert_eq!(pause_reserve_ceiling(2194*m, 2461*m, 4000*m, 800*m), 2226*m);
+    assert_eq!(pause_reserve_ceiling(2100*m, 2200*m, 4000*m, 2000*m), 2200*m);
+    assert_eq!(pause_reserve_ceiling(2100*m, 2400*m, 2150*m, 2000*m), 2150*m);
+    assert_eq!(pause_reserve_ceiling(2100*m, 2400*m, 4000*m, 0), 2100*m);
+}
+
+fn pause_reserve_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_STREAM_PAUSE_RESERVE").map_or(true, |v| v.trim() != "0"))
+}
 
 fn pause_recovery_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -623,6 +644,7 @@ impl Locked {
         let budget = self.budget();
         let mb = |b: u64| b >> 20;
         if !self.streaming_pause() {
+            PAUSE_RESERVE.store(u64::MAX, Relaxed);
             if CEILING.load(Relaxed) == 0 && budget == lowered && PAUSE_SAID.load(Relaxed) == 0 {
                 return Pause::Off;
             }
@@ -651,11 +673,25 @@ impl Locked {
         let Some(room) = room else {
             return Pause::Blind;
         };
-        let ceiling = self.pause_ceiling(look, room);
+        let normal_ceiling = self.pause_ceiling(look, room);
         let used = self.used();
+        let mut reserve = PAUSE_RESERVE.load(Relaxed);
+        if reserve == u64::MAX {
+            let headroom = if pause_reserve_enabled() && !cfg!(test) {
+                crate::host::system_commit().map_or(0, |(used, limit)| limit.saturating_sub(used))
+            } else { 0 };
+            reserve = if headroom > (768 << 20) {
+                pause_reserve_ceiling(used, lowered, OWN.load(Relaxed), headroom)
+            } else { 0 };
+            PAUSE_RESERVE.store(reserve, Relaxed);
+            if reserve > normal_ceiling {
+                tracing::info!(reserve_mb = mb(reserve.saturating_sub(used)), commit_headroom_mb = mb(headroom), "streaming pause: bounded prestream reserve");
+            }
+        }
+        let ceiling = normal_ceiling.max(reserve);
         // In 64 KiB, as every budget: the ceiling down to one, the use up.
         let held = (ceiling & !0xFFFF).max(used.saturating_add(0xFFFF) & !0xFFFF);
-        if pause_recovery_enabled() && budget < held.min(lowered) {
+        if (pause_recovery_enabled() || reserve > normal_ceiling) && budget < held.min(lowered) {
             self.set_budget(held.min(lowered));
             tracing::debug!(budget_mb = mb(budget), new_budget_mb = mb(held.min(lowered)), card_room_mb = mb(room), "streaming pause: recovered budget");
         }
@@ -2085,6 +2121,7 @@ mod tests {
         OWN.store(3977 * MIB, Relaxed);
         LOWERED.store(lowered, Relaxed);
         CEILING.store(0, Relaxed);
+        PAUSE_RESERVE.store(u64::MAX, Relaxed);
         LOANS.store(0, Relaxed);
         PAUSE_SAID.store(0, Relaxed);
         unarm_lend();

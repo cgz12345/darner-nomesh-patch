@@ -224,6 +224,13 @@ cargo build --locked --release -p larp
 
 ---
 
+### Development stability follow-up (v0.6.2)
+
+- Prestream: preserve a bounded, commit-aware reserve within the configured stream budget even if reported local VRAM headroom reaches zero (#34). This is not an increase of the configured budget.
+- Adaptive streamed detail: sample at 250 ms intervals; sustained pool pressure alone cannot reach the two most aggressive levels. Recover those levels when actual card pressure clears (#6).
+- Frame generation: retire completed resources even on skipped frames; release the old feature and pictures after the fence before changing resolution/backend. FSR and Ditto fall back to actual title frames when base frame intervals exceed 45 ms, with history reset when generation resumes (#6, #18).
+- GTX 1080 device removal (#35), phone brightness and coloured lighting artefacts (#18) still require game captures/DRED evidence; the above guards are not a confirmed fix for those symptoms.
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -233,6 +240,7 @@ cargo build --locked --release -p larp
 | `LARP_ALLOW_NO_RT` | `0` | Allow running without hardware DXR Tier 1.1 (`1`) |
 | `LARP_RT_MISS` | Auto (`1` on non-DXR-1.1 GPUs) | Lower ray-query sites as clean misses without DXR Tier 1.1 (`0` to disable). Explicit `1` also disables the host RT builder on capable GPUs for same-GPU A/B testing. Eliminates 61 `0x80070057` pipeline refusals and uninitialized VRAM blue/white/rainbow specks (credited to [`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10), GPL-3.0) |
 | `LARP_MESH_EMU_BATCH` | `1` | Enable 3-phase batched mesh emulation (`1` / `0`) |
+| `LARP_STREAM_PAUSE_RESERVE` | `1` | Bounded prestream reserve: at most 256 MiB within the configured pool budget, once per pause, only while system commit headroom permits leaving 768 MiB. May use shared memory; set `0` for the strict VRAM-only policy. |
 | `LARP_STREAM_PAUSE_RECOVER` | `0` | Development-only experiment: recover a paused streaming budget from new VRAM headroom with unchanged pool use. No overcommit; does not help when headroom remains zero. |
 | `LARP_CLOSE_TRACE` | `0` | Development-only bounded CPU trace (last 32 events per list); printed on command-list Close failure. Also enabled by DRED, works without the debug layer. |
 | `LARP_MESH_EMU_INDEXED` | `0` | Experimental ordered shared-vertex index stream; keeps the full mesh compute shader, preserves triangle order, and falls back for incompatible shaders or insufficient scratch capacity. Windows AMD/NVIDIA; batching required; AMD finite-position checking is performed before writing indices. |

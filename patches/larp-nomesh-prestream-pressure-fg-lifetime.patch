@@ -1,0 +1,231 @@
+diff --git a/crates/larp-gpu/src/cardmem.rs b/crates/larp-gpu/src/cardmem.rs
+index 1778838..955d670 100644
+--- a/crates/larp-gpu/src/cardmem.rs
++++ b/crates/larp-gpu/src/cardmem.rs
+@@ -321,9 +321,9 @@ pub(crate) struct Sample {
+ 
+ pub(crate) const MOST_PRESSURE: u32 = 4;
+ const CARD_OVER_MOST: u32 = 2;
+-const RAISE_FRAMES: u32 = 8;
+-const LOWER_FRAMES: u32 = 450;
+-const BOUNCE_FRAMES: u32 = 300;
++const RAISE_FRAMES: u32 = 12;
++const LOWER_FRAMES: u32 = 40;
++const BOUNCE_FRAMES: u32 = 80;
+ const MOST_BOUNCES: u32 = 3;
+ 
+ impl Default for Pressure {
+@@ -336,8 +336,15 @@ impl Pressure {
+     const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
+         self.since_lower = self.since_lower.saturating_add(1);
+-        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
+-        let pressed = s.refused > 0 || card_pressed;
++        let pool_pressed = s.refused > 0 && s.pool_milli >= 950;
++        let target = if s.card_over && pool_pressed {
++            MOST_PRESSURE
++        } else if s.card_over || pool_pressed {
++            CARD_OVER_MOST
++        } else {
++            0
++        };
++        let pressed = self.level < target;
+         if pressed {
+             self.calm = 0;
+             self.hot = self.hot.saturating_add(1);
+@@ -352,7 +359,7 @@ impl Pressure {
+             return None;
+         }
+         self.hot = 0;
+-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
++        if self.level <= target || (s.pool_milli >= 900 && self.level <= CARD_OVER_MOST) {
+             self.calm = 0;
+             return None;
+         }
+@@ -372,7 +379,7 @@ impl Pressure {
+ 
+ static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
+ static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+-static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
++static PRESSURE: Mutex<(Pressure, u64, Option<Instant>)> = Mutex::new((Pressure::NEW, 0, None));
+ pub(crate) fn pressure_tick(frame: u64) {
+     if !pressure_enabled() || !TEXTURE_DROP_PLACED.load(Relaxed) {
+         return;
+@@ -384,7 +391,12 @@ pub(crate) fn pressure_tick(frame: u64) {
+     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
+     let card_over = figures().is_some_and(|f| f.used > f.target());
+     let Ok(mut g) = PRESSURE.try_lock() else { return };
+-    let (p, seen) = &mut *g;
++    let (p, seen, last_sample) = &mut *g;
++    let now = Instant::now();
++    if last_sample.is_some_and(|last| now.duration_since(last) < Duration::from_millis(250)) {
++        return;
++    }
++    *last_sample = Some(now);
+     let refused = refused_total.saturating_sub(*seen);
+     *seen = refused_total;
+     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
+@@ -761,11 +773,14 @@ mod pressure_tests {
+     #[test]
+     fn refusals_raise_fast_and_calm_lowers_slowly() {
+         let mut p = Pressure::default();
+-        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
++        assert!(run(&mut p, PRESSED, RAISE_FRAMES - 1).is_empty());
++        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2]);
+         assert!(run(&mut p, PRESSED, 1000).is_empty());
++        assert_eq!(run(&mut p, Sample { card_over: true, ..PRESSED }, RAISE_FRAMES * 2), [3, 4]);
++        assert_eq!(run(&mut p, PRESSED, LOWER_FRAMES * 2), [3, 2]);
+         assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
+         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
+-        assert_eq!(run(&mut p, CALM, 1), [3]);
++        assert_eq!(run(&mut p, CALM, 1), [1]);
+         let mut q = Pressure::default();
+         assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
+     }
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 9f171c2..4b9cee3 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1644,6 +1644,12 @@ impl Presenting {
+         {
+             return Some(p.clone());
+         }
++        if self.pictures.as_ref().is_some_and(|p| p.made_for != key || p.generated.len() != count) {
++            self.wait();
++            self.land();
++            self.pictures = None;
++            release_finished(&mut self.retiring, self.sent);
++        }
+         let desc = D3D12_RESOURCE_DESC {
+             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+             Width: u64::from(size[0]),
+@@ -2283,6 +2289,8 @@ pub(crate) fn present(
+     }
+     // (A frame that steps aside below records no list of ours.)
+     p.land();
++    let completed = p.completed();
++    release_finished(&mut p.retiring, completed);
+     // What still waits is shown in the window as it was when it was made.
+     p.catch_up(host);
+     p.window = (window, format);
+@@ -2303,7 +2311,7 @@ pub(crate) fn present(
+         p.earlier = None;
+         false
+     };
+-    if plain {
++    if plain || (matches!(generator, Generator::Fsr | Generator::Ditto) && !software_fg_cadence_ok(p.step, p.interval)) {
+         return aside(p, &STEPPED_ASIDE);
+     }
+     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+@@ -2356,6 +2364,14 @@ pub(crate) fn present(
+     if p.refused == Some(wanted) {
+         return aside(p, failed);
+     }
++    if p.feature.as_ref().is_some_and(|f| f.made_for != wanted) {
++        p.wait();
++        p.land();
++        p.feature = None;
++        release_finished(&mut p.retiring, p.sent);
++        p.anew = true;
++        p.earlier = None;
++    }
+     let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+         give_up(
+             generator,
+@@ -2640,6 +2656,20 @@ fn pace_from_made() -> bool {
+ }
+ 
+ /// Clamps a measured title frame step before smoothing into `Presenting::interval`.
++fn software_fg_cadence_ok(step: Duration, smoothed: Duration) -> bool {
++    let limit = Duration::from_millis(45);
++    step <= limit && smoothed <= limit
++}
++
++#[test]
++fn software_fg_skips_slow_or_stalled_base_frames() {
++    let ms = Duration::from_millis;
++    assert!(software_fg_cadence_ok(ms(33), ms(40)));
++    assert!(!software_fg_cadence_ok(ms(50), ms(33)));
++    assert!(!software_fg_cadence_ok(ms(33), ms(50)));
++    assert!(!software_fg_cadence_ok(ms(500), ms(40)));
++}
++
+ fn clamp_step(step: Duration) -> Duration {
+     step.clamp(Duration::from_millis(4), Duration::from_millis(160))
+ }
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 56c717b..f736129 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -201,6 +201,27 @@ static CEILING: AtomicU64 = AtomicU64::new(0);
+ static CEILING_LOOK: AtomicU64 = AtomicU64::new(0);
+ static CEILING_ROOM: AtomicU64 = AtomicU64::new(0);
+ static CEILING_USED: AtomicU64 = AtomicU64::new(0);
++static PAUSE_RESERVE: AtomicU64 = AtomicU64::new(u64::MAX);
++
++fn pause_reserve_ceiling(used: u64, lowered: u64, own: u64, headroom: u64) -> u64 {
++    let reserve = headroom.saturating_sub(768 << 20).min(256 << 20);
++    lowered.min(own).min(used.saturating_add(reserve)) & !0xFFFF
++}
++
++#[test]
++fn pause_reserve_is_bounded_by_commit_and_configured_budget() {
++    let m = 1 << 20;
++    assert_eq!(pause_reserve_ceiling(2100*m, 2400*m, 4000*m, 1100*m), 2356*m);
++    assert_eq!(pause_reserve_ceiling(2194*m, 2461*m, 4000*m, 800*m), 2226*m);
++    assert_eq!(pause_reserve_ceiling(2100*m, 2200*m, 4000*m, 2000*m), 2200*m);
++    assert_eq!(pause_reserve_ceiling(2100*m, 2400*m, 2150*m, 2000*m), 2150*m);
++    assert_eq!(pause_reserve_ceiling(2100*m, 2400*m, 4000*m, 0), 2100*m);
++}
++
++fn pause_reserve_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var("LARP_STREAM_PAUSE_RESERVE").map_or(true, |v| v.trim() != "0"))
++}
+ 
+ fn pause_recovery_enabled() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+@@ -623,6 +644,7 @@ impl Locked {
+         let budget = self.budget();
+         let mb = |b: u64| b >> 20;
+         if !self.streaming_pause() {
++            PAUSE_RESERVE.store(u64::MAX, Relaxed);
+             if CEILING.load(Relaxed) == 0 && budget == lowered && PAUSE_SAID.load(Relaxed) == 0 {
+                 return Pause::Off;
+             }
+@@ -651,11 +673,25 @@ impl Locked {
+         let Some(room) = room else {
+             return Pause::Blind;
+         };
+-        let ceiling = self.pause_ceiling(look, room);
++        let normal_ceiling = self.pause_ceiling(look, room);
+         let used = self.used();
++        let mut reserve = PAUSE_RESERVE.load(Relaxed);
++        if reserve == u64::MAX {
++            let headroom = if pause_reserve_enabled() && !cfg!(test) {
++                crate::host::system_commit().map_or(0, |(used, limit)| limit.saturating_sub(used))
++            } else { 0 };
++            reserve = if headroom > (768 << 20) {
++                pause_reserve_ceiling(used, lowered, OWN.load(Relaxed), headroom)
++            } else { 0 };
++            PAUSE_RESERVE.store(reserve, Relaxed);
++            if reserve > normal_ceiling {
++                tracing::info!(reserve_mb = mb(reserve.saturating_sub(used)), commit_headroom_mb = mb(headroom), "streaming pause: bounded prestream reserve");
++            }
++        }
++        let ceiling = normal_ceiling.max(reserve);
+         // In 64 KiB, as every budget: the ceiling down to one, the use up.
+         let held = (ceiling & !0xFFFF).max(used.saturating_add(0xFFFF) & !0xFFFF);
+-        if pause_recovery_enabled() && budget < held.min(lowered) {
++        if (pause_recovery_enabled() || reserve > normal_ceiling) && budget < held.min(lowered) {
+             self.set_budget(held.min(lowered));
+             tracing::debug!(budget_mb = mb(budget), new_budget_mb = mb(held.min(lowered)), card_room_mb = mb(room), "streaming pause: recovered budget");
+         }
+@@ -2085,6 +2121,7 @@ mod tests {
+         OWN.store(3977 * MIB, Relaxed);
+         LOWERED.store(lowered, Relaxed);
+         CEILING.store(0, Relaxed);
++        PAUSE_RESERVE.store(u64::MAX, Relaxed);
+         LOANS.store(0, Relaxed);
+         PAUSE_SAID.store(0, Relaxed);
+         unarm_lend();

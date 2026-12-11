@@ -321,9 +321,9 @@ pub(crate) struct Sample {
 
 pub(crate) const MOST_PRESSURE: u32 = 4;
 const CARD_OVER_MOST: u32 = 2;
-const RAISE_FRAMES: u32 = 8;
-const LOWER_FRAMES: u32 = 450;
-const BOUNCE_FRAMES: u32 = 300;
+const RAISE_FRAMES: u32 = 12;
+const LOWER_FRAMES: u32 = 40;
+const BOUNCE_FRAMES: u32 = 80;
 const MOST_BOUNCES: u32 = 3;
 
 impl Default for Pressure {
@@ -336,8 +336,15 @@ impl Pressure {
     const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
-        let card_pressed = s.card_over && self.level < CARD_OVER_MOST;
-        let pressed = s.refused > 0 || card_pressed;
+        let pool_pressed = s.refused > 0 && s.pool_milli >= 950;
+        let target = if s.card_over && pool_pressed {
+            MOST_PRESSURE
+        } else if s.card_over || pool_pressed {
+            CARD_OVER_MOST
+        } else {
+            0
+        };
+        let pressed = self.level < target;
         if pressed {
             self.calm = 0;
             self.hot = self.hot.saturating_add(1);
@@ -352,7 +359,7 @@ impl Pressure {
             return None;
         }
         self.hot = 0;
-        if s.pool_milli >= 900 || (s.card_over && self.level <= CARD_OVER_MOST) {
+        if self.level <= target || (s.pool_milli >= 900 && self.level <= CARD_OVER_MOST) {
             self.calm = 0;
             return None;
         }
@@ -372,7 +379,7 @@ impl Pressure {
 
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 static PRESSURE_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
-static PRESSURE: Mutex<(Pressure, u64)> = Mutex::new((Pressure::NEW, 0));
+static PRESSURE: Mutex<(Pressure, u64, Option<Instant>)> = Mutex::new((Pressure::NEW, 0, None));
 pub(crate) fn pressure_tick(frame: u64) {
     if !pressure_enabled() || !TEXTURE_DROP_PLACED.load(Relaxed) {
         return;
@@ -384,7 +391,12 @@ pub(crate) fn pressure_tick(frame: u64) {
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
     let card_over = figures().is_some_and(|f| f.used > f.target());
     let Ok(mut g) = PRESSURE.try_lock() else { return };
-    let (p, seen) = &mut *g;
+    let (p, seen, last_sample) = &mut *g;
+    let now = Instant::now();
+    if last_sample.is_some_and(|last| now.duration_since(last) < Duration::from_millis(250)) {
+        return;
+    }
+    *last_sample = Some(now);
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
@@ -761,11 +773,14 @@ mod pressure_tests {
     #[test]
     fn refusals_raise_fast_and_calm_lowers_slowly() {
         let mut p = Pressure::default();
-        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2, 3, 4]);
+        assert!(run(&mut p, PRESSED, RAISE_FRAMES - 1).is_empty());
+        assert_eq!(run(&mut p, PRESSED, RAISE_FRAMES * MOST_PRESSURE), [1, 2]);
         assert!(run(&mut p, PRESSED, 1000).is_empty());
+        assert_eq!(run(&mut p, Sample { card_over: true, ..PRESSED }, RAISE_FRAMES * 2), [3, 4]);
+        assert_eq!(run(&mut p, PRESSED, LOWER_FRAMES * 2), [3, 2]);
         assert!(run(&mut p, Sample { refused: 0, pool_milli: 990, card_over: false }, 10_000).is_empty());
         assert_eq!(run(&mut p, CALM, LOWER_FRAMES - 1), Vec::<u32>::new());
-        assert_eq!(run(&mut p, CALM, 1), [3]);
+        assert_eq!(run(&mut p, CALM, 1), [1]);
         let mut q = Pressure::default();
         assert_eq!(run(&mut q, Sample { refused: 0, pool_milli: 500, card_over: true }, RAISE_FRAMES), [1]);
     }
