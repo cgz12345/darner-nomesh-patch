@@ -1,0 +1,17 @@
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index 0242b40..9540e95 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -28,8 +28,12 @@ use std::path::{Path, PathBuf};
+ use std::process::Command;
+ use std::time::SystemTime;
+ 
++#[path = "build_support/dxc_path.rs"]
++mod dxc_path;
++
+ fn main() {
+     println!("cargo:rerun-if-changed=build.rs");
++    println!("cargo:rerun-if-changed=build_support/dxc_path.rs");
+     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");
+         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");

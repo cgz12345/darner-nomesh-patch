@@ -59,6 +59,10 @@ Source branch `v071-crash-fixes`, pinned at `7fd98478ad1c2320ee404cd5dcad9539c7f
 
 Provenance for the exact backports and regression scope: [crash fixes](https://github.com/cgz12345/larp-nomesh-patch/blob/7fd98478ad1c2320ee404cd5dcad9539c7fb68c4/docs/v071-crash-fixes.md), [XeSS](https://github.com/cgz12345/larp-nomesh-patch/blob/7fd98478ad1c2320ee404cd5dcad9539c7fb68c4/docs/v071-xess.md), [visual fixes](https://github.com/cgz12345/larp-nomesh-patch/blob/7fd98478ad1c2320ee404cd5dcad9539c7fb68c4/docs/v071-upstream-followup.md).
 
+## Eighth integration checkpoint
+
+- Native Windows CI passed shader and diagnostic GPU test compilation and reported a missing DXC path module in the app build script. Restore the module declaration and its rebuild tracking. All eight path-resolution tests passed.
+
 ## Work remaining
 
 - Complete semantic integration of Mesh emulation into Vodka's translated graphics/compute recording, preserving thin-list replay, ordered submission, coalesced sends and native close parking.
