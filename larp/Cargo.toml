@@ -83,3 +83,8 @@ inherits = "release"
 # folder beside release and diag.
 [profile.tracy]
 inherits = "release"
+
+[profile.vodka-perf]
+inherits = "release"
+lto = "fat"
+codegen-units = 1

@@ -1,7 +1,7 @@
 name: NoMesh benchmark system tests
 on:
   push:
-    branches: [test, fsr-fg-fixes, ff7-fast-benchmark, v061-stability-followup, v063-legacy-barriers]
+    branches: [test, fsr-fg-fixes, ff7-fast-benchmark, v061-stability-followup, v063-legacy-barriers, vodka-perf]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,6 +12,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: python -m pip install pillow
+      - working-directory: larp
+        run: cargo test --locked --release -p larp-formats
+      - working-directory: larp
+        run: cargo test --locked --release -p larp-formats bcpack_throughput_compare -- --ignored --nocapture
       - run: python tools/test-nomesh-bench.py
       - run: python tools/test-nomesh-mvfg.py
       - run: python tools/test-package-dittosr.py
