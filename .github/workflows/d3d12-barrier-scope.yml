@@ -259,6 +259,11 @@ jobs:
           cargo test --locked -p larp-gpu --lib fatal_cached_pipeline_errors_do_not_recompile_or_replace_the_blob
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'pipeline::manifest::tests'
+          cargo test --locked -p larp-gpu --lib compilation_pressure_hysteresis
+          cargo test --locked -p larp-gpu --lib pressure_gate_preserves_requested_and_background_work
+          cargo test --locked -p larp-gpu --lib writer_budget_caps_bytes_and_allows_one_large_blob
+          cargo test --locked -p larp-gpu --lib mip_eviction_favors_one_sufficient_old_texture
+          cargo test --locked -p larp-gpu --lib dlssg_warning_preserves_state
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:LARP_D3D12_DEBUG = '1'
           cargo test --locked -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture

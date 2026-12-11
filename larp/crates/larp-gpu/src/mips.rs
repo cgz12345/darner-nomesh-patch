@@ -1714,23 +1714,28 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, asked - free) else { break };
             free += bytes;
         }
     }
 
     fn trim_to_limit(&mut self, frame: u64) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, self.kept_bytes.saturating_sub(self.limit)).is_none() {
                 break;
             }
         }
     }
 
-    /// The least recently kept texture leaves the store (counted): its
-    /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
-        let (_, name) = self.kept.pop_first()?;
+    fn drop_oldest(&mut self, frame: u64, needed: u64) -> Option<u64> {
+        let since = if self.limit == 0 || needed == 0 {
+            *self.kept.first_key_value()?.0
+        } else {
+            self.kept.iter().take(32)
+                .filter_map(|(&since, name)| self.by_name.get(name).map(|s| (since, s.bytes)))
+                .min_by_key(|&(since, bytes)| eviction_order(since, bytes, needed))?.0
+        };
+        let name = self.kept.remove(&since)?;
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -1740,6 +1745,20 @@ impl Store {
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
         Some(s.bytes)
     }
+}
+
+fn eviction_order(since: u64, bytes: u64, needed: u64) -> (bool, u64, u64) {
+    (bytes < needed, if bytes >= needed { bytes } else { u64::MAX - bytes }, since)
+}
+
+#[test]
+fn mip_eviction_favors_one_sufficient_old_texture() {
+    let candidates = [(0, 2), (1, 64), (2, 8), (3, 8), (4, 4)];
+    let choose = |needed| candidates.iter().copied().min_by_key(|&(since, bytes)| eviction_order(since, bytes, needed));
+    assert_eq!(choose(7), Some((2, 8)));
+    assert_eq!(choose(32), Some((1, 64)));
+    assert_eq!(choose(128), Some((1, 64)));
+    assert_eq!(choose(2), Some((0, 2)));
 }
 
 fn trim_due(last: Option<(u64, u64)>, frame: u64, now: u64) -> bool {

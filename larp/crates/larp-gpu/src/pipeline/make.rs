@@ -1914,11 +1914,18 @@ impl Queue {
     /// The next pipeline for worker `worker` to make, marked as being made
     /// by it ([`Pending::maker`]) under the queue's lock.
     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
+        self.pop_with_policy(worker, true)
+    }
+
+    fn pop_with_policy(&mut self, worker: usize, background: bool) -> Option<Arc<Pending>> {
         self.done(worker);
         // A requested entry can have been claimed by a title thread ([`claim`]).
         let requested = std::iter::from_fn(|| self.requested.pop_front())
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
+        if !background && requested.is_none() {
+            return None;
+        }
         let p = requested
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
@@ -1992,18 +1999,74 @@ fn start(p: &Arc<Pending>, priority: u8) {
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
-        AVAILABLE.notify_one();
+        if priority == REQUESTED || !background_allowed(2) {
+            AVAILABLE.notify_all();
+        } else {
+            AVAILABLE.notify_one();
+        }
     }
+}
+
+const MEMORY_SAMPLE_PERIOD: Duration = Duration::from_millis(100);
+
+fn compilation_pressure(previous: bool, physical: Option<u64>, commit: Option<u64>) -> bool {
+    let floor = if previous { 3_u64 << 30 } else { 2_u64 << 30 };
+    physical.is_some_and(|n| n < floor) || commit.is_some_and(|n| n < floor)
+}
+
+fn background_allowed(worker: usize) -> bool {
+    if worker < 2 {
+        return true;
+    }
+    static PRESSURE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut sample = PRESSURE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, pressure)) = *sample {
+        if at.elapsed() < MEMORY_SAMPLE_PERIOD {
+            return !pressure;
+        }
+    }
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut mem = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..unsafe { std::mem::zeroed() }
+    };
+    let physical = (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullAvailPhys);
+    let commit = SystemCommit::sample().map(|s| s.headroom());
+    let previous = sample.is_some_and(|(_, pressure)| pressure);
+    let pressure = compilation_pressure(previous, physical, commit);
+    if pressure != previous {
+        tracing::info!(pressure, physical_mib = ?physical.map(|n| n >> 20), commit_mib = ?commit.map(|n| n >> 20),
+            "pipeline compilation: background concurrency memory gate");
+    }
+    *sample = Some((Instant::now(), pressure));
+    !pressure
 }
 
 fn next(worker: usize) -> Arc<Pending> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop(worker) {
+        let background = background_allowed(worker);
+        let p = if background { queue.pop(worker) } else { queue.pop_with_policy(worker, false) };
+        if let Some(p) = p {
             return p;
         }
-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        if background && worker >= 2 {
+            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        } else {
+            queue = AVAILABLE.wait_timeout(queue, MEMORY_SAMPLE_PERIOD).unwrap_or_else(|e| e.into_inner()).0;
+        }
     }
+}
+
+#[test]
+fn compilation_pressure_hysteresis() {
+    let gib = 1_u64 << 30;
+    assert!(!compilation_pressure(false, Some(2 * gib), Some(2 * gib)));
+    assert!(compilation_pressure(false, Some(gib), Some(8 * gib)));
+    assert!(compilation_pressure(false, Some(8 * gib), Some(gib)));
+    assert!(compilation_pressure(true, Some(2 * gib), Some(4 * gib)));
+    assert!(!compilation_pressure(true, Some(3 * gib), Some(3 * gib)));
+    assert!(!compilation_pressure(false, None, None));
 }
 
 /// How many workers make pipelines: three quarters of the logical
@@ -2780,6 +2843,20 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn pressure_gate_preserves_requested_and_background_work() {
+        let mut queue = Queue::new();
+        let v = pending("vertex", "v");
+        let c = pending("compute", "c");
+        assert_eq!(queue.push(&v, QUEUED), Some(true));
+        assert_eq!(queue.push(&c, QUEUED), Some(true));
+        assert!(queue.pop_with_policy(3, false).is_none());
+        assert_eq!(queue.push(&v, REQUESTED), Some(false));
+        assert!(Arc::ptr_eq(&queue.pop_with_policy(3, false).unwrap(), &v));
+        assert!(queue.pop_with_policy(3, false).is_none());
+        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &c));
     }
 
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {

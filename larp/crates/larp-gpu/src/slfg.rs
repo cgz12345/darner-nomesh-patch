@@ -978,6 +978,17 @@ pub(crate) fn kept_limit(buffers: u32) -> usize {
     (buffers.clamp(2, 8) + 2) as usize
 }
 
+fn dlssg_state_available(code: i32) -> bool {
+    matches!(code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM)
+}
+
+#[test]
+fn dlssg_warning_preserves_state() {
+    assert!(dlssg_state_available(abi::RESULT_OK));
+    assert!(dlssg_state_available(abi::RESULT_WARN_OUT_OF_VRAM));
+    assert!(!dlssg_state_available(-1));
+}
+
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -992,7 +1003,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
         // SAFETY: a structure to fill, options informing the estimate.
         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
         crate::mfg::try_unlock_loaded_providers();
-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+        let native_most = if dlssg_state_available(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
         state.native_most = native_most;
         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
@@ -1093,7 +1104,7 @@ pub(crate) fn after_present() {
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     // SAFETY: a structure to fill, no options.
     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
-    if code != 0 {
+    if !dlssg_state_available(code) || (code != abi::RESULT_OK && state.num_frames_actually_presented == 0) {
         return;
     }
     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);

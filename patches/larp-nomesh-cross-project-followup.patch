@@ -1,0 +1,358 @@
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index ca59cdb..be3701f 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -1714,23 +1714,28 @@ impl Store {
+         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+         let mut free = heaps.saturating_sub(taken) + going;
+         while free < asked {
+-            let Some(bytes) = self.drop_oldest(frame) else { break };
++            let Some(bytes) = self.drop_oldest(frame, asked - free) else { break };
+             free += bytes;
+         }
+     }
+ 
+     fn trim_to_limit(&mut self, frame: u64) {
+         while self.limit == 0 || self.kept_bytes > self.limit {
+-            if self.drop_oldest(frame).is_none() {
++            if self.drop_oldest(frame, self.kept_bytes.saturating_sub(self.limit)).is_none() {
+                 break;
+             }
+         }
+     }
+ 
+-    /// The least recently kept texture leaves the store (counted): its
+-    /// bytes, none with nothing kept.
+-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+-        let (_, name) = self.kept.pop_first()?;
++    fn drop_oldest(&mut self, frame: u64, needed: u64) -> Option<u64> {
++        let since = if self.limit == 0 || needed == 0 {
++            *self.kept.first_key_value()?.0
++        } else {
++            self.kept.iter().take(32)
++                .filter_map(|(&since, name)| self.by_name.get(name).map(|s| (since, s.bytes)))
++                .min_by_key(|&(since, bytes)| eviction_order(since, bytes, needed))?.0
++        };
++        let name = self.kept.remove(&since)?;
+         let s = self.by_name.remove(&name)?;
+         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+         self.going.push_back((crate::host::started(), frame, s.bytes));
+@@ -1742,6 +1747,20 @@ impl Store {
+     }
+ }
+ 
++fn eviction_order(since: u64, bytes: u64, needed: u64) -> (bool, u64, u64) {
++    (bytes < needed, if bytes >= needed { bytes } else { u64::MAX - bytes }, since)
++}
++
++#[test]
++fn mip_eviction_favors_one_sufficient_old_texture() {
++    let candidates = [(0, 2), (1, 64), (2, 8), (3, 8), (4, 4)];
++    let choose = |needed| candidates.iter().copied().min_by_key(|&(since, bytes)| eviction_order(since, bytes, needed));
++    assert_eq!(choose(7), Some((2, 8)));
++    assert_eq!(choose(32), Some((1, 64)));
++    assert_eq!(choose(128), Some((1, 64)));
++    assert_eq!(choose(2), Some((0, 2)));
++}
++
+ fn trim_due(last: Option<(u64, u64)>, frame: u64, now: u64) -> bool {
+     last.is_none_or(|(old_frame, old_ms)| frame != old_frame || now.saturating_sub(old_ms) >= 50)
+ }
+diff --git a/crates/larp-gpu/src/pipeline/blobs.rs b/crates/larp-gpu/src/pipeline/blobs.rs
+index c19ba98..46448b9 100644
+--- a/crates/larp-gpu/src/pipeline/blobs.rs
++++ b/crates/larp-gpu/src/pipeline/blobs.rs
+@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
+ use std::path::{Path, PathBuf};
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::mpsc::{Sender, channel};
+-use std::sync::{Arc, Mutex, OnceLock};
++use std::sync::{Arc, Condvar, Mutex, OnceLock};
+ use std::time::{Duration, Instant};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+@@ -804,11 +804,78 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
+     Ok(Arc::from(bytes))
+ }
+ 
++const WRITER_MAX_BYTES: usize = 256 << 20;
++const WRITER_MIN_BYTES: usize = 16 << 20;
++const WRITER_SAMPLE_PERIOD: Duration = Duration::from_millis(250);
++
++struct WriterBudget {
++    bytes: usize,
++    cap: usize,
++    sampled: Option<Instant>,
++}
++
++static WRITER_BUDGET: Mutex<WriterBudget> = Mutex::new(WriterBudget {
++    bytes: 0,
++    cap: WRITER_MAX_BYTES,
++    sampled: None,
++});
++static WRITER_SPACE: Condvar = Condvar::new();
++static WRITER_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
++
++fn writer_cap(commit_headroom: Option<u64>) -> usize {
++    commit_headroom.map_or(WRITER_MAX_BYTES, |n| {
++        usize::try_from(n / 8).unwrap_or(usize::MAX).clamp(WRITER_MIN_BYTES, WRITER_MAX_BYTES)
++    })
++}
++
++fn writer_can_admit(queued: usize, incoming: usize, cap: usize) -> bool {
++    queued == 0 || incoming <= cap.saturating_sub(queued)
++}
++
++struct WriterCredit(usize);
++
++impl WriterCredit {
++    fn reserve(bytes: usize) -> Self {
++        let mut budget = WRITER_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
++        loop {
++            if budget.sampled.is_none_or(|at| at.elapsed() >= WRITER_SAMPLE_PERIOD) {
++                budget.cap = writer_cap(crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used)));
++                budget.sampled = Some(Instant::now());
++            }
++            if writer_can_admit(budget.bytes, bytes, budget.cap) {
++                budget.bytes += bytes;
++                WRITER_PEAK_BYTES.fetch_max(budget.bytes as u64, Relaxed);
++                return Self(bytes);
++            }
++            budget = WRITER_SPACE.wait_timeout(budget, WRITER_SAMPLE_PERIOD).unwrap_or_else(|e| e.into_inner()).0;
++        }
++    }
++}
++
++impl Drop for WriterCredit {
++    fn drop(&mut self) {
++        let mut budget = WRITER_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
++        budget.bytes -= self.0;
++        WRITER_SPACE.notify_all();
++    }
++}
++
++#[test]
++fn writer_budget_caps_bytes_and_allows_one_large_blob() {
++    assert_eq!(writer_cap(None), WRITER_MAX_BYTES);
++    assert_eq!(writer_cap(Some(0)), WRITER_MIN_BYTES);
++    assert_eq!(writer_cap(Some(512 << 20)), 64 << 20);
++    assert!(writer_can_admit(0, WRITER_MAX_BYTES + 1, WRITER_MAX_BYTES));
++    assert!(!writer_can_admit(1, WRITER_MAX_BYTES, WRITER_MAX_BYTES));
++    assert!(writer_can_admit(1, WRITER_MAX_BYTES - 1, WRITER_MAX_BYTES));
++    assert!(!writer_can_admit(usize::MAX, 1, WRITER_MAX_BYTES));
++}
++
+ /// What the writer is given.
+ enum Job {
+     /// An entry: written unless one is there already, or over it
+     /// (`replace`: the one there was refused or damaged).
+-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
++    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool, _credit: WriterCredit },
+     /// The list of the title's creations, and the counts' line after it.
+     Created,
+ }
+@@ -816,12 +883,14 @@ enum Job {
+ /// Publishes the blob for this process and, when scoped, for later runs;
+ /// with no folder for them, retained in process within a cap ([`retain`]).
+ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+     let Some(dir) = &store.entries else {
++        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+         return;
+     };
++    let credit = WriterCredit::reserve(blob.len());
++    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+     pending.insert(name.to_owned(), blob.clone());
+     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
+     if !send(Job::Entry {
+@@ -830,6 +899,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+         name: name.to_owned(),
+         blob,
+         replace,
++        _credit: credit,
+     }) {
+         pending.remove(name);
+         COUNTS.queue.fetch_sub(1, Relaxed);
+@@ -870,7 +940,7 @@ fn send(job: Job) -> bool {
+             }
+             for job in jobs {
+                 match job {
+-                    Job::Entry { dir, pending, name, blob, replace } => {
++                    Job::Entry { dir, pending, name, blob, replace, _credit } => {
+                         write(&dir, &name, &blob, replace);
+                         forget(&pending, &name, &blob);
+                     }
+@@ -992,6 +1062,7 @@ fn say(at: &str) {
+         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
+         queue_now = COUNTS.queue.load(Relaxed),
+         queue_peak = COUNTS.queue_peak.load(Relaxed),
++        queue_peak_bytes = WRITER_PEAK_BYTES.load(Relaxed),
+         writes = %COUNTS.write.text(),
+         get_cached_blob = %COUNTS.get_blob.text(),
+         reads = %COUNTS.read.text(),
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 72596e9..df4281a 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1914,11 +1914,18 @@ impl Queue {
+     /// The next pipeline for worker `worker` to make, marked as being made
+     /// by it ([`Pending::maker`]) under the queue's lock.
+     fn pop(&mut self, worker: usize) -> Option<Arc<Pending>> {
++        self.pop_with_policy(worker, true)
++    }
++
++    fn pop_with_policy(&mut self, worker: usize, background: bool) -> Option<Arc<Pending>> {
+         self.done(worker);
+         // A requested entry can have been claimed by a title thread ([`claim`]).
+         let requested = std::iter::from_fn(|| self.requested.pop_front())
+             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+         // A queued entry can have been asked for since, and claimed.
++        if !background && requested.is_none() {
++            return None;
++        }
+         let p = requested
+             .or_else(|| {
+                 std::iter::from_fn(|| self.compute_queued.pop_front())
+@@ -1992,20 +1999,76 @@ fn start(p: &Arc<Pending>, priority: u8) {
+             PEAK.fetch_max(waiting, Ordering::Relaxed);
+             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
+         }
+-        AVAILABLE.notify_one();
++        if priority == REQUESTED || !background_allowed(2) {
++            AVAILABLE.notify_all();
++        } else {
++            AVAILABLE.notify_one();
++        }
+     }
+ }
+ 
++const MEMORY_SAMPLE_PERIOD: Duration = Duration::from_millis(100);
++
++fn compilation_pressure(previous: bool, physical: Option<u64>, commit: Option<u64>) -> bool {
++    let floor = if previous { 3_u64 << 30 } else { 2_u64 << 30 };
++    physical.is_some_and(|n| n < floor) || commit.is_some_and(|n| n < floor)
++}
++
++fn background_allowed(worker: usize) -> bool {
++    if worker < 2 {
++        return true;
++    }
++    static PRESSURE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
++    let mut sample = PRESSURE.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some((at, pressure)) = *sample {
++        if at.elapsed() < MEMORY_SAMPLE_PERIOD {
++            return !pressure;
++        }
++    }
++    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
++    let mut mem = MEMORYSTATUSEX {
++        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
++        ..unsafe { std::mem::zeroed() }
++    };
++    let physical = (unsafe { GlobalMemoryStatusEx(&mut mem) } != 0).then_some(mem.ullAvailPhys);
++    let commit = SystemCommit::sample().map(|s| s.headroom());
++    let previous = sample.is_some_and(|(_, pressure)| pressure);
++    let pressure = compilation_pressure(previous, physical, commit);
++    if pressure != previous {
++        tracing::info!(pressure, physical_mib = ?physical.map(|n| n >> 20), commit_mib = ?commit.map(|n| n >> 20),
++            "pipeline compilation: background concurrency memory gate");
++    }
++    *sample = Some((Instant::now(), pressure));
++    !pressure
++}
++
+ fn next(worker: usize) -> Arc<Pending> {
+     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+     loop {
+-        if let Some(p) = queue.pop(worker) {
++        let background = background_allowed(worker);
++        let p = if background { queue.pop(worker) } else { queue.pop_with_policy(worker, false) };
++        if let Some(p) = p {
+             return p;
+         }
+-        queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
++        if background && worker >= 2 {
++            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
++        } else {
++            queue = AVAILABLE.wait_timeout(queue, MEMORY_SAMPLE_PERIOD).unwrap_or_else(|e| e.into_inner()).0;
++        }
+     }
+ }
+ 
++#[test]
++fn compilation_pressure_hysteresis() {
++    let gib = 1_u64 << 30;
++    assert!(!compilation_pressure(false, Some(2 * gib), Some(2 * gib)));
++    assert!(compilation_pressure(false, Some(gib), Some(8 * gib)));
++    assert!(compilation_pressure(false, Some(8 * gib), Some(gib)));
++    assert!(compilation_pressure(true, Some(2 * gib), Some(4 * gib)));
++    assert!(!compilation_pressure(true, Some(3 * gib), Some(3 * gib)));
++    assert!(!compilation_pressure(false, None, None));
++}
++
+ /// How many workers make pipelines: three quarters of the logical
+ /// processors, 2 to 24. A worker is busy for the whole of a compile (the
+ /// driver's compiler runs on the calling thread), and the whole set is
+@@ -2782,6 +2845,20 @@ mod tests {
+         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+     }
+ 
++    #[test]
++    fn pressure_gate_preserves_requested_and_background_work() {
++        let mut queue = Queue::new();
++        let v = pending("vertex", "v");
++        let c = pending("compute", "c");
++        assert_eq!(queue.push(&v, QUEUED), Some(true));
++        assert_eq!(queue.push(&c, QUEUED), Some(true));
++        assert!(queue.pop_with_policy(3, false).is_none());
++        assert_eq!(queue.push(&v, REQUESTED), Some(false));
++        assert!(Arc::ptr_eq(&queue.pop_with_policy(3, false).unwrap(), &v));
++        assert!(queue.pop_with_policy(3, false).is_none());
++        assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &c));
++    }
++
+     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
+         Arc::new(Shader {
+             stage,
+diff --git a/crates/larp-gpu/src/slfg.rs b/crates/larp-gpu/src/slfg.rs
+index cbc8667..8994f6d 100644
+--- a/crates/larp-gpu/src/slfg.rs
++++ b/crates/larp-gpu/src/slfg.rs
+@@ -978,6 +978,17 @@ pub(crate) fn kept_limit(buffers: u32) -> usize {
+     (buffers.clamp(2, 8) + 2) as usize
+ }
+ 
++fn dlssg_state_available(code: i32) -> bool {
++    matches!(code, abi::RESULT_OK | abi::RESULT_WARN_OUT_OF_VRAM)
++}
++
++#[test]
++fn dlssg_warning_preserves_state() {
++    assert!(dlssg_state_available(abi::RESULT_OK));
++    assert!(dlssg_state_available(abi::RESULT_WARN_OUT_OF_VRAM));
++    assert!(!dlssg_state_available(-1));
++}
++
+ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+     let Some(set_options) = functions.dlssg_set_options else { return };
+     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+@@ -992,7 +1003,7 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
+         // SAFETY: a structure to fill, options informing the estimate.
+         let code = functions.dlssg_get_state.map_or(-1, |get| unsafe { get(&viewport, &mut s, &options) });
+         crate::mfg::try_unlock_loaded_providers();
+-        let native_most = if code == 0 { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
++        let native_most = if dlssg_state_available(code) { s.num_frames_to_generate_max.clamp(1, 5) } else { 1 };
+         state.native_most = native_most;
+         state.most = crate::mfg::effective_max_generated(native_most).clamp(1, 5);
+         tracing::info!(most = state.most, native_most, code, "Streamline: DLSS Frame Generation: most frames generated to each on this card");
+@@ -1093,7 +1104,7 @@ pub(crate) fn after_present() {
+     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
+     // SAFETY: a structure to fill, no options.
+     let code = unsafe { get_state(&viewport, &mut state, std::ptr::null()) };
+-    if code != 0 {
++    if !dlssg_state_available(code) || (code != abi::RESULT_OK && state.num_frames_actually_presented == 0) {
+         return;
+     }
+     FG_PER.store(state.num_frames_actually_presented.max(1), Relaxed);

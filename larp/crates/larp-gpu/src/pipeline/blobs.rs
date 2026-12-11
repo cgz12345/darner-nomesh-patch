@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -804,11 +804,78 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     Ok(Arc::from(bytes))
 }
 
+const WRITER_MAX_BYTES: usize = 256 << 20;
+const WRITER_MIN_BYTES: usize = 16 << 20;
+const WRITER_SAMPLE_PERIOD: Duration = Duration::from_millis(250);
+
+struct WriterBudget {
+    bytes: usize,
+    cap: usize,
+    sampled: Option<Instant>,
+}
+
+static WRITER_BUDGET: Mutex<WriterBudget> = Mutex::new(WriterBudget {
+    bytes: 0,
+    cap: WRITER_MAX_BYTES,
+    sampled: None,
+});
+static WRITER_SPACE: Condvar = Condvar::new();
+static WRITER_PEAK_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn writer_cap(commit_headroom: Option<u64>) -> usize {
+    commit_headroom.map_or(WRITER_MAX_BYTES, |n| {
+        usize::try_from(n / 8).unwrap_or(usize::MAX).clamp(WRITER_MIN_BYTES, WRITER_MAX_BYTES)
+    })
+}
+
+fn writer_can_admit(queued: usize, incoming: usize, cap: usize) -> bool {
+    queued == 0 || incoming <= cap.saturating_sub(queued)
+}
+
+struct WriterCredit(usize);
+
+impl WriterCredit {
+    fn reserve(bytes: usize) -> Self {
+        let mut budget = WRITER_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if budget.sampled.is_none_or(|at| at.elapsed() >= WRITER_SAMPLE_PERIOD) {
+                budget.cap = writer_cap(crate::host::system_commit().map(|(used, limit)| limit.saturating_sub(used)));
+                budget.sampled = Some(Instant::now());
+            }
+            if writer_can_admit(budget.bytes, bytes, budget.cap) {
+                budget.bytes += bytes;
+                WRITER_PEAK_BYTES.fetch_max(budget.bytes as u64, Relaxed);
+                return Self(bytes);
+            }
+            budget = WRITER_SPACE.wait_timeout(budget, WRITER_SAMPLE_PERIOD).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+}
+
+impl Drop for WriterCredit {
+    fn drop(&mut self) {
+        let mut budget = WRITER_BUDGET.lock().unwrap_or_else(|e| e.into_inner());
+        budget.bytes -= self.0;
+        WRITER_SPACE.notify_all();
+    }
+}
+
+#[test]
+fn writer_budget_caps_bytes_and_allows_one_large_blob() {
+    assert_eq!(writer_cap(None), WRITER_MAX_BYTES);
+    assert_eq!(writer_cap(Some(0)), WRITER_MIN_BYTES);
+    assert_eq!(writer_cap(Some(512 << 20)), 64 << 20);
+    assert!(writer_can_admit(0, WRITER_MAX_BYTES + 1, WRITER_MAX_BYTES));
+    assert!(!writer_can_admit(1, WRITER_MAX_BYTES, WRITER_MAX_BYTES));
+    assert!(writer_can_admit(1, WRITER_MAX_BYTES - 1, WRITER_MAX_BYTES));
+    assert!(!writer_can_admit(usize::MAX, 1, WRITER_MAX_BYTES));
+}
+
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool, _credit: WriterCredit },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -816,12 +883,14 @@ enum Job {
 /// Publishes the blob for this process and, when scoped, for later runs;
 /// with no folder for them, retained in process within a cap ([`retain`]).
 fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
-    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     let Some(dir) = &store.entries else {
+        let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
         let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
         retain(&mut pending, &mut retained, name, blob, store.retained_cap);
         return;
     };
+    let credit = WriterCredit::reserve(blob.len());
+    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
@@ -830,6 +899,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
         name: name.to_owned(),
         blob,
         replace,
+        _credit: credit,
     }) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
@@ -870,7 +940,7 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
+                    Job::Entry { dir, pending, name, blob, replace, _credit } => {
                         write(&dir, &name, &blob, replace);
                         forget(&pending, &name, &blob);
                     }
@@ -992,6 +1062,7 @@ fn say(at: &str) {
         no_blob_from_host = COUNTS.blob_failed.load(Relaxed),
         queue_now = COUNTS.queue.load(Relaxed),
         queue_peak = COUNTS.queue_peak.load(Relaxed),
+        queue_peak_bytes = WRITER_PEAK_BYTES.load(Relaxed),
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),

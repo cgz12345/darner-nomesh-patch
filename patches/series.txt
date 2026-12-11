@@ -31,3 +31,4 @@ larp-nomesh-legacy-barriers.patch
 larp-nomesh-input-resource-followup.patch
 larp-nomesh-upstream-safety-followup.patch
 larp-nomesh-temporal-pipeline-followup.patch
+larp-nomesh-cross-project-followup.patch
