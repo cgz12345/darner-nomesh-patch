@@ -115,6 +115,14 @@ struct Slabs<H> {
 }
 
 impl<H: Clone> Slabs<H> {
+    fn take_idle(&mut self) -> Option<Now<H>> {
+        if self.now.as_ref().is_some_and(|n| Arc::strong_count(&n.book) == 1) {
+            self.now.take()
+        } else {
+            None
+        }
+    }
+
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
@@ -171,6 +179,13 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .place(size, make)
+}
+
+pub(crate) fn trim_idle() {
+    let released = SLABS.lock().unwrap_or_else(|e| e.into_inner()).take_idle();
+    if released.is_some() {
+        tracing::debug!("host copies: released empty owned-copy slab under card memory pressure");
+    }
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -231,6 +246,20 @@ mod tests {
     fn the_largest_copy_fits_a_fresh_heap_many_times() {
         const { assert!(LARGEST <= HEAP / 16) };
         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+    }
+
+    #[test]
+    fn pressure_releases_only_an_empty_owned_copy_slab() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let placed = slabs.place(1, || Some(1)).unwrap();
+        assert!(slabs.take_idle().is_none());
+        drop(placed);
+        let released = slabs.take_idle();
+        assert!(released.is_some());
+        drop(released);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        assert_eq!(slabs.place(1, || Some(2)).unwrap().0, 2);
     }
 
     #[test]

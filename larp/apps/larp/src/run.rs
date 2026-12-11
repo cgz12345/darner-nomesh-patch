@@ -252,6 +252,8 @@ pub fn run(
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
     crate::hooks::camera_source(&hash, image.base());
+    anyhow::ensure!(larp_gpu::host_device_available(),
+        "No usable D3D12 GPU device. See the adapter selection error above; the title cannot render without a host GPU.");
     dlss(&hash, &image)?;
     if larp_hle::modules::d3d12x::virtual_hud()
         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)

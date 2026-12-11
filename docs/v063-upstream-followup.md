@@ -47,3 +47,11 @@ Replayed the patch series and compared vendored changed files. New Windows test 
 - Streamline's four-copy pool could starve after holding four prior input textures. Scale retention with the proxy swap-chain depth, keep four extra pool slots, and retire evicted copies only after in-flight work finishes, following [upstream #4409](https://github.com/larpcity/larp/pull/4409). Late copies cannot overwrite current-epoch inputs.
 - The HUDless capture path discards recordings from abandoned title lists and consumes each submitted batch once. Pre-reset copies cannot be picked for the current frame even if a texture address is reused.
 - New regression cases cover epoch/time resets, camera aspect, shape/signature changes, pool headroom, cross-backend cadence and stale HUDless copy selection. Native GPU output quality, motion/jitter convention and external Lossless Scaling still require real scene testing. A lack of artifacts in WARP does not validate the vendor SDKs or low-FPS game behavior.
+
+## Memory allocator and Polaris follow-up
+
+- The RX 590 report (#37) is from v0.6.1, before the experimental legacy barrier backend. This follow-up validates a candidate's command-list compatibility before retaining it and stops title launch with a GPU initialization error instead of allowing a misleading WaterTarget readback failure. Physical Polaris validation remains necessary.
+- Buffer heaps use best-fit free ranges, serialize only new heap creation for each memory kind, size card heaps to known available room, and retry failed growth after a short backoff rather than disabling the allocator permanently.
+- Descriptor entries use a deduplicated reverse index and unlink both resources of a UAV when either is released, avoiding accumulated counter-resource entries.
+- Under memory pressure, completed idle upload arenas and empty owned-copy slabs can be released. Live resources and in-flight submissions are not reclaimed.
+- Cross-project ideas: [DropItLikeItsHot](https://github.com/RicerBoy/DropItLikeItsHot) (pressure-driven heap reclamation, allocator packing), adapted to our existing resource ownership and retirement rules. No new launch switches.

@@ -521,7 +521,7 @@ struct Views {
     list: Vec<(View, u32)>,
     index: std::collections::BTreeMap<View, u32>,
     /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    by_resource: std::collections::BTreeMap<usize, std::collections::BTreeSet<u32>>,
     free: Vec<u32>,
     /// Table entries of views with no resource, oldest first
     /// ([`Views::entry`]). A placed view that no longer fits in a record
@@ -911,8 +911,7 @@ impl Views {
     /// without a resource (0: all).
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
-        let fresh = !self.index.contains_key(&view);
-        let words = self.entry_made(view);
+        let (words, fresh) = self.entry_made(view);
         if ownerless && fresh {
             self.ownerless.push_back((words[0], words[1]));
             while cap != 0 && self.ownerless.len() > cap {
@@ -944,10 +943,12 @@ impl Views {
         self.free.push(i);
     }
 
-    fn entry_made(&mut self, view: View) -> [u32; 2] {
-        let i = match self.index.get(&view) {
-            Some(&i) => i,
-            None => {
+    fn entry_made(&mut self, view: View) -> ([u32; 2], bool) {
+        use std::collections::btree_map::Entry;
+        let (i, fresh) = match self.index.entry(view) {
+            Entry::Occupied(entry) => (*entry.get(), false),
+            Entry::Vacant(entry) => {
+                let view = entry.key();
                 let i = match self.free.pop() {
                     Some(i) => {
                         self.list[i as usize].0 = view.clone();
@@ -959,14 +960,53 @@ impl Views {
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
+                    self.by_resource.entry(r).or_default().insert(i);
                 }
-                self.index.insert(view, i);
-                i
+                entry.insert(i);
+                (i, true)
             }
         };
-        [i, self.list[i as usize].1]
+        ([i, self.list[i as usize].1], fresh)
     }
+
+    fn unlink_other_resources(&mut self, i: u32, view: &View, released: usize) {
+        for r in view.resources().into_iter().filter(|&r| r != 0 && r != released) {
+            if let Some(entries) = self.by_resource.get_mut(&r) {
+                entries.remove(&i);
+                if entries.is_empty() {
+                    self.by_resource.remove(&r);
+                }
+            }
+        }
+    }
+
+}
+
+#[test]
+fn counter_resource_reverse_index_does_not_accumulate_stale_views() {
+    let mut views = Views {
+        list: Vec::new(),
+        index: Default::default(),
+        by_resource: Default::default(),
+        free: Vec::new(),
+        ownerless: Default::default(),
+        shapes: 0,
+    };
+    let a = View::Unordered(1, 2, None);
+    let b = View::Unordered(3, 2, None);
+    let (first, fresh) = views.entry_made(a.clone());
+    assert!(fresh);
+    assert_eq!(views.entry_made(a.clone()), (first, false));
+    let (second, _) = views.entry_made(b);
+    assert_eq!(views.by_resource[&2].len(), 2);
+    views.by_resource.remove(&1);
+    views.unlink_other_resources(first[0], &a, 1);
+    assert_eq!(views.by_resource[&2].iter().copied().collect::<Vec<_>>(), vec![second[0]]);
+    views.unlink_other_resources(second[0], &View::Unordered(3, 2, None), 3);
+    assert!(!views.by_resource.contains_key(&2));
+    let duplicate = View::Unordered(4, 4, None);
+    views.entry_made(duplicate);
+    assert_eq!(views.by_resource[&4].len(), 1);
 }
 
 /// The two words that name `view` in a record: the view itself where its
@@ -1468,16 +1508,13 @@ pub(crate) fn forget(resource: usize) {
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
         let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
             continue;
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
+        views.unlink_other_resources(i, &view, resource);
         views.free.push(i);
         if ended.len() == ENDED_LOG {
             ended.pop_front();

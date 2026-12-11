@@ -1284,8 +1284,8 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
     let finished = finished();
-    crate::shadow::trim_uploads(finished, now);
-    crate::heapfeed::trim_uploads(finished, now);
+    crate::shadow::trim_uploads(finished, now, false);
+    crate::heapfeed::trim_uploads(finished, now, false);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -2649,6 +2649,10 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+pub fn host_device_available() -> bool {
+    host().is_some()
+}
+
 /// Whether the device supports `SV_Barycentrics`
 /// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
 pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
@@ -3547,10 +3551,16 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
                             legacy_fallback = allow_legacy,
                             "host device: adapter rejected by enhanced barrier selection"
                         );
-                        if allow_legacy && legacy_candidate.is_none() {
-                            legacy_candidate = Some(dev);
-                        }
                         last_err = Some(e);
+                        if allow_legacy && legacy_candidate.is_none() {
+                            match validate_legacy(&dev) {
+                                Ok(()) => legacy_candidate = Some(dev),
+                                Err(e) => {
+                                    tracing::warn!(adapter = %name, error = %e, "host device: legacy barrier fallback unavailable on this adapter");
+                                    last_err = Some(e);
+                                }
+                            }
+                        }
                     }
                 },
                 Err(e) => {
@@ -3584,9 +3594,14 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     Ok(device)
 }
 
-fn select_legacy(device: &ID3D12Device) -> windows::core::Result<()> {
+fn validate_legacy(device: &ID3D12Device) -> windows::core::Result<()> {
     crate::allocators::closed_list(crate::allocators::DIRECT, device)?
-        .cast::<ID3D12GraphicsCommandList7>()?;
+        .cast::<ID3D12GraphicsCommandList7>().map(drop)
+        .map_err(|e| windows::core::Error::new(e.code(), "legacy barriers require the command-list interface ID3D12GraphicsCommandList7; update the D3D12 runtime"))
+}
+
+fn select_legacy(device: &ID3D12Device) -> windows::core::Result<()> {
+    validate_legacy(device)?;
     crate::barriers::legacy::enable();
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     tracing::warn!("host device: experimental legacy D3D12 barrier path selected; enhanced barriers unavailable or explicitly disabled");

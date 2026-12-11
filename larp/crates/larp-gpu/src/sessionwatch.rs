@@ -516,7 +516,13 @@ fn memory_maintenance() {
     let commit = crate::host::system_commit();
     let (card_pressure, commit_pressure) = maintenance_pressure(card, commit);
     crate::heaps::trim_idle(card_pressure, commit_pressure, now);
+    if card_pressure {
+        crate::ownedslab::trim_idle();
+    }
     if commit_pressure {
+        let finished = crate::host::finished();
+        crate::shadow::trim_uploads(finished, now, true);
+        crate::heapfeed::trim_uploads(finished, now, true);
         crate::pipeline::trim_inactive_caches(256);
     }
 }

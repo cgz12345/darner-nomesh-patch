@@ -1,0 +1,564 @@
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 0f942b3..a055b7d 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -252,6 +252,8 @@ pub fn run(
+     crate::hooks::descriptor_tables(&hash, image.base());
+     crate::hooks::wcheap_final(&hash, image.base());
+     crate::hooks::camera_source(&hash, image.base());
++    anyhow::ensure!(larp_gpu::host_device_available(),
++        "No usable D3D12 GPU device. See the adapter selection error above; the title cannot render without a host GPU.");
+     dlss(&hash, &image)?;
+     if larp_hle::modules::d3d12x::virtual_hud()
+         && let Some(mode) = larp_game::hooks::hooks(&hash).and_then(|hooks| hooks.upscaler_mode)
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index da14500..fe284d0 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -521,7 +521,7 @@ struct Views {
+     list: Vec<(View, u32)>,
+     index: std::collections::BTreeMap<View, u32>,
+     /// Entries naming each resource.
+-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
++    by_resource: std::collections::BTreeMap<usize, std::collections::BTreeSet<u32>>,
+     free: Vec<u32>,
+     /// Table entries of views with no resource, oldest first
+     /// ([`Views::entry`]). A placed view that no longer fits in a record
+@@ -911,8 +911,7 @@ impl Views {
+     /// without a resource (0: all).
+     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
+-        let fresh = !self.index.contains_key(&view);
+-        let words = self.entry_made(view);
++        let (words, fresh) = self.entry_made(view);
+         if ownerless && fresh {
+             self.ownerless.push_back((words[0], words[1]));
+             while cap != 0 && self.ownerless.len() > cap {
+@@ -944,10 +943,12 @@ impl Views {
+         self.free.push(i);
+     }
+ 
+-    fn entry_made(&mut self, view: View) -> [u32; 2] {
+-        let i = match self.index.get(&view) {
+-            Some(&i) => i,
+-            None => {
++    fn entry_made(&mut self, view: View) -> ([u32; 2], bool) {
++        use std::collections::btree_map::Entry;
++        let (i, fresh) = match self.index.entry(view) {
++            Entry::Occupied(entry) => (*entry.get(), false),
++            Entry::Vacant(entry) => {
++                let view = entry.key();
+                 let i = match self.free.pop() {
+                     Some(i) => {
+                         self.list[i as usize].0 = view.clone();
+@@ -959,14 +960,53 @@ impl Views {
+                     }
+                 };
+                 for r in view.resources().into_iter().filter(|&r| r != 0) {
+-                    self.by_resource.entry(r).or_default().push(i);
++                    self.by_resource.entry(r).or_default().insert(i);
+                 }
+-                self.index.insert(view, i);
+-                i
++                entry.insert(i);
++                (i, true)
+             }
+         };
+-        [i, self.list[i as usize].1]
++        ([i, self.list[i as usize].1], fresh)
+     }
++
++    fn unlink_other_resources(&mut self, i: u32, view: &View, released: usize) {
++        for r in view.resources().into_iter().filter(|&r| r != 0 && r != released) {
++            if let Some(entries) = self.by_resource.get_mut(&r) {
++                entries.remove(&i);
++                if entries.is_empty() {
++                    self.by_resource.remove(&r);
++                }
++            }
++        }
++    }
++
++}
++
++#[test]
++fn counter_resource_reverse_index_does_not_accumulate_stale_views() {
++    let mut views = Views {
++        list: Vec::new(),
++        index: Default::default(),
++        by_resource: Default::default(),
++        free: Vec::new(),
++        ownerless: Default::default(),
++        shapes: 0,
++    };
++    let a = View::Unordered(1, 2, None);
++    let b = View::Unordered(3, 2, None);
++    let (first, fresh) = views.entry_made(a.clone());
++    assert!(fresh);
++    assert_eq!(views.entry_made(a.clone()), (first, false));
++    let (second, _) = views.entry_made(b);
++    assert_eq!(views.by_resource[&2].len(), 2);
++    views.by_resource.remove(&1);
++    views.unlink_other_resources(first[0], &a, 1);
++    assert_eq!(views.by_resource[&2].iter().copied().collect::<Vec<_>>(), vec![second[0]]);
++    views.unlink_other_resources(second[0], &View::Unordered(3, 2, None), 3);
++    assert!(!views.by_resource.contains_key(&2));
++    let duplicate = View::Unordered(4, 4, None);
++    views.entry_made(duplicate);
++    assert_eq!(views.by_resource[&4].len(), 1);
+ }
+ 
+ /// The two words that name `view` in a record: the view itself where its
+@@ -1468,16 +1508,13 @@ pub(crate) fn forget(resource: usize) {
+     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
+     for i in entries {
+         let (view, generation) = views.list[i as usize].clone();
+-        // Entries freed through a view's other resource may hold another
+-        // view by now.
+         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+             continue;
+         }
+         views.index.remove(&view);
+         // (Below the bits that say a record is no table entry.)
+         views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+-        // The view's other resource (a counter) keeps a stale entry, which
+-        // `forget` of that resource skips.
++        views.unlink_other_resources(i, &view, resource);
+         views.free.push(i);
+         if ended.len() == ENDED_LOG {
+             ended.pop_front();
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index 7d1b152..d6909f0 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -274,9 +274,9 @@ fn feed() -> std::sync::MutexGuard<'static, Feed> {
+     FEED.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+-pub(crate) fn trim_uploads(finished: u64, now: u64) {
++pub(crate) fn trim_uploads(finished: u64, now: u64, pressure: bool) {
+     let released = match FEED.try_lock() {
+-        Ok(mut feed) => feed.staging.trim(finished, now),
++        Ok(mut feed) => feed.staging.trim_with_pressure(finished, now, pressure),
+         Err(_) => return,
+     };
+     if !released.is_empty() {
+diff --git a/crates/larp-gpu/src/heaps.rs b/crates/larp-gpu/src/heaps.rs
+index aa018fd..773ce33 100644
+--- a/crates/larp-gpu/src/heaps.rs
++++ b/crates/larp-gpu/src/heaps.rs
+@@ -68,8 +68,7 @@ fn heap_size_for(kind: Kind, physical: u64) -> u64 {
+ /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
+ /// where it is larger than [`MOST`] (the caller commits it).
+ fn piece_len(size: u64) -> Option<u64> {
+-    let len = size.max(1).next_multiple_of(STEP);
+-    (len <= MOST).then_some(len)
++    (size <= MOST).then(|| size.max(1).next_multiple_of(STEP))
+ }
+ /// What a buffer is placed on (`D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT`).
+ const STEP: u64 = 64 << 10;
+@@ -130,12 +129,18 @@ impl Free {
+         }
+     }
+ 
+-    /// The first free piece at least `len` long: its offset and length.
++    /// The smallest free piece at least `len` long: its offset and length.
+     fn fit(&self, len: u64) -> Option<(u64, u64)> {
+-        self.pieces
+-            .iter()
+-            .find(|&(_, &n)| n >= len)
+-            .map(|(&at, &n)| (at, n))
++        let mut best = None;
++        for (&at, &n) in &self.pieces {
++            if n == len {
++                return Some((at, n));
++            }
++            if n > len && best.is_none_or(|(_, old)| n < old) {
++                best = Some((at, n));
++            }
++        }
++        best
+     }
+ 
+     /// `len` bytes taken from the front of the free piece of `n` at `at` ([`Free::fit`]'s).
+@@ -174,17 +179,16 @@ impl Free {
+ struct Pool {
+     /// By number; `None`: released, the number free for the next heap made.
+     heaps: Vec<Option<Heap>>,
+-    /// Said once: no more heaps of this kind can be made.
+-    refused: bool,
++    retry_at: u64,
+ }
+ // SAFETY: D3D12 heaps are free-threaded.
+ unsafe impl Send for Pool {}
+ 
+ static POOLS: Mutex<[Pool; 4]> = Mutex::new([
+-    Pool { heaps: Vec::new(), refused: false },
+-    Pool { heaps: Vec::new(), refused: false },
+-    Pool { heaps: Vec::new(), refused: false },
+-    Pool { heaps: Vec::new(), refused: false },
++    Pool { heaps: Vec::new(), retry_at: 0 },
++    Pool { heaps: Vec::new(), retry_at: 0 },
++    Pool { heaps: Vec::new(), retry_at: 0 },
++    Pool { heaps: Vec::new(), retry_at: 0 },
+ ]);
+ 
+ /// Buffers placed, buffers given back, pieces lost (a buffer that took no
+@@ -195,47 +199,45 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
+     POOLS.lock().unwrap_or_else(|e| e.into_inner())
+ }
+ 
+-/// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
+-/// offset. Taken from the fullest heap with a free piece that long (module
+-/// comment, "Heaps go back"), first fit within it; a heap is made when none
+-/// has room.
+-///
+-/// `POOLS` protects the table only: the heap is made with no lock held, so
+-/// that a creation (a driver call of 128 MiB) never holds up the buffers the
+-/// host gives back ([`put_back`]) or another take that finds room. The made
+-/// heap is then installed under the lock, in a free number looked for again
+-/// (one may have been released meanwhile), with its first piece cut from it.
+-/// A heap is in `POOLS` only once installed, so nothing cuts from it or
+-/// releases it before. Two takes short of room at once make a heap each; one
+-/// that empties goes by the rule for empty heaps, as any other.
++static GROW: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
++
++fn take_existing(kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
++    let mut pools = pools();
++    let pool = &mut pools[kind as usize];
++    let (_, i, at, n) = pool.heaps.iter().enumerate().filter_map(|(i, h)| {
++        let h = h.as_ref()?;
++        let (at, n) = h.free.fit(len)?;
++        Some((h.free.bytes, i, at, n))
++    }).min_by_key(|&(free, _, _, n)| (free, n))?;
++    let h = pool.heaps[i].as_mut()?;
++    h.free.take(at, n, len);
++    h.empty_since = None;
++    Some((h.heap.clone(), i, at))
++}
++
++fn allocation_size(kind: Kind, physical: u64, room: Option<u64>, len: u64) -> u64 {
++    let normal = heap_size_for(kind, physical);
++    if kind != Kind::Card {
++        return normal.max(len);
++    }
++    let cap = room.map_or(normal, |room| (room / STEP * STEP).clamp(16 << 20, normal));
++    cap.max(len)
++}
++
+ #[track_caller]
+ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+-    {
+-        let mut pools = pools();
+-        let pool = &mut pools[kind as usize];
+-        let fullest = pool
+-            .heaps
+-            .iter()
+-            .enumerate()
+-            .filter_map(|(i, h)| {
+-                let h = h.as_ref()?;
+-                let (at, n) = h.free.fit(len)?;
+-                Some((h.free.bytes, i, at, n))
+-            })
+-            .min_by_key(|&(free, ..)| free);
+-        if let Some((_, i, at, n)) = fullest
+-            && let Some(h) = pool.heaps[i].as_mut()
+-        {
+-            h.free.take(at, n, len);
+-            h.empty_since = None;
+-            return Some((h.heap.clone(), i, at));
+-        }
+-        if pool.refused {
+-            return None;
+-        }
++    if let Some(piece) = take_existing(kind, len) {
++        return Some(piece);
++    }
++    let _grow = GROW[kind as usize].lock().unwrap_or_else(|e| e.into_inner());
++    if let Some(piece) = take_existing(kind, len) {
++        return Some(piece);
++    }
++    if crate::host::now_ms() < pools()[kind as usize].retry_at {
++        return None;
+     }
+     let physical = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
+-    let size = heap_size_for(kind, physical).max(len);
++    let size = allocation_size(kind, physical, crate::cardmem::room().1, len);
+     let desc = D3D12_HEAP_DESC {
+         SizeInBytes: size,
+         Properties: match kind {
+@@ -258,10 +260,8 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
+     let Some(heap) = made.ok().and(heap) else {
+         let mut pools = pools();
+         let pool = &mut pools[kind as usize];
+-        if !pool.refused {
+-            pool.refused = true;
+-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+-        }
++        pool.retry_at = crate::host::now_ms().saturating_add(1_000);
++        tracing::warn!(kind = kind as usize, "no heap for placed buffers: retry in one second; using committed buffers meanwhile");
+         return None;
+     };
+     crate::made::at("heap of placed buffers", size);
+@@ -280,6 +280,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
+     };
+     let mut pools = pools();
+     let pool = &mut pools[kind as usize];
++    pool.retry_at = 0;
+     let number = match pool.heaps.iter().position(Option::is_none) {
+         Some(i) => {
+             pool.heaps[i] = Some(made);
+@@ -571,6 +572,28 @@ pub(crate) fn counts() -> [u64; 5] {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn best_fit_preserves_large_contiguous_ranges() {
++        let mut free = Free::first_taken(12 * STEP, 12 * STEP);
++        free.give_back(0, 5 * STEP);
++        free.give_back(7 * STEP, 2 * STEP);
++        let (at, n) = free.fit(2 * STEP).unwrap();
++        assert_eq!((at, n), (7 * STEP, 2 * STEP));
++        free.take(at, n, 2 * STEP);
++        assert_eq!(free.fit(5 * STEP), Some((0, 5 * STEP)));
++        assert_eq!(piece_len(u64::MAX), None);
++    }
++
++    #[test]
++    fn heap_growth_respects_known_card_room_without_rejecting_the_piece() {
++        let mib = 1 << 20;
++        assert_eq!(allocation_size(Kind::Card, 8 << 30, Some(0), STEP), 16 * mib);
++        assert_eq!(allocation_size(Kind::Card, 8 << 30, Some(8 * mib), 32 * mib), 32 * mib);
++        assert_eq!(allocation_size(Kind::Card, 8 << 30, Some(40 * mib), STEP), 40 * mib);
++        assert_eq!(allocation_size(Kind::Card, 8 << 30, None, STEP), 64 * mib);
++        assert_eq!(allocation_size(Kind::Upload, 8 << 30, Some(0), STEP), HEAP);
++    }
++
+     #[test]
+     fn a_piece_is_whole_steps_up_to_the_largest() {
+         assert_eq!(piece_len(0), Some(STEP));
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 6e446cc..48678ef 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -1284,8 +1284,8 @@ fn sweep() {
+     crate::pipeline::save_lists_soon();
+     crate::shadow::let_go_idle();
+     let finished = finished();
+-    crate::shadow::trim_uploads(finished, now);
+-    crate::heapfeed::trim_uploads(finished, now);
++    crate::shadow::trim_uploads(finished, now, false);
++    crate::heapfeed::trim_uploads(finished, now, false);
+ }
+ 
+ /// The number of the last submission finished (waited for, or landed).
+@@ -2649,6 +2649,10 @@ pub(crate) fn host() -> Option<&'static Host> {
+     .as_ref()
+ }
+ 
++pub fn host_device_available() -> bool {
++    host().is_some()
++}
++
+ /// Whether the device supports `SV_Barycentrics`
+ /// (`D3D12_OPTIONS3.BarycentricsSupported`), `None` if the query fails.
+ pub(crate) fn barycentrics_supported(device: &ID3D12Device) -> Option<bool> {
+@@ -3547,10 +3551,16 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+                             legacy_fallback = allow_legacy,
+                             "host device: adapter rejected by enhanced barrier selection"
+                         );
++                        last_err = Some(e);
+                         if allow_legacy && legacy_candidate.is_none() {
+-                            legacy_candidate = Some(dev);
++                            match validate_legacy(&dev) {
++                                Ok(()) => legacy_candidate = Some(dev),
++                                Err(e) => {
++                                    tracing::warn!(adapter = %name, error = %e, "host device: legacy barrier fallback unavailable on this adapter");
++                                    last_err = Some(e);
++                                }
++                            }
+                         }
+-                        last_err = Some(e);
+                     }
+                 },
+                 Err(e) => {
+@@ -3584,9 +3594,14 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+     Ok(device)
+ }
+ 
+-fn select_legacy(device: &ID3D12Device) -> windows::core::Result<()> {
++fn validate_legacy(device: &ID3D12Device) -> windows::core::Result<()> {
+     crate::allocators::closed_list(crate::allocators::DIRECT, device)?
+-        .cast::<ID3D12GraphicsCommandList7>()?;
++        .cast::<ID3D12GraphicsCommandList7>().map(drop)
++        .map_err(|e| windows::core::Error::new(e.code(), "legacy barriers require the command-list interface ID3D12GraphicsCommandList7; update the D3D12 runtime"))
++}
++
++fn select_legacy(device: &ID3D12Device) -> windows::core::Result<()> {
++    validate_legacy(device)?;
+     crate::barriers::legacy::enable();
+     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
+     tracing::warn!("host device: experimental legacy D3D12 barrier path selected; enhanced barriers unavailable or explicitly disabled");
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index e37a578..fb4fb2a 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -148,7 +148,7 @@ mod writers;
+ 
+ pub use host::{
+     WindowMessageHandler, alt_enter, dispatch_presenter_message, on_alt_enter, on_every_report,
+-    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless,
++    on_failure, on_frame_thread, on_presenter_message, on_report, set_borderless, host_device_available,
+ };
+ pub use output_mode::{set_default_present_cap, set_present_size};
+ pub use hostmem::title_wc_heap;
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index 250a09f..3780058 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -115,6 +115,14 @@ struct Slabs<H> {
+ }
+ 
+ impl<H: Clone> Slabs<H> {
++    fn take_idle(&mut self) -> Option<Now<H>> {
++        if self.now.as_ref().is_some_and(|n| Arc::strong_count(&n.book) == 1) {
++            self.now.take()
++        } else {
++            None
++        }
++    }
++
+     /// A heap and an offset in it, never placed before, for a buffer of
+     /// `size` bytes, made by `make` if the last does not hold it; `None`
+     /// for a copy to commit on its own.
+@@ -173,6 +181,13 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+         .place(size, make)
+ }
+ 
++pub(crate) fn trim_idle() {
++    let released = SLABS.lock().unwrap_or_else(|e| e.into_inner()).take_idle();
++    if released.is_some() {
++        tracing::debug!("host copies: released empty owned-copy slab under card memory pressure");
++    }
++}
++
+ fn make() -> Option<ID3D12Heap> {
+     let host = crate::host::host()?;
+     let desc = D3D12_HEAP_DESC {
+@@ -233,6 +248,20 @@ mod tests {
+         assert_eq!(fit(0, LARGEST), Some((0, LARGEST)));
+     }
+ 
++    #[test]
++    fn pressure_releases_only_an_empty_owned_copy_slab() {
++        let c = counts();
++        let mut slabs = Slabs::<u32> { counts: c, now: None };
++        let placed = slabs.place(1, || Some(1)).unwrap();
++        assert!(slabs.take_idle().is_none());
++        drop(placed);
++        let released = slabs.take_idle();
++        assert!(released.is_some());
++        drop(released);
++        assert_eq!(c.kept.load(Relaxed), 0);
++        assert_eq!(slabs.place(1, || Some(2)).unwrap().0, 2);
++    }
++
+     #[test]
+     fn copies_and_heaps_are_counted_until_let_go() {
+         let c = counts();
+diff --git a/crates/larp-gpu/src/sessionwatch.rs b/crates/larp-gpu/src/sessionwatch.rs
+index 0c00ed6..5c4deec 100644
+--- a/crates/larp-gpu/src/sessionwatch.rs
++++ b/crates/larp-gpu/src/sessionwatch.rs
+@@ -516,7 +516,13 @@ fn memory_maintenance() {
+     let commit = crate::host::system_commit();
+     let (card_pressure, commit_pressure) = maintenance_pressure(card, commit);
+     crate::heaps::trim_idle(card_pressure, commit_pressure, now);
++    if card_pressure {
++        crate::ownedslab::trim_idle();
++    }
+     if commit_pressure {
++        let finished = crate::host::finished();
++        crate::shadow::trim_uploads(finished, now, true);
++        crate::heapfeed::trim_uploads(finished, now, true);
+         crate::pipeline::trim_inactive_caches(256);
+     }
+ }
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index acce98a..4a5d2ca 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -3944,9 +3944,9 @@ static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
+     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
+ });
+ 
+-pub(crate) fn trim_uploads(finished: u64, now: u64) {
++pub(crate) fn trim_uploads(finished: u64, now: u64, pressure: bool) {
+     let released = match OWNED_SENDS.try_lock() {
+-        Ok(mut sends) => sends.staging.trim(finished, now),
++        Ok(mut sends) => sends.staging.trim_with_pressure(finished, now, pressure),
+         Err(_) => return,
+     };
+     if !released.is_empty() {
+diff --git a/crates/larp-gpu/src/staging.rs b/crates/larp-gpu/src/staging.rs
+index 1b5cdbe..09ea67e 100644
+--- a/crates/larp-gpu/src/staging.rs
++++ b/crates/larp-gpu/src/staging.rs
+@@ -72,7 +72,11 @@ impl Usage {
+     }
+ 
+     fn expired(&mut self, finished: u64, now: u64) -> bool {
+-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
++        if !self.reusable(finished) {
++            self.idle_since = None;
++            return false;
++        }
++        now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+     }
+ }
+ 
+@@ -203,17 +207,43 @@ impl Staging {
+     /// Takes spare arenas no upload has used for a while. Keep the current
+     /// arena ready for the next cut. The caller drops the returned buffers
+     /// outside its lock.
++    #[cfg(test)]
+     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
++        self.trim_with_pressure(finished, now, false)
++    }
++
++    pub(crate) fn trim_with_pressure(&mut self, finished: u64, now: u64, pressure: bool) -> Vec<ID3D12Resource> {
+         let mut released = Vec::new();
+         for (i, slot) in self.arenas.iter_mut().enumerate() {
+-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
++            let expired = slot.as_mut().is_some_and(|a| a.usage.expired(finished, now));
++            if release_arena(expired, Some(i) == self.current, pressure) {
+                 released.push(slot.take().unwrap().buffer);
++                if Some(i) == self.current {
++                    self.current = None;
++                }
+             }
+         }
+         released
+     }
+ }
+ 
++fn release_arena(expired: bool, current: bool, pressure: bool) -> bool {
++    expired && (!current || pressure)
++}
++
++#[test]
++fn upload_pressure_can_release_only_finished_idle_current_arena() {
++    assert!(!release_arena(false, true, true));
++    assert!(!release_arena(true, true, false));
++    assert!(release_arena(true, true, true));
++    assert!(release_arena(true, false, false));
++    let mut usage = Usage { waiting: 0, sent_in: 3, idle_since: Some(0) };
++    assert!(!usage.expired(2, IDLE_MS));
++    assert_eq!(usage.idle_since, None);
++    assert!(!usage.expired(3, IDLE_MS));
++    assert!(usage.expired(3, 2 * IDLE_MS));
++}
++
+ /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
+ /// its own of `len` bytes.
+ pub(crate) struct Want {

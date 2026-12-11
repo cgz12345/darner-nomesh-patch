@@ -72,7 +72,11 @@ impl Usage {
     }
 
     fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+        if !self.reusable(finished) {
+            self.idle_since = None;
+            return false;
+        }
+        now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
     }
 }
 
@@ -203,15 +207,41 @@ impl Staging {
     /// Takes spare arenas no upload has used for a while. Keep the current
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
+    #[cfg(test)]
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        self.trim_with_pressure(finished, now, false)
+    }
+
+    pub(crate) fn trim_with_pressure(&mut self, finished: u64, now: u64, pressure: bool) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            let expired = slot.as_mut().is_some_and(|a| a.usage.expired(finished, now));
+            if release_arena(expired, Some(i) == self.current, pressure) {
                 released.push(slot.take().unwrap().buffer);
+                if Some(i) == self.current {
+                    self.current = None;
+                }
             }
         }
         released
     }
+}
+
+fn release_arena(expired: bool, current: bool, pressure: bool) -> bool {
+    expired && (!current || pressure)
+}
+
+#[test]
+fn upload_pressure_can_release_only_finished_idle_current_arena() {
+    assert!(!release_arena(false, true, true));
+    assert!(!release_arena(true, true, false));
+    assert!(release_arena(true, true, true));
+    assert!(release_arena(true, false, false));
+    let mut usage = Usage { waiting: 0, sent_in: 3, idle_since: Some(0) };
+    assert!(!usage.expired(2, IDLE_MS));
+    assert_eq!(usage.idle_since, None);
+    assert!(!usage.expired(3, IDLE_MS));
+    assert!(usage.expired(3, 2 * IDLE_MS));
 }
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
