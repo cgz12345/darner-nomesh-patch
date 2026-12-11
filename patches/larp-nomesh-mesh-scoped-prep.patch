@@ -1,0 +1,311 @@
+diff --git a/larp/crates/larp-gpu/src/draw.rs b/larp/crates/larp-gpu/src/draw.rs
+index 4b15df7..e2e30b6 100644
+--- a/larp/crates/larp-gpu/src/draw.rs
++++ b/larp/crates/larp-gpu/src/draw.rs
+@@ -6067,6 +6067,7 @@ impl State {
+                     direct_groups: total,
+                     direct_base: 0,
+                     args_base: 0,
++                    args_resource: None,
+                     args_off: 0,
+                     cap,
+                     max_primitives: emu.info.max_primitives,
+@@ -6097,6 +6098,7 @@ impl State {
+                         direct_groups: count,
+                         direct_base: base,
+                         args_base: 0,
++                        args_resource: None,
+                         args_off: 0,
+                         cap,
+                         max_primitives: emu.info.max_primitives,
+@@ -6522,6 +6524,7 @@ impl State {
+                 direct_groups: 0,
+                 direct_base: 0,
+                 args_base,
++                args_resource: crate::mesh_emu::scoped_barriers_enabled().then(|| args.buffer.clone()),
+                 args_off,
+                 cap,
+                 max_primitives: emu.info.max_primitives,
+diff --git a/larp/crates/larp-gpu/src/mesh_emu.rs b/larp/crates/larp-gpu/src/mesh_emu.rs
+index 7060145..ebceba2 100644
+--- a/larp/crates/larp-gpu/src/mesh_emu.rs
++++ b/larp/crates/larp-gpu/src/mesh_emu.rs
+@@ -25,6 +25,9 @@ pub(crate) static STAT_DIRECT_VERTS: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static STAT_FAST_DIRECT: AtomicU64 = AtomicU64::new(0);
+ pub(crate) static STAT_FAST_INDIRECT: AtomicU64 = AtomicU64::new(0);
+ static STAT_INDEXED_UNPACK: AtomicU64 = AtomicU64::new(0);
++static STAT_PREP_SKIPPED: AtomicU64 = AtomicU64::new(0);
++static STAT_SCOPED_BARRIERS: AtomicU64 = AtomicU64::new(0);
++static STAT_GLOBAL_BARRIERS: AtomicU64 = AtomicU64::new(0);
+ 
+ /// Logs per-frame mesh emulation breakdown alongside `host.rs`'s 5s FPS summary.
+ pub(crate) fn report(frames: f64) {
+@@ -43,12 +46,15 @@ pub(crate) fn report(frames: f64) {
+     let fd = STAT_FAST_DIRECT.swap(0, Ordering::Relaxed);
+     let fi_fast = STAT_FAST_INDIRECT.swap(0, Ordering::Relaxed);
+     let indexed = STAT_INDEXED_UNPACK.swap(0, Ordering::Relaxed);
++    let prep_skipped = STAT_PREP_SKIPPED.swap(0, Ordering::Relaxed);
++    let scoped = STAT_SCOPED_BARRIERS.swap(0, Ordering::Relaxed);
++    let global = STAT_GLOBAL_BARRIERS.swap(0, Ordering::Relaxed);
+     if db + di + ib + ii + sk + fl == 0 {
+         return;
+     }
+     let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
+     tracing::info!(
+-        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0}, indexed_unpack={:.0}",
++        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0}, indexed_unpack={:.0}, prep_skipped={:.0}, scoped_barriers={:.0}, global_barriers={:.0}",
+         (db + di) as f64 / frames,
+         db as f64 / frames,
+         di as f64 / frames,
+@@ -63,6 +69,9 @@ pub(crate) fn report(frames: f64) {
+         fd as f64 / frames,
+         fi_fast as f64 / frames,
+         indexed as f64 / frames,
++        prep_skipped as f64 / frames,
++        scoped as f64 / frames,
++        global as f64 / frames,
+     );
+ }
+ 
+@@ -345,6 +354,7 @@ pub(crate) struct PendingMeshDraw {
+     pub(crate) direct_groups: u32,
+     pub(crate) direct_base: u32,
+     pub(crate) args_base: u64,
++    pub(crate) args_resource: Option<ID3D12Resource>,
+     pub(crate) args_off: u32,
+     pub(crate) cap: u32,
+     pub(crate) max_primitives: u32,
+@@ -403,6 +413,45 @@ pub(crate) fn indexed_unpack_enabled() -> bool {
+         batch_enabled(), compact_enabled(), crate::host::on_wine()))
+ }
+ 
++pub(crate) fn scoped_barriers_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("LARP_MESH_SCOPED_BARRIERS").is_some_and(|v| v == "1"))
++}
++
++fn batch_args_barrier(list: &ID3D12GraphicsCommandList, items: &[PendingMeshDraw]) {
++    if scoped_barriers_enabled() {
++        let mut resources: [Option<&ID3D12Resource>; 8] = [None; 8];
++        let mut count = 0;
++        let mut known = true;
++        for item in items.iter().filter(|item| item.direct_groups == 0) {
++            let Some(res) = item.args_resource.as_ref() else {
++                known = false;
++                break;
++            };
++            if unsafe { res.GetDesc() }.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
++                continue;
++            }
++            let raw = windows::core::Interface::as_raw(res);
++            if resources[..count].iter().flatten().any(|r| windows::core::Interface::as_raw(*r) == raw) {
++                continue;
++            }
++            if count == resources.len() {
++                known = false;
++                break;
++            }
++            resources[count] = Some(res);
++            count += 1;
++        }
++        if known {
++            scoped_uav_barriers(list, resources[..count].iter().flatten().copied());
++            STAT_SCOPED_BARRIERS.fetch_add(1, Ordering::Relaxed);
++            return;
++        }
++    }
++    uav_barrier_all(list);
++    STAT_GLOBAL_BARRIERS.fetch_add(1, Ordering::Relaxed);
++}
++
+ fn root_delta_enabled() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| root_delta_enabled_for(std::env::var("LARP_MESH_ROOT_DELTA").ok().as_deref()))
+@@ -525,6 +574,10 @@ pub(crate) fn flush_batch(
+     let legacy_compact = compact_enabled() && items.iter().all(fits);
+     let indexed_draw = |item: &PendingMeshDraw| ordered(item) || legacy_compact;
+     let use_compact = items.iter().any(indexed_draw);
++    let needs_prep = |item: &PendingMeshDraw| item.direct_groups == 0 || indexed_draw(item);
++    if use_compact {
++        STAT_PREP_SKIPPED.fetch_add(items.iter().filter(|item| !needs_prep(item)).count() as u64, Ordering::Relaxed);
++    }
+ 
+     // Phase 0 + 1: Transition `indirect` (and `compact` when enabled) to UAV so Phase 1
+     // overlaps with the previous batch's graphics draws draining from `output`.
+@@ -537,7 +590,7 @@ pub(crate) fn flush_batch(
+         let mut to_prep_uav: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
+             [None; RING * 2];
+         let mut n_prep_uav = 0usize;
+-        for item in items {
++        for item in items.iter().filter(|item| needs_prep(item)) {
+             let slot = bufs.slot(item.slot_index);
+             let ind_before = list.mesh_emu_take_indirect(item.slot_index);
+             if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
+@@ -548,6 +601,9 @@ pub(crate) fn flush_batch(
+                 ));
+                 n_prep_uav += 1;
+             }
++            if !indexed_draw(item) {
++                continue;
++            }
+             let comp_before = list.mesh_emu_take_compact(item.slot_index);
+             if comp_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
+                 to_prep_uav[n_prep_uav] = Some((
+@@ -560,14 +616,14 @@ pub(crate) fn flush_batch(
+         }
+         transitions_opt(l, &to_prep_uav[..n_prep_uav]);
+         if has_indirect {
+-            uav_barrier_all(l);
++            batch_args_barrier(l, items);
+         }
+ 
+         // Phase 1: Initialize `compact` header (and `indirect` for indirect draws) in ONE PSO bind.
+         unsafe {
+             l.SetComputeRootSignature(&bufs.prep_compact_root);
+             l.SetPipelineState(&bufs.prep_compact_pso);
+-            for item in items {
++            for item in items.iter().filter(|item| indexed_draw(item)) {
+                 let slot = bufs.slot(item.slot_index);
+                 let consts: [u32; 4] = [
+                     item.cap,
+@@ -591,7 +647,22 @@ pub(crate) fn flush_batch(
+             }
+         }
+ 
+-        for item in items {
++        if items.iter().any(|item| item.direct_groups == 0 && !indexed_draw(item)) {
++            unsafe {
++                l.SetComputeRootSignature(&bufs.prep_fast_root);
++                l.SetPipelineState(&bufs.prep_fast_pso);
++                for item in items.iter().filter(|item| item.direct_groups == 0 && !indexed_draw(item)) {
++                    let slot = bufs.slot(item.slot_index);
++                    let consts = [item.cap, item.max_primitives, item.args_off, 0];
++                    l.SetComputeRoot32BitConstants(0, 4, consts.as_ptr().cast(), 0);
++                    l.SetComputeRootShaderResourceView(1, item.args_base);
++                    l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
++                    l.Dispatch(1, 1, 1);
++                }
++            }
++        }
++
++        for item in items.iter().filter(|item| needs_prep(item)) {
+             let slot = bufs.slot(item.slot_index);
+             if n_pre_cs < RING * 2 {
+                 pre_cs_buf[n_pre_cs] = Some((
+@@ -624,7 +695,7 @@ pub(crate) fn flush_batch(
+         transitions_opt(l, &to_ind_uav[..n_ind_uav]);
+         // Flush any prior compute UAV writes into the title's indirect args buffer
+         // before PREP_FAST reads `item.args_base` via root SRV (critical on AMD RDNA 1).
+-        uav_barrier_all(l);
++        batch_args_barrier(l, items);
+ 
+         unsafe {
+             l.SetComputeRootSignature(&bufs.prep_fast_root);
+@@ -782,7 +853,13 @@ pub(crate) fn flush_batch(
+     // + `D3D12_DRAW_INDEXED_ARGUMENTS`) so 60-80% culled triangles never enter IA/VS.
+     if use_compact {
+         crate::cardzones::own(list, "mesh emulation compact");
+-        uav_barrier_all(l);
++        if scoped_barriers_enabled() {
++            scoped_uav_barriers(l, items.iter().filter(|item| indexed_draw(item)).map(|item| &bufs.slot(item.slot_index).compact));
++            STAT_SCOPED_BARRIERS.fetch_add(1, Ordering::Relaxed);
++        } else {
++            uav_barrier_all(l);
++            STAT_GLOBAL_BARRIERS.fetch_add(1, Ordering::Relaxed);
++        }
+         let max_compact_indices = ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32;
+         unsafe {
+             let mut previous_ordered = None;
+@@ -837,7 +914,7 @@ pub(crate) fn flush_batch(
+         let mut to_comp_read: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING] =
+             [None; RING];
+         let mut n_comp = 0usize;
+-        for item in items {
++        for item in items.iter().filter(|item| indexed_draw(item)) {
+             let slot = bufs.slot(item.slot_index);
+             if n_comp < RING {
+                 to_comp_read[n_comp] = Some((
+@@ -1018,6 +1095,26 @@ fn transitions_opt(
+     }
+ }
+ 
++fn scoped_uav_barriers<'a>(list: &ID3D12GraphicsCommandList, resources: impl Iterator<Item = &'a ID3D12Resource>) {
++    let mut stack = [const { std::mem::MaybeUninit::<D3D12_RESOURCE_BARRIER>::uninit() }; RING];
++    let mut n = 0;
++    for resource in resources {
++        stack[n].write(D3D12_RESOURCE_BARRIER {
++            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
++            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
++            Anonymous: D3D12_RESOURCE_BARRIER_0 {
++                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
++                    pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(resource) }),
++                }),
++            },
++        });
++        n += 1;
++    }
++    if n != 0 {
++        unsafe { list.ResourceBarrier(std::slice::from_raw_parts(stack.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), n)); }
++    }
++}
++
+ /// Emits a global UAV barrier (`pResource = null`) to flush all prior UAV
+ /// writes on the command list. Valid regardless of individual buffer heap types.
+ pub(crate) fn uav_barrier_all(list: &ID3D12GraphicsCommandList) {
+@@ -2346,6 +2443,16 @@ mod tests {
+             list.OMSetRenderTargets(0, None, false, Some(&dsv_cpu));
+         }
+ 
++        let mut timestamp_heap: Option<ID3D12QueryHeap> = None;
++        unsafe {
++            h.device.CreateQueryHeap(
++                &D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 },
++                &mut timestamp_heap,
++            ).expect("mesh E2E timestamp heap");
++        }
++        let timestamp_heap = timestamp_heap.unwrap();
++        let timestamps = h.read_back_buffer(Pool::ReadBack, 16).expect("mesh E2E timestamp readback");
++        unsafe { list.EndQuery(&timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0); }
+         for i in 0..128u32 {
+             let slot = bufs.slot(i as usize % bufs.slot_count());
+             let direct = i % 4 == 0;
+@@ -2370,7 +2477,11 @@ mod tests {
+                     list.Dispatch(1, 1, 1);
+                 }
+                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+-                uav_barrier_all(&list);
++                if scoped_barriers_enabled() {
++                    scoped_uav_barriers(&list, std::iter::once(&slot.compact));
++                } else {
++                    uav_barrier_all(&list);
++                }
+                 let (stride, offset) = if guard { emu.position_guard_layout().unwrap() } else { (0, 0) };
+                 let c = [emu.max_primitives, group_bytes, ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32, if indexed { emu.max_vertices } else { 0 }, stride, offset];
+                 unsafe {
+@@ -2451,7 +2562,11 @@ mod tests {
+             }
+             transition(&list, &slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+         }
+-        unsafe { list.Close().expect("v100 list.Close failed") };
++        unsafe {
++            list.EndQuery(&timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
++            list.ResolveQueryData(&timestamp_heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &timestamps, 0);
++            list.Close().expect("v100 list.Close failed");
++        }
+ 
+         let queue: ID3D12CommandQueue = unsafe {
+             h.device
+@@ -2476,6 +2591,13 @@ mod tests {
+             h.device.GetDeviceRemovedReason().expect("mesh E2E device removed");
+         }
+         assert!(h.log_messages().is_none(), "mesh E2E D3D12 debug error");
++        let mut stamp_ptr = std::ptr::null_mut();
++        unsafe { timestamps.Map(0, None, Some(&mut stamp_ptr)).expect("mesh E2E timestamp map"); }
++        let ticks = unsafe { std::slice::from_raw_parts(stamp_ptr.cast::<u64>(), 2) };
++        let frequency = unsafe { queue.GetTimestampFrequency() }.expect("mesh E2E timestamp frequency");
++        let elapsed_ms = ticks[1].saturating_sub(ticks[0]) as f64 * 1000.0 / frequency as f64;
++        unsafe { timestamps.Unmap(0, None); }
++        eprintln!("mesh E2E synthetic 128 draws: gpu_ms={elapsed_ms:.3}, indexed={indexed}, compact={compact}, scoped={}", scoped_barriers_enabled());
+         let mut data = std::ptr::null_mut();
+         unsafe { readback.Map(0, None, Some(&mut data)).expect("readback map") };
+         let results = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), (128 * read_stride / 4) as usize) };

@@ -334,6 +334,10 @@ jobs:
           $env:LARP_MESH_EMU_GUARD_POS = '1'
           cargo test --locked -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_MESH_SCOPED_BARRIERS = '1'
+          cargo test --locked -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:LARP_MESH_SCOPED_BARRIERS
           Remove-Item Env:LARP_MESH_EMU_INDEXED
           Remove-Item Env:LARP_MESH_EMU_GUARD_POS
           cargo test --locked -p larp-gpu --lib sparse_tile_mappings
