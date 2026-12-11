@@ -3339,10 +3339,10 @@ fn create() -> windows::core::Result<Host> {
         let vendor_id = adapter_desc.as_ref().map(|d| d.VendorId);
         let nvidia = vendor_id == Some(0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
-        if nvidia && larp_shader::emit::host_float_bits() != 0 {
+        if larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
-                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+                "experimental host float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
         let is_amd = vendor_id == Some(0x1002);

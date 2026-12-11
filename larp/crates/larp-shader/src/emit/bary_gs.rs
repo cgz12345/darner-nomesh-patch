@@ -199,6 +199,99 @@ pub fn barycentric_gs(vs: &[u8], ps: &[u8]) -> Result<Vec<u8>, ShaderError> {
     Ok(s.finish())
 }
 
+pub fn mesh_position_guard_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
+    use super::bitcode::{Bin, Cast, Term};
+    use super::bitcode::pred;
+    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    let vs = Container::parse(vs)?;
+    let mut inputs = super::signature(vs.part(FourCC::OSG1)
+        .ok_or_else(|| unsupported("guard geometry requires a vertex output signature"))?.data)?;
+    validate_raster_signature(&inputs)?;
+    if inputs.iter().any(|e| !matches!(e.kind, 0 | 3) || !matches!(e.comp, 4 | 5 | 9))
+        || inputs.iter().filter(|e| e.kind == 3).count() != 1
+        || inputs.iter().map(|e| u32::from(e.cols)).sum::<u32>() * 3 > MAX_SCALARS
+    {
+        return Err(unsupported("unsupported guard geometry output signature"));
+    }
+    let position = inputs.iter().position(|e| e.kind == 3 && e.comp == 9 && e.cols == 4)
+        .ok_or_else(|| unsupported("guard geometry requires a complete float position"))?;
+    let (ps_inputs, interps) = match ps {
+        Some(ps) => {
+            let ps = Container::parse(ps)?;
+            let sig = ps.part(FourCC::ISG1).map(|p| super::signature(p.data)).transpose()?.unwrap_or_default();
+            let interps = ps.part(FourCC::PSV0).map(|p| super::mesh_emu::psv_input_interps(p.data)).unwrap_or_default();
+            (sig, interps)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    if ps_inputs.iter().any(|e| !matches!(e.kind, 0 | 3) || (e.kind == 0 && !inputs.iter().any(|i|
+        i.kind == e.kind && i.name.eq_ignore_ascii_case(&e.name) && i.index == e.index
+        && i.comp == e.comp && i.cols >= e.cols))) {
+        return Err(unsupported("guard geometry cannot preserve the pixel signature"));
+    }
+    for e in &mut inputs {
+        e.interp = if e.kind == 3 { 4 } else if e.comp == 9 { 2 } else { 1 };
+        e.usage = (1 << e.cols) - 1;
+    }
+    for k in 0..inputs.len() {
+        if inputs[k].kind == 0 && inputs.iter().any(|e| e.row == inputs[k].row && e.comp != 9) {
+            inputs[k].interp = 1;
+        }
+    }
+    let mut outputs = inputs.clone();
+    for e in &mut outputs {
+        if e.kind == 0 {
+            let mode = ps_inputs.iter().find(|p| p.kind == 0 && p.name.eq_ignore_ascii_case(&e.name)
+                && p.index == e.index && p.col == e.col)
+                .and_then(|p| interps.iter().find(|&&(r,c,k,_)| Some(r) == p.row && c == p.col && k == p.kind))
+                .map(|&(_,_,_,m)| m);
+            if let Some(mode) = mode {
+                e.interp = mode;
+            } else if ps.is_some() {
+                return Err(unsupported("guard geometry without known pixel interpolation"));
+            }
+        }
+    }
+    let mut s = Shader::new(false);
+    s.geometry = Some(Geometry { max_vertices: 3 });
+    s.inputs = inputs;
+    s.outputs = outputs.clone();
+    let b = s.entry;
+    let mask = s.m.i32(0x7f80_0000);
+    let mut bad = s.m.bool(false);
+    let mut positions = [[s.m.f32(0); 4]; 3];
+    for vertex in 0..3u32 {
+        for c in 0..4u8 {
+            let value = column(&mut s, position, c, vertex, true);
+            positions[vertex as usize][c as usize] = value;
+            let bits = s.m.cast(b, Cast::Bitcast, value, s.t.i32);
+            let exponent = s.m.bin(b, Bin::And, bits, mask);
+            let invalid = s.m.cmp(b, pred::EQ, exponent, mask);
+            bad = s.m.bin(b, Bin::Or, bad, invalid);
+        }
+    }
+    let stream = s.m.i8(0);
+    let row = s.m.i32(0);
+    for vertex in 0..3u32 {
+        for (id, e) in outputs.iter().enumerate() {
+            let float = e.comp == 9;
+            for c in 0..e.cols {
+                let value = if id == position { positions[vertex as usize][c as usize] }
+                    else { column(&mut s, id, c, vertex, float) };
+                let safe = if id == position { s.m.f32(if c == 3 { 1f32.to_bits() } else { (-2f32).to_bits() }) }
+                    else if float { s.m.f32(0) } else { s.m.i32(0) };
+                let value = s.m.select(b, bad, safe, value);
+                let args = [s.m.i32(id as u32), row, s.m.i8(c), value];
+                s.op(b, if float { "storeOutput.f32" } else { "storeOutput.i32" }, Attr::NoUnwind, s.t.void, 5, &args);
+            }
+        }
+        s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
+    }
+    s.op(b, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
+    s.m.terminate(b, Term::Ret);
+    Ok(s.finish())
+}
+
 pub(super) fn validate_raster_signature(elements: &[SigElement]) -> Result<(), ShaderError> {
     let invalid = || ShaderError::Unsupported { offset: 0, what: "invalid or overlapping rasterizer output signature" };
     let mut rows = [0u8; 32];
@@ -415,6 +508,30 @@ mod tests {
         let out = signature(&gs, FourCC::OSG1);
         assert!(out.iter().any(|e| e.kind == 3 && e.cols == 4));
         assert!(out.iter().any(|e| e.kind == 6 && e.cols == 2));
+    }
+
+    #[test]
+    fn guarded_mesh_geometry_preserves_vertex_outputs_and_rejects_unsupported_signatures() {
+        let vs = vertex();
+        let ps = pixel(vec![
+            element("SV_Position", 3, 4, 0, 4),
+            element("TEXCOORD", 0, 2, 1, 4),
+        ]);
+        let gs = super::mesh_position_guard_gs(&vs, Some(&ps)).unwrap();
+        #[cfg(windows)]
+        validate_generated(&gs);
+        let out = signature(&gs, FourCC::OSG1);
+        assert!(out.iter().any(|e| e.kind == 3 && e.cols == 4));
+        assert!(out.iter().any(|e| e.name == "TEXCOORD" && e.cols == 4));
+        let depth = vertex_outputs(vec![element("SV_Position", 3, 4, 0, 4)]);
+        let gs = super::mesh_position_guard_gs(&depth, None).unwrap();
+        #[cfg(windows)]
+        validate_generated(&gs);
+        let unsupported = vertex_outputs(vec![
+            element("SV_Position", 3, 4, 0, 4),
+            element("SV_ClipDistance", 6, 2, 1, 1),
+        ]);
+        assert!(super::mesh_position_guard_gs(&unsupported, None).is_err());
     }
 
     #[test]

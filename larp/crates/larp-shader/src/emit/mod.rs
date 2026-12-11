@@ -106,7 +106,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod bary_gs;
-pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
+pub use bary_gs::{barycentric_gs, mesh_position_guard_gs, reads_emulated_barycentrics};
 pub use lower::{barycentrics_emulated, set_emulate_barycentrics};
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
@@ -454,7 +454,7 @@ pub fn translate_mesh_vertex(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[
     same_mesh_layout(shader, emu)
 }
 
-/// [`translate_mesh_vertex`] drawn indexed: `SV_VertexID` is `group * max_vertices + vertex`
+/// [`translate_mesh_vertex`] drawn indexed: `SV_VertexID` is `1 + group * max_vertices + vertex` (zero denotes a culled triangle)
 /// (the index buffer [`translate_mesh_index_only`]'s compute step writes at `u1` in
 /// `mesh_emu::MESH_EMU_SPACE`), so each vertex runs once and the hardware reuses it across the
 /// triangles that share it. Refused where an output the pixel program reads is per primitive or

@@ -57,7 +57,7 @@ The mock capture verifies the actual production CSV writer and escaping, indepen
 
 ## FF7 candidate branch
 
-The `ff7-fast-benchmark` branch adds a compact index/per-primitive scratch layout for the fast path, minimizes hardware-indexed writes when shader interface and DXIL validation permit, preserves the original indirect capacity before selecting the fast variant, and combines direct transition calls without removing the required barriers. The unchanged general path remains the fallback. The fast mode is still explicit `LARP_MESH_FAST=1` and remains excluded on AMD/Wine.
+The `ff7-fast-benchmark` branch adds a compact index/per-primitive scratch layout for the fast path, minimizes hardware-indexed writes when shader interface and DXIL validation permit, preserves the original indirect capacity before selecting the fast variant, and combines direct transition calls without removing the required barriers. The unchanged general path remains the fallback. The fast mode is still explicit `LARP_MESH_FAST=1` and remains excluded on Wine. Later development permits guarded AMD Windows pipelines only after shader validation.
 
 For an algorithm-to-algorithm comparison, use `--fast 1` on both the baseline (`fsr-fg-fixes`) and candidate builds. For compatibility-versus-fast comparison, use 0 against 1. Neither variant should become default before the corresponding GPU correctness and representative scene measurements pass. Apply `patches/larp-nomesh-ff7-fast-benchmark.patch` after all eight preceding patches.
 

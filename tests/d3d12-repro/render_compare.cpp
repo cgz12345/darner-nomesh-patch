@@ -417,7 +417,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::strcmp(argv[1], "--compact") == 0) return compact_test(dev.Get(), info.Get());
         if (argc == 2 && std::strcmp(argv[1], "--ambient") == 0) return ambient_history_test(dev.Get(), info.Get());
         const bool scene = argc == 2 && (std::strcmp(argv[1], "--scene") == 0 || std::strcmp(argv[1], "--scene-amd") == 0);
-        const bool guarded = argc == 2 && (std::strcmp(argv[1], "--amd") == 0 || std::strcmp(argv[1], "--scene-amd") == 0);
+        const bool guard_gs = argc == 2 && std::strcmp(argv[1], "--guard-gs") == 0;
+        const bool guarded = guard_gs || (argc == 2 && (std::strcmp(argv[1], "--amd") == 0 || std::strcmp(argv[1], "--scene-amd") == 0));
         if (scene) { W = 256; H = 192; }
         D3D12_ROOT_PARAMETER params[3]{};
         params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -435,13 +436,15 @@ int main(int argc, char** argv) {
         ComPtr<ID3D12RootSignature> root;
         check(dev->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)), "root signature");
         const auto reference = read(scene ? "room_reference.dxil" : "reference_vs.dxil");
-        const auto generated = read(scene ? (guarded ? "room_unpack_amd.dxil" : "room_unpack.dxil") : (guarded ? "unpack_vs_amd.dxil" : "unpack_vs.dxil"));
+        const auto generated = read(scene ? (guarded ? "room_unpack_amd.dxil" : "room_unpack.dxil") : (guarded && !guard_gs ? "unpack_vs_amd.dxil" : "unpack_vs.dxil"));
         const auto ps = read(scene ? "room_pixel.dxil" : "pixel.dxil");
-        auto pipeline = [&](const std::vector<char>& vs) {
+        const auto gs = guard_gs ? read("mesh_guard.dxil") : std::vector<char>{};
+        auto pipeline = [&](const std::vector<char>& vs, bool use_gs) {
             D3D12_GRAPHICS_PIPELINE_STATE_DESC p{};
             p.pRootSignature = root.Get();
             p.VS = {vs.data(), vs.size()};
             p.PS = {ps.data(), ps.size()};
+            if (use_gs) p.GS = {gs.data(), gs.size()};
             p.BlendState.RenderTarget[0].SrcBlend = D3D12_BLEND_ONE;
             p.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ZERO;
             p.BlendState.RenderTarget[0].BlendOp = D3D12_BLEND_OP_ADD;
@@ -471,7 +474,7 @@ int main(int argc, char** argv) {
             check(dev->CreateGraphicsPipelineState(&p, IID_PPV_ARGS(&state)), "graphics PSO");
             return state;
         };
-        auto a = pipeline(reference), b = pipeline(generated);
+        auto a = pipeline(reference, false), b = pipeline(generated, guard_gs);
         D3D12_COMMAND_QUEUE_DESC qd{};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
         ComPtr<ID3D12CommandQueue> queue;

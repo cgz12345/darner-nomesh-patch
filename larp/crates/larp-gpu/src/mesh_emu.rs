@@ -129,6 +129,7 @@ pub(crate) struct Buffers {
     pub(crate) prep_compact_pso: ID3D12PipelineState,
     pub(crate) compact_root: ID3D12RootSignature,
     pub(crate) compact_pso: ID3D12PipelineState,
+    pub(crate) ordered_index: Option<(ID3D12RootSignature, ID3D12PipelineState)>,
     /// Permanent zeroed upload-heap (`GENERIC_READ`) buffer bound as the unused
     /// `slot_map` SRV during direct dispatches and `single_fast` indirect draws
     /// so `slot.slot_map` is never implicitly promoted on those paths.
@@ -357,6 +358,7 @@ pub(crate) struct PendingMeshDraw {
     pub(crate) gfx_pso: ID3D12PipelineState,
     pub(crate) indexed_pso: Option<ID3D12PipelineState>,
     pub(crate) max_vertices: u32,
+    pub(crate) indexed_guard: Option<(u32, u32)>,
     pub(crate) gfx_root: ID3D12RootSignature,
     pub(crate) gfx_srv_param: u32,
     pub(crate) gfx_bindings: GfxBindings,
@@ -391,11 +393,13 @@ pub(crate) fn compact_enabled() -> bool {
     *ON.get_or_init(|| compact_enabled_for(std::env::var("LARP_MESH_EMU_COMPACT").ok().as_deref()))
 }
 
-pub(crate) fn indexed_unpack_enabled(h: &Host) -> bool {
-    std::env::var_os("LARP_MESH_EMU_INDEXED").is_some_and(|v| v == "1")
-        && (batch_enabled() || compact_enabled())
-        && !h.is_amd() && !crate::host::on_wine()
-        && !larp_shader::emit::mesh_position_guard_enabled()
+fn indexed_unpack_enabled_for(value: Option<&str>, batch: bool, compact: bool, wine: bool) -> bool {
+    value == Some("1") && (batch || compact) && !wine
+}
+
+pub(crate) fn indexed_unpack_enabled() -> bool {
+    indexed_unpack_enabled_for(std::env::var("LARP_MESH_EMU_INDEXED").ok().as_deref(),
+        batch_enabled(), compact_enabled(), crate::host::on_wine())
 }
 
 fn root_delta_enabled() -> bool {
@@ -430,17 +434,15 @@ fn batch_limit_for(value: Option<&str>) -> usize {
         .unwrap_or(RING)
 }
 
-fn fast_enabled_for(value: Option<&str>, amd: bool, wine: bool, clear: bool, guard: bool) -> bool {
-    value == Some("1") && !amd && !wine && !clear && !guard
+fn fast_enabled_for(value: Option<&str>, wine: bool, clear: bool) -> bool {
+    value == Some("1") && !wine && !clear
 }
 
-pub(crate) fn fast_enabled(h: &Host) -> bool {
+pub(crate) fn fast_enabled() -> bool {
     fast_enabled_for(
         std::env::var("LARP_MESH_FAST").ok().as_deref(),
-        h.is_amd(),
         crate::host::on_wine(),
         std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1"),
-        larp_shader::emit::mesh_position_guard_enabled(),
     )
 }
 
@@ -516,7 +518,7 @@ pub(crate) fn flush_batch(
         let groups = if item.direct_groups == 0 { item.cap } else { item.direct_groups };
         compact_fits(bufs.compact_bytes, groups, item.max_primitives)
     };
-    let ordered = |item: &PendingMeshDraw| item.indexed_pso.is_some() && fits(item);
+    let ordered = |item: &PendingMeshDraw| bufs.ordered_index.is_some() && item.indexed_pso.is_some() && fits(item);
     let legacy_compact = compact_enabled() && items.iter().all(fits);
     let indexed_draw = |item: &PendingMeshDraw| ordered(item) || legacy_compact;
     let use_compact = items.iter().any(indexed_draw);
@@ -780,17 +782,29 @@ pub(crate) fn flush_batch(
         uav_barrier_all(l);
         let max_compact_indices = ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32;
         unsafe {
-            l.SetComputeRootSignature(&bufs.compact_root);
-            l.SetPipelineState(&bufs.compact_pso);
+            let mut previous_ordered = None;
             for item in items.iter().filter(|item| indexed_draw(item)) {
+                let is_ordered = ordered(item);
+                if previous_ordered != Some(is_ordered) {
+                    let (root, pso) = if is_ordered {
+                        let (root, pso) = bufs.ordered_index.as_ref().unwrap();
+                        (root, pso)
+                    } else { (&bufs.compact_root, &bufs.compact_pso) };
+                    l.SetComputeRootSignature(root);
+                    l.SetPipelineState(pso);
+                    previous_ordered = Some(is_ordered);
+                }
                 let slot = bufs.slot(item.slot_index);
-                let consts: [u32; 4] = [
+                let (vertex_stride, position_offset) = if ordered(item) { item.indexed_guard.unwrap_or((0, 0)) } else { (0, 0) };
+                let consts: [u32; 6] = [
                     item.max_primitives,
                     item.group_bytes,
                     max_compact_indices,
                     if ordered(item) { item.max_vertices } else { 0 },
+                    vertex_stride,
+                    position_offset,
                 ];
-                l.SetComputeRoot32BitConstants(0, 4, consts.as_ptr().cast(), 0);
+                l.SetComputeRoot32BitConstants(0, if is_ordered { 6 } else { 4 }, consts.as_ptr().cast(), 0);
                 l.SetComputeRootShaderResourceView(1, slot.output_va);
                 l.SetComputeRootUnorderedAccessView(2, slot.compact_va);
                 note_dred(list, || format!(
@@ -1225,7 +1239,7 @@ cbuffer CompactArgs : register(b0) {
     uint max_primitives;
     uint group_bytes;
     uint max_compact_indices;
-    uint max_vertices;
+    uint _pad;
 };
 
 ByteAddressBuffer mesh_out   : register(t0);
@@ -1239,19 +1253,6 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     uint total_prims = out_comp.Load(20);
     uint limit = (max_compact_indices / 3u) * 3u;
     uint tri = gtid.x;
-    if (max_vertices != 0u) {
-        if (tri == 0u) out_comp.Store(0, min(total_prims * 3u, limit));
-        if (tri >= total_prims || tri >= limit / 3u) return;
-        uint g = tri / max_primitives;
-        uint p = tri - g * max_primitives;
-        uint packed = mesh_out.Load(g * group_bytes + p * 4u);
-        uint3 idx = uint3(packed, packed >> 10u, packed >> 20u) & 511u;
-        uint3 result = uint3(0u, 0u, 0u);
-        if ((packed & 0x80000000u) == 0u && all(idx < max_vertices))
-            result = g * max_vertices + 1u + idx;
-        out_comp.Store3(32u + tri * 12u, result);
-        return;
-    }
     uint active = 0u;
     if (tri < total_prims) {
         uint g = tri / max_primitives;
@@ -1296,6 +1297,46 @@ void main(uint3 gtid : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
 }
 "#;
 
+const ORDERED_INDEX_SOURCE: &str = r#"
+cbuffer OrderedIndexArgs : register(b0) {
+    uint max_primitives;
+    uint group_bytes;
+    uint max_compact_indices;
+    uint max_vertices;
+    uint vertex_stride;
+    uint position_offset;
+};
+
+ByteAddressBuffer mesh_out : register(t0);
+RWByteAddressBuffer out_comp : register(u0);
+
+[numthreads(128, 1, 1)]
+void main(uint3 gtid : SV_DispatchThreadID) {
+    uint total_prims = out_comp.Load(20);
+    uint limit = (max_compact_indices / 3u) * 3u;
+    uint tri = gtid.x;
+    if (tri == 0u) out_comp.Store(0, min(total_prims * 3u, limit));
+    if (tri >= total_prims || tri >= limit / 3u) return;
+    uint g = tri / max_primitives;
+    uint p = tri - g * max_primitives;
+    uint packed = mesh_out.Load(g * group_bytes + p * 4u);
+    uint3 idx = uint3(packed, packed >> 10u, packed >> 20u) & 511u;
+    uint3 result = uint3(0u, 0u, 0u);
+    if ((packed & 0x80000000u) == 0u && all(idx < max_vertices)) {
+        bool finite = true;
+        if (vertex_stride != 0u) {
+            [unroll]
+            for (uint k = 0u; k < 3u; ++k) {
+                uint4 pos = mesh_out.Load4(g * group_bytes + position_offset + idx[k] * vertex_stride);
+                finite = finite && all((pos & 0x7f800000u) != 0x7f800000u);
+            }
+        }
+        if (finite) result = g * max_vertices + 1u + idx;
+    }
+    out_comp.Store3(32u + tri * 12u, result);
+}
+"#;
+
 fn mesh_memory_limit(dedicated: u64, budget: u64) -> u64 {
     match (dedicated, budget) {
         (0, b) => b,
@@ -1331,10 +1372,10 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         }
     }
 
-    let fast = fast_enabled(h);
+    let fast = fast_enabled();
     let mut compact_size = COMPACT_FALLBACK_SIZES[0];
     'sizes: for size in candidates {
-        compact_size = if !compact_enabled() && !fast && !indexed_unpack_enabled(h) {
+        compact_size = if !compact_enabled() && !fast && !indexed_unpack_enabled() {
             64 << 10
         } else if size >= (8 << 20) {
             COMPACT_FALLBACK_SIZES[0]
@@ -1406,7 +1447,14 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
     let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
     let (prep_compact_root, prep_compact_pso) = create_prep_compact_pipeline(&h.device)?;
-    let (compact_root, compact_pso) = create_compact_pipeline(&h.device)?;
+    let (compact_root, compact_pso) = create_compact_pipeline(&h.device, COMPACT_SOURCE, 4)?;
+    let ordered_index = if indexed_unpack_enabled() {
+        let pipeline = create_compact_pipeline(&h.device, ORDERED_INDEX_SOURCE, 6);
+        if pipeline.is_none() {
+            tracing::warn!("ordered mesh index compute pipeline unavailable; using baseline");
+        }
+        pipeline
+    } else { None };
     let (dummy_srv, dummy_srv_va) = create_dummy_srv(&h.device)?;
     let dispatch_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?;
     let draw_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?;
@@ -1446,6 +1494,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         prep_compact_pso,
         compact_root,
         compact_pso,
+        ordered_index,
         dummy_srv,
         dummy_srv_va,
         dispatch_sig,
@@ -1694,6 +1743,8 @@ fn create_prep_compact_pipeline(
 
 fn create_compact_pipeline(
     device: &ID3D12Device,
+    source: &str,
+    constant_count: u32,
 ) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
     let params = [
         D3D12_ROOT_PARAMETER {
@@ -1702,7 +1753,7 @@ fn create_compact_pipeline(
                 Constants: D3D12_ROOT_CONSTANTS {
                     ShaderRegister: 0,
                     RegisterSpace: 0,
-                    Num32BitValues: 4,
+                    Num32BitValues: constant_count,
                 },
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
@@ -1756,8 +1807,8 @@ fn create_compact_pipeline(
     let mut compile_err = None;
     unsafe {
         D3DCompile(
-            COMPACT_SOURCE.as_ptr().cast(),
-            COMPACT_SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("mesh_emu_compact"),
             None,
             None,
@@ -2035,12 +2086,14 @@ mod tests {
             assert_eq!(batch_enabled_for(value), value != Some("0"));
             assert_eq!(compact_enabled_for(value), value == Some("1"));
             assert_eq!(root_delta_enabled_for(value), value == Some("1"));
-            for amd in [false, true] {
-                for wine in [false, true] {
-                    for clear in [false, true] {
-                        for guard in [false, true] {
-                            assert_eq!(fast_enabled_for(value, amd, wine, clear, guard), value == Some("1") && !amd && !wine && !clear && !guard);
-                        }
+            for wine in [false, true] {
+                for clear in [false, true] {
+                    assert_eq!(fast_enabled_for(value, wine, clear), value == Some("1") && !wine && !clear);
+                }
+                for batch in [false, true] {
+                    for compact in [false, true] {
+                        assert_eq!(indexed_unpack_enabled_for(value, batch, compact, wine),
+                            value == Some("1") && (batch || compact) && !wine);
                     }
                 }
             }
@@ -2116,6 +2169,7 @@ mod tests {
             prim_outputs: vec![],
         };
         let indexed = std::env::var_os("LARP_MESH_EMU_INDEXED").is_some_and(|v| v == "1");
+        let guard = indexed && larp_shader::emit::mesh_position_guard_enabled();
         let unpack_vs = if indexed {
             larp_shader::emit::unpack_vertex_shader_indexed(&emu, None).expect("indexed unpack_vs")
         } else {
@@ -2239,6 +2293,12 @@ mod tests {
             if indexed {
                 group[1] = 64 | (1 << 10) | (2 << 20);
                 group[2] = group[0] | (1 << 9) | (1 << 19) | (1 << 29);
+                if guard {
+                    group[3] = 3 | (1 << 10) | (2 << 20);
+                    group[4] = 4 | (1 << 10) | (2 << 20);
+                    group[64 + 3 * 4] = f32::NAN.to_bits();
+                    group[64 + 4 * 4 + 3] = f32::INFINITY.to_bits();
+                }
             }
             for (i, pos) in [[-0.5f32, -0.5, 0.5, 1.0], [0.5, -0.5, 0.5, 1.0], [0.0, 0.5, 0.5, 1.0]].iter().enumerate() {
                 for (j, value) in pos.iter().enumerate() {
@@ -2308,11 +2368,16 @@ mod tests {
                 }
                 transition(&list, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                 uav_barrier_all(&list);
-                let c = [emu.max_primitives, group_bytes, ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32, if indexed { emu.max_vertices } else { 0 }];
+                let (stride, offset) = if guard { emu.position_guard_layout().unwrap() } else { (0, 0) };
+                let c = [emu.max_primitives, group_bytes, ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32, if indexed { emu.max_vertices } else { 0 }, stride, offset];
                 unsafe {
-                    list.SetComputeRootSignature(&bufs.compact_root);
-                    list.SetPipelineState(&bufs.compact_pso);
-                    list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                    let (root, pso) = if indexed {
+                        let (root, pso) = bufs.ordered_index.as_ref().expect("ordered index pipeline");
+                        (root, pso)
+                    } else { (&bufs.compact_root, &bufs.compact_pso) };
+                    list.SetComputeRootSignature(root);
+                    list.SetPipelineState(pso);
+                    list.SetComputeRoot32BitConstants(0, if indexed { 6 } else { 4 }, c.as_ptr().cast(), 0);
                     list.SetComputeRootShaderResourceView(1, slot.output_va);
                     list.SetComputeRootUnorderedAccessView(2, slot.compact_va);
                     if direct {

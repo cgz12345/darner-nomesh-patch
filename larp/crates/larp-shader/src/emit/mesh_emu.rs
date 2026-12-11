@@ -92,6 +92,12 @@ impl MeshEmu {
         self.prim_offset_bytes() + self.max_primitives * self.prim_stride_bytes()
     }
 
+    pub fn position_guard_layout(&self) -> Option<(u32, u32)> {
+        let pos = self.vertex_outputs.iter().find(|o| o.kind == 3 && o.cols == 4 && o.comp == 9)?;
+        (pos.dword_offset.checked_add(4)? <= self.vertex_dwords)
+            .then(|| (self.vertex_stride_bytes(), self.vertex_offset_bytes() + pos.dword_offset * 4))
+    }
+
     pub fn fast_group_bytes(&self) -> u32 {
         compact_mesh_group_bytes(self.max_primitives, self.prim_dwords)
     }
@@ -194,8 +200,8 @@ fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: boo
     }
 
     let plan = build_output_plan(emu, ps_dxil)?;
-    if indexed && (mesh_position_guard_enabled() || !indexed_unpack_plan(&plan)) {
-        return Err(ShaderError::Unsupported { offset: 0, what: "indexed unpack requires vertex-only raster outputs without position guard" });
+    if indexed && (!indexed_unpack_plan(&plan) || (mesh_position_guard_enabled() && emu.position_guard_layout().is_none())) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "indexed unpack requires vertex-only raster outputs and a valid position layout" });
     }
 
     let mut s = Shader::new(false);
@@ -928,10 +934,12 @@ mod tests {
             let out = UnpackOutput { sig: plan[0].sig.clone(), src };
             assert!(!indexed_unpack_plan(&[out]));
         }
-        if !mesh_position_guard_enabled() {
-            let dxil = unpack_vertex_shader_indexed(&emu, None).unwrap();
-            assert!(Container::parse(&dxil).is_ok());
-        }
+        let dxil = unpack_vertex_shader_indexed(&emu, None).unwrap();
+        assert!(Container::parse(&dxil).is_ok());
+        assert_eq!(emu.position_guard_layout(), Some((16, 64 * 4)));
+        let mut malformed = emu.clone();
+        malformed.vertex_outputs[0].dword_offset = 1;
+        assert_eq!(malformed.position_guard_layout(), None);
     }
 
     #[test]

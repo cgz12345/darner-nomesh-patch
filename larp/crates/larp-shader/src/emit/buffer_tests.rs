@@ -1112,26 +1112,21 @@ mod gpu {
         }
 
         #[test]
-        fn wave32_non_nvidia_keeps_host_float_disabled_while_nvidia_enables_it() {
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, false), 0);
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111, true), 0b111);
-            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101, true), 0b101);
-
+        fn host_float_explicit_bitmask_is_vendor_independent() {
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b111), 0b111);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b101), 0b101);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1000), 0);
             let max_body = [vop2(0x10, 0, 2, vgpr(1))];
-            let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(true));
-            let base_w32 = with_float_bits(0, || build_valu_cs(&max_body).dxil);
-            let non_nv_w32 = with_float_bits(
-                crate::emit::lower::resolve_host_float_bits(0b111, false),
-                || build_valu_cs(&max_body).dxil,
-            );
-            let nv_w32 = with_float_bits(
-                crate::emit::lower::resolve_host_float_bits(0b111, true),
-                || build_valu_cs(&max_body).dxil,
-            );
-            crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);
-
-            assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
-            assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
+            for wave32 in [true, false] {
+                let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+                let base = with_float_bits(0, || build_valu_cs(&max_body).dxil);
+                let enabled = with_float_bits(
+                    crate::emit::lower::resolve_host_float_bits(0b111),
+                    || build_valu_cs(&max_body).dxil,
+                );
+                crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);
+                assert_ne!(base, enabled, "explicit host float mode must emit optimized DXIL");
+            }
         }
     }
 

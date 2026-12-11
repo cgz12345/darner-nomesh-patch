@@ -18,7 +18,8 @@ fn main() {
     let mut args = std::env::args_os().skip(1);
     let ps = std::fs::read(args.next().expect("pixel shader path")).expect("read pixel shader");
     let out = args.next().expect("output vertex shader path");
-    if args.next().is_some_and(|arg| arg == "--amd") {
+    let mode = args.next();
+    if mode.as_deref().is_some_and(|arg| arg == "--amd") {
         larp_shader::emit::set_host_amd(true);
     }
     let emu = MeshEmu {
@@ -37,5 +38,8 @@ fn main() {
     };
     assert_eq!(emu.group_bytes(), 112);
     let dxil = unpack_vertex_shader(&emu, Some(&ps)).expect("production vertex shader");
-    std::fs::write(out, dxil).expect("write vertex shader");
+    let code = if mode.as_deref().is_some_and(|arg| arg == "--guard-gs") {
+        larp_shader::emit::mesh_position_guard_gs(&dxil, Some(&ps)).expect("production guarded geometry shader")
+    } else { dxil };
+    std::fs::write(out, code).expect("write shader");
 }

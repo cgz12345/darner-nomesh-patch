@@ -2389,12 +2389,12 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
-pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+pub(crate) fn resolve_host_float_bits(raw_bits: u32) -> u32 {
+    raw_bits & 0b111
 }
 
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
+/// bit 2: med3 clamp). Opt-in via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
 /// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
@@ -2414,7 +2414,7 @@ pub fn host_float_bits() -> u32 {
             }
         }).unwrap_or(0)
     });
-    resolve_host_float_bits(bits, host_nvidia())
+    resolve_host_float_bits(bits)
 }
 
 #[cfg(test)]
@@ -2476,8 +2476,7 @@ thread_local! {
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
-/// user-data rows (`super::shader::USER_ZERO` says why), and `LARP_HOST_FLOAT` acts only
-/// there ([`host_float_bits`]).
+/// user-data rows (`super::shader::USER_ZERO` says why), ([`host_float_bits`] is an independent explicit opt-in).
 pub fn set_host_nvidia(nvidia: bool) {
     HOST_NVIDIA.store(nvidia, std::sync::atomic::Ordering::Relaxed);
 }
@@ -7183,11 +7182,15 @@ impl<'a> Lower<'a> {
             // indexed: the vertex itself; no primitive or corner (the plan has no output that
             // needs them), and culled primitives are degenerate in the index buffer
             let mv = self.s.m.i32(max_vertices);
-            let local_group = self.s.m.bin(e, Bin::UDiv, vid, mv);
-            let v = self.s.m.bin(e, Bin::URem, vid, mv);
+            let culled = self.s.m.cmp(e, pred::EQ, vid, k0);
+            let one = self.s.m.i32(1);
+            let safe_vid = self.s.m.select(e, culled, one, vid);
+            let adjusted = self.s.m.bin(e, Bin::Sub, safe_vid, one);
+            let local_group = self.s.m.bin(e, Bin::UDiv, adjusted, mv);
+            let v = self.s.m.bin(e, Bin::URem, adjusted, mv);
             self.flat = Some(v);
             let group_base = self.s.m.bin(e, Bin::Mul, local_group, gb);
-            (local_group, k0, k0, self.s.m.bool(false), group_base)
+            (local_group, k0, k0, culled, group_base)
         } else {
             let k3 = self.s.m.i32(3);
             let tri = self.s.m.bin(e, Bin::UDiv, vid, k3);
@@ -7336,7 +7339,11 @@ impl<'a> Lower<'a> {
         let local_group = self.mesh_emu_vals().local_group;
         let mv = self.mesh_emu.as_ref().expect("mesh emu").max_vertices;
         let mv = self.s.m.i32(mv);
-        self.s.m.bin(self.cur, Bin::Mul, local_group, mv)
+        let first = self.s.m.bin(self.cur, Bin::Mul, local_group, mv);
+        if MESH_VS_INDEXED.get() {
+            let one = self.s.m.i32(1);
+            self.s.m.bin(self.cur, Bin::Add, first, one)
+        } else { first }
     }
 
     /// The mesh vertex mode's index buffer (`u1` in `MESH_EMU_SPACE`): the triangle of primitive
@@ -7399,7 +7406,7 @@ impl<'a> Lower<'a> {
             );
         }
         if MESH_INDEX_ONLY.get() {
-            let first = self.mesh_ib_first_vertex();
+            let first = if MESH_VS_INDEXED.get() { self.s.m.i32(0) } else { self.mesh_ib_first_vertex() };
             self.mesh_ib_store(flat, [first; 3]);
         }
         self.end_guarded(at, &[]);
@@ -15925,10 +15932,11 @@ impl<'a> Lower<'a> {
         if MESH_INDEX_ONLY.get() {
             let first = self.mesh_ib_first_vertex();
             let c = self.cur;
-            let mut tri = [first; 3];
+            let sentinel = if MESH_VS_INDEXED.get() { self.s.m.i32(0) } else { first };
+            let mut tri = [sentinel; 3];
             for (t, i) in tri.iter_mut().zip(corners) {
                 let v = self.s.m.bin(c, Bin::Add, first, i);
-                *t = self.s.m.select(c, culled, first, v);
+                *t = self.s.m.select(c, culled, sentinel, v);
             }
             self.mesh_ib_store(flat, tri);
         }

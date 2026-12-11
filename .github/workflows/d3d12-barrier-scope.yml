@@ -70,6 +70,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo run --locked -p larp-shader --example render_fixture -- ../pixel.dxil ../unpack_vs_amd.dxil --amd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo run --locked -p larp-shader --example render_fixture -- ../pixel.dxil ../mesh_guard.dxil --guard-gs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Pop-Location
           & $dxc.FullName -dumpbin unpack_vs.dxil | Out-File -Encoding utf8 unpack_vs.ll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -140,6 +142,8 @@ jobs:
           & .\render_compare.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\render_compare.exe --amd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\render_compare.exe --guard-gs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & .\render_compare.exe --scene
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -244,6 +248,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:LARP_MESH_EMU_INDEXED = '1'
           $env:LARP_MESH_EMU_GUARD_POS = '0'
+          cargo test --locked -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_MESH_EMU_GUARD_POS = '1'
           cargo test --locked -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item Env:LARP_MESH_EMU_INDEXED

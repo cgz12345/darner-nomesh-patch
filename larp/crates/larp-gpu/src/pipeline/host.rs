@@ -596,6 +596,7 @@ pub(crate) struct EmulatedMeshPipeline {
     pub(crate) gfx_srv_param: u32,
     pub(crate) fast: Option<FastMeshPipeline>,
     pub(crate) indexed_pso: Option<ID3D12PipelineState>,
+    pub(crate) indexed_guard: Option<(u32, u32)>,
 }
 
 pub(crate) struct HostPipeline {
@@ -1079,8 +1080,10 @@ impl HostPipeline {
                 }
             };
             crate::host::name(&gfx_pso, || format!("mesh-emu-gfx {shaders:?}"));
+            let guard_positions = larp_shader::emit::mesh_position_guard_enabled();
+            let indexed_guard = if guard_positions { emu_meta.position_guard_layout() } else { None };
             let indexed_pso = (|| -> Option<ID3D12PipelineState> {
-                if !crate::mesh_emu::indexed_unpack_enabled(host) || quad_stage.is_some() {
+                if !crate::mesh_emu::indexed_unpack_enabled() || quad_stage.is_some() || (guard_positions && indexed_guard.is_none()) {
                     return None;
                 }
                 let mut vs = larp_shader::emit::unpack_vertex_shader_indexed(&emu_meta, ps_dxil).ok()?;
@@ -1101,7 +1104,7 @@ impl HostPipeline {
                 Some(pso)
             })();
             let fast = (|| -> Option<FastMeshPipeline> {
-                if !crate::mesh_emu::fast_enabled(host)
+                if !crate::mesh_emu::fast_enabled()
                     || ms_translated.replaced || ms_translated.stores
                     || ms_translated.stores_by_address || ms_translated.stores_images
                     || !ms_translated.host.root_uavs.is_empty()
@@ -1141,6 +1144,11 @@ impl HostPipeline {
                     }
                 };
                 validator.validate(&mut vs.dxil).ok()?;
+                let guard_gs = if guard_positions {
+                    let mut gs = emit::mesh_position_guard_gs(&vs.dxil, ps_dxil).ok()?;
+                    validator.validate(&mut gs).ok()?;
+                    Some(gs)
+                } else { None };
                 let descriptor = |kind, register, visibility| D3D12_ROOT_PARAMETER1 {
                     ParameterType: kind,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1199,6 +1207,10 @@ impl HostPipeline {
                         BytecodeLength: vs.dxil.len(),
                     },
                     PS: ps_code,
+                    GS: guard_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: gs.as_ptr().cast(),
+                        BytecodeLength: gs.len(),
+                    }),
                     BlendState: host_blend(&g.blend, &g.targets),
                     SampleMask: sample_mask,
                     RasterizerState: g.rasterizer,
@@ -1211,11 +1223,11 @@ impl HostPipeline {
                     SampleDesc: g.samples,
                     ..Default::default()
                 };
-                let name = super::blobs::name("mesh-fast-gfx", &gfx_blob, &[&vs.dxil, ps_dxil.unwrap_or(&[])], &state);
+                let name = super::blobs::name("mesh-fast-gfx", &gfx_blob, &[&vs.dxil, ps_dxil.unwrap_or(&[]), guard_gs.as_deref().unwrap_or(&[])], &state);
                 let gfx_pso = super::blobs::pipeline(&name, "mesh-fast-gfx", |cached| unsafe {
                     host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
                 }).ok()?;
-                tracing::info!(shader = %ms_shader.hash, indexed, indices_only, "mesh fast pipeline accepted");
+                tracing::info!(shader = %ms_shader.hash, indexed, indices_only, guarded = guard_positions, "mesh fast pipeline accepted");
                 Some(FastMeshPipeline {
                     cs_pso, cs_root, cs_ib_param, gfx_pso, gfx_root,
                     gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed,
@@ -1248,6 +1260,7 @@ impl HostPipeline {
                     gfx_srv_param,
                     fast,
                     indexed_pso,
+                    indexed_guard,
                 }),
             });
         }
