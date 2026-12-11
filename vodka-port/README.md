@@ -34,6 +34,11 @@ No new generated title shader replacements, runtimes, game files or game caches 
 - The Windows-target GPU Rust crate and its test code now type-check (135 initial errors to zero). This is a Rust-only cross-check: the native C++ shim compilation was bypassed locally, and no Windows GPU test was executed. The committed build script remains intact.
 - Remaining legacy features and conflict ledger still need semantic review and real-game validation; this is not a release.
 
+## Fifth integration checkpoint
+
+- The GPU crate and test source also type-check with diagnostics enabled on the Windows target. Adapted the readback diagnostic regression to Vodka's shared submission-tail lifecycle and fixed a diagnostic-only borrow conflict.
+- Windows CI now fetches the hash-checked FidelityFX source prerequisites before the application check, and separately checks GPU diagnostic tests. Full local workspace check could not start because the offline Cargo cache lacks dependencies and crates.io is not reachable. Await native Windows CI results; no graphics hardware test ran.
+
 ## Work remaining
 
 - Complete semantic integration of Mesh emulation into Vodka's translated graphics/compute recording, preserving thin-list replay, ordered submission, coalesced sends and native close parking.

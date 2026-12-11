@@ -11,7 +11,7 @@ VODKA = "8c65543e1b02bdb7c3c84e28a6f285f5685c7121"
 REPO = Path(__file__).resolve().parents[1]
 EXCLUDED = {".gitattributes", "Cargo.toml", "README.md"}
 DEFERRED = ("docs/", "locales/", "shaders/replace/")
-MANUAL = ("vodka-port/adapt-source.patch", "vodka-port/shader-source.patch", "vodka-port/gpu-source.patch")
+MANUAL = ("vodka-port/adapt-source.patch", "vodka-port/shader-source.patch", "vodka-port/gpu-source.patch", "vodka-port/diagnostics-source.patch")
 
 def run(args, cwd=None, check=True, **kw):
     return subprocess.run(args, cwd=cwd, check=check, **kw)

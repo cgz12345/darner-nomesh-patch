@@ -65,12 +65,23 @@ jobs:
         run: |
           cargo check --locked -p larp-shader 2>&1 | Tee-Object -FilePath ../migration-shader-check.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch hash-checked FSR3 SDK sources
+        working-directory: vodka-integration
+        shell: pwsh
+        run: ./tools/fetch-ffx.ps1
       - name: Check migrated GPU and frontend (diagnostic only)
         if: always()
         working-directory: vodka-integration
         shell: pwsh
         run: |
           cargo check --locked -p larp 2>&1 | Tee-Object -FilePath ../migration-gpu-check.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check diagnostic GPU test code
+        if: always()
+        working-directory: vodka-integration
+        shell: pwsh
+        run: |
+          cargo check --locked -p larp-gpu --features diagnostics --tests 2>&1 | Tee-Object -FilePath ../migration-diagnostics-check.log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v4
         if: always()
