@@ -9,6 +9,7 @@ on:
       - v063-legacy-barriers
       - vodka-perf
       - v070-release-prep
+      - v070-low-fps
   workflow_dispatch:
 permissions:
   contents: read
@@ -229,6 +230,10 @@ jobs:
           cargo test --locked -p larp-gpu --lib host::runtime_wave_override_respects_hardware_lanes
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib host::inflight_list_limit_respects_bounds
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'fgcadence::'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'dlssfg::pacing_tests'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'dlssfg::frame_generation_'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

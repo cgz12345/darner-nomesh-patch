@@ -829,6 +829,7 @@ struct State {
     /// Render, motion-vector and output sizes of the last usable present.
     previous_sizes: Option<[[u32; 2]; 3]>,
     last_present: Option<std::time::Instant>,
+    cadence: crate::fgcadence::Cadence,
     epoch: u64,
 }
 
@@ -889,13 +890,15 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let state = state.get_or_insert_with(State::default);
     let now = std::time::Instant::now();
-    let cadence = state.last_present.replace(now).is_none_or(|last| crate::dlssfg::frame_generation_cadence_ok(now.duration_since(last)));
     let epoch = crate::dlss::temporal_epoch();
     if state.epoch != epoch {
         state.epoch = epoch;
         state.previous_sizes = None;
+        state.last_present = None;
+        state.cadence = crate::fgcadence::Cadence::default();
         crate::dlssfg::forget_streamline_history();
     }
+    let cadence = state.last_present.replace(now).is_none_or(|last| state.cadence.observe(now.duration_since(last)).is_some());
     let inputs = crate::dlssfg::for_streamline(wanted != 0 && frame != 0 && cadence);
     let previous_sizes = state.previous_sizes.take();
     if frame == 0 {
@@ -1144,6 +1147,7 @@ pub(crate) fn resizing() {
         s.generated = 0;
         s.previous_sizes = None;
         s.last_present = None;
+        s.cadence = crate::fgcadence::Cadence::default();
         crate::dlssfg::forget_streamline_history();
         FG_PER.store(1, Relaxed);
         QUIET.store(0, Relaxed);

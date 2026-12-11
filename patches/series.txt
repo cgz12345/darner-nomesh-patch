@@ -40,3 +40,4 @@ larp-nomesh-v063-ci-fg-followup.patch
 larp-nomesh-vodka-perf-stage2.patch
 larp-nomesh-v063-wave-sidecars.patch
 larp-nomesh-vodka-perf-stage3.patch
+larp-nomesh-low-fps-cadence.patch

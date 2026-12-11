@@ -60,6 +60,7 @@ pub mod ffx;
 pub mod fsr;
 mod fgcar;
 mod fsrfg;
+mod fgcadence;
 mod mvfg;
 pub mod capture;
 pub mod console;
