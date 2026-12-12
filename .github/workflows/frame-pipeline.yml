@@ -1,0 +1,143 @@
+name: Whole-frame lighting fixture
+on:
+  push:
+    branches: [v071-view-light]
+    paths:
+      - 'tests/d3d12-repro/frame_*'
+      - 'tests/d3d12-repro/render_compare.cpp'
+      - 'tools/frame-pipeline-report.py'
+      - 'larp/crates/larp-gpu/src/ambient.rs'
+      - '.github/workflows/frame-pipeline.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  frame-pipeline:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: 7ee26524a3f9e7cbcf254dc9af7e9bec6d2c4f16
+          path: baseline-v070
+      - name: Prepare exact release and candidate shader sources
+        shell: pwsh
+        run: |
+          python -m pip install numpy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import pathlib,re; p=pathlib.Path; a='larp/crates/larp-gpu/src/ambient.rs'; [(p(out).write_text(re.search(r'const SOURCE: &str = r#\x22(.*?)\x22#;',p(src).read_text(encoding='utf-8'),re.S)[1],encoding='utf-8')) for src,out in [('baseline-v070/'+a,'baseline.hlsl'),(a,'candidate.hlsl')]]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/test-frame-pipeline-report.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --assert-reproduction
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build D3D12 fixture
+        shell: pwsh
+        run: |
+          nuget install Microsoft.Direct3D.D3D12 -Version 1.620.2 -OutputDirectory packages -NonInteractive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $sdk = Resolve-Path packages/Microsoft.Direct3D.D3D12.1.620.2/build/native
+          New-Item -ItemType Directory -Force D3D12 | Out-Null
+          Copy-Item "$sdk/bin/x64/D3D12Core.dll", "$sdk/bin/x64/d3d12SDKLayers.dll" D3D12/
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC unavailable' }
+          $command = 'call "{0}\Common7\Tools\VsDevCmd.bat" -arch=x64 && cl /nologo /O2 /std:c++17 /EHsc /W4 /I"{1}\include" tests\d3d12-repro\render_compare.cpp /Fe:frame_pipeline.exe /link d3d12.lib dxgi.lib d3dcompiler.lib' -f $vs,$sdk
+          cmd /d /c $command
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Reproduce release and compare candidate
+        shell: pwsh
+        run: |
+          & .\frame_pipeline.exe --frame baseline.hlsl baseline 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & .\frame_pipeline.exe --frame candidate.hlsl candidate 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline baseline.csv --candidate candidate.csv --assert-reproduction --output frame-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_FIXTURE_WORLD = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl world 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline candidate.csv --candidate world.csv --require-improvement --output world-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_FIXTURE_CUT = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl cut 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import csv; rows=list(csv.DictReader(open('cut.csv'))); assert all(abs(float(r['actual_red']))<.01 for r in rows[17:23]),'stale reflection after frame discontinuity'"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:LARP_FIXTURE_CUT
+          Remove-Item Env:LARP_FIXTURE_WORLD
+          $env:LARP_FIXTURE_COHERENT = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl coherent 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline candidate.csv --candidate coherent.csv --output coherent-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_FIXTURE_WORLD = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl combined 256 144 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline baseline.csv --candidate combined.csv --require-improvement --output combined-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_FIXTURE_COMPLEX = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl complex80 640 360 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_FIXTURE_FAST_RESOLVE = '1'
+          & .\frame_pipeline.exe --frame candidate.hlsl fast80 640 360 warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tools/frame-pipeline-report.py --baseline complex80.csv --candidate fast80.csv --width 640 --height 360 --preserve-quality --output fast80-report.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($grid in @(64,48)) {
+            $env:LARP_FIXTURE_PROBES = "$grid"
+            & .\frame_pipeline.exe --frame candidate.hlsl "fast$grid" 640 360 warp
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python tools/frame-pipeline-report.py --baseline complex80.csv --candidate "fast$grid.csv" --width 640 --height 360 --preserve-quality --output "fast$grid-report.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          foreach ($taps in @(8,6)) {
+            $env:LARP_FIXTURE_AO_TAPS = "$taps"
+            & .\frame_pipeline.exe --frame candidate.hlsl "ao$taps" 640 360 warp
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python tools/frame-pipeline-report.py --baseline complex80.csv --candidate "ao$taps.csv" --width 640 --height 360 --preserve-quality --output "ao$taps-report.json"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          Get-Content ao8-report.json,ao6-report.json,frame-report.json,coherent-report.json,world-report.json,combined-report.json,fast80-report.json,fast64-report.json,fast48-report.json >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: whole-frame-lighting-fixture
+          path: |
+            baseline.csv
+            candidate.csv
+            frame-report.json
+            coherent.csv
+            coherent-report.json
+            cut.csv
+            world.csv
+            world-report.json
+            combined.csv
+            combined-report.json
+            complex80.csv
+            fast80.csv
+            fast64.csv
+            fast48.csv
+            fast80-report.json
+            fast64-report.json
+            fast48-report.json
+            ao8.csv
+            ao6.csv
+            ao8-report.json
+            ao6-report.json
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: whole-frame-v100-test-kit
+          path: |
+            frame_pipeline.exe
+            baseline.hlsl
+            candidate.hlsl
+            D3D12/*.dll
+            tests/d3d12-repro/frame_scene.hlsl
+            tools/frame-pipeline-report.py
+            tools/run-frame-pipeline.py
+            tools/temporal-light-report.py
+            docs/frame-pipeline-benchmark.md
+          if-no-files-found: error

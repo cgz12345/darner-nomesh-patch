@@ -530,6 +530,8 @@
         "share.import_failed": "Non importato: {0}",
         "share.imported": "Importato: {0} applicate, {1} saltate, {2} ignorate.",
         "share.restart": "Alcune richiedono un riavvio.",
+        "status.xess_answers": "XeSS answers.",
+        "status.xess_version_answers": "XeSS {0} answers.",
         "status.ditto_answers": "DittoSR risponde.",
         "status.ditto_version_answers": "{0} risponde.",
         "status.dlss_answers": "DLSS risponde.",

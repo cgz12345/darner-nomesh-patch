@@ -1,7 +1,7 @@
 name: Build RDNA1 test package
 on:
   push:
-    branches: [test, fsr-fg-fixes, v061-stability-followup, v063-legacy-barriers, vodka-perf, v070-release-prep, v070-low-fps]
+    branches: [test, fsr-fg-fixes, v061-stability-followup, v063-legacy-barriers, vodka-perf, v070-release-prep, v070-low-fps, v071-view-light, v071-crash-fixes]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,14 +10,14 @@ concurrency:
   cancel-in-progress: true
 jobs:
   build:
-    if: github.ref == 'refs/heads/test' || github.ref == 'refs/heads/fsr-fg-fixes' || github.ref == 'refs/heads/v061-stability-followup' || github.ref == 'refs/heads/v063-legacy-barriers' || github.ref == 'refs/heads/vodka-perf' || github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps'
+    if: github.ref == 'refs/heads/test' || github.ref == 'refs/heads/fsr-fg-fixes' || github.ref == 'refs/heads/v061-stability-followup' || github.ref == 'refs/heads/v063-legacy-barriers' || github.ref == 'refs/heads/vodka-perf' || github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps' || github.ref == 'refs/heads/v071-view-light' || github.ref == 'refs/heads/v071-crash-fixes'
     runs-on: windows-2025
     timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
       LARP_COMMIT: ${{ github.sha }}
       RELEASE_CANDIDATE: ${{ (github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps') && 'v0.7.0' || '' }}
-      BUILD_PROFILE: ${{ (github.ref == 'refs/heads/vodka-perf' || github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps') && 'vodka-perf' || 'release' }}
+      BUILD_PROFILE: ${{ (github.ref == 'refs/heads/vodka-perf' || github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps' || github.ref == 'refs/heads/v071-view-light') && 'vodka-perf' || 'release' }}
     steps:
       - uses: actions/checkout@v4
       - name: Fetch pinned FidelityFX shader sources
@@ -49,6 +49,16 @@ jobs:
         run: |
           python tools/package-dittosr.py --destination dist/package/dittosr
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch and provision pinned XeSS SR and FG runtime
+        shell: pwsh
+        run: |
+          python tools/package-xess.py --destination dist/package/xess
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Fetch and provision pinned DLSS SR and FG models
+        shell: pwsh
+        run: |
+          python tools/package-dlss.py --destination dist/package/dlss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test the bundled DittoSR SR and FG contexts on WARP
         shell: pwsh
         run: |
@@ -74,13 +84,18 @@ jobs:
           Copy-Item examples/Play-LARP-NoMesh.cmd, examples/Launch-LARP-NoMesh.ps1, README.md, apply.ps1, larp/LICENSE $stage
           Copy-Item patches, docs $stage -Recurse
           New-Item -ItemType Directory -Path "$stage/tools" -Force | Out-Null
-          Copy-Item tools/nomesh-bench.py, tools/test-nomesh-bench.py, tools/test-nomesh-mvfg.py, tools/bench-nomesh-diff.py "$stage/tools"
+          Copy-Item tools/nomesh-bench.py, tools/test-nomesh-bench.py, tools/test-nomesh-mvfg.py, tools/bench-nomesh-diff.py, tools/temporal-light-report.py, tools/frame-pipeline-report.py, tools/run-frame-pipeline.py "$stage/tools"
           $env:LARP_COMMIT | Set-Content -Encoding ascii "$stage/BUILD-COMMIT.txt"
-          $required = @('larp.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','D3D12/d3d12SDKLayers.dll','fidelityfx/amd_fidelityfx_loader_dx12.dll','fidelityfx/amd_fidelityfx_upscaler_dx12.dll','fidelityfx/amd_fidelityfx_framegeneration_dx12.dll','fidelityfx/amd-fidelityfx-license.md','shader-replace/no-ray','shader-replace/heap-2097152','dittosr/amd_fidelityfx_dx12.dll','dittosr/dittosr.ini','dittosr/LICENSE','dittosr/THIRD-PARTY-NOTICES.md','dittosr/SOURCE.json','dittosr/licenses/LICENSE-snapdragon-gsr.txt','dittosr/licenses/LICENSE-cortao.txt','dittosr/licenses/ffx_api/LICENSE.txt','dittosr/licenses/optiscaler/LICENSE.txt','patches/series.txt','patches/larp-nomesh-legacy-barriers.patch','patches/larp-nomesh-release-0.6.1-guards.patch','BUILD-COMMIT.txt','tools/nomesh-bench.py')
+          $required = @('larp.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','D3D12/d3d12SDKLayers.dll','fidelityfx/amd_fidelityfx_loader_dx12.dll','fidelityfx/amd_fidelityfx_upscaler_dx12.dll','fidelityfx/amd_fidelityfx_framegeneration_dx12.dll','fidelityfx/amd-fidelityfx-license.md','shader-replace/no-ray','shader-replace/heap-2097152','dittosr/amd_fidelityfx_dx12.dll','dittosr/dittosr.ini','dittosr/LICENSE','dittosr/THIRD-PARTY-NOTICES.md','dittosr/SOURCE.json','xess/libxess.dll','xess/libxess_fg.dll','xess/libxell.dll','xess/LICENSE.txt','xess/third-party-programs.txt','xess/SOURCE.json','dlss/nvngx_dlss.dll','dlss/nvngx_dlssg.dll','dlss/LICENSE.txt','dlss/streamline-license.txt','dlss/streamline-third-party-licenses.md','dlss/nvngx_dlss.license.txt','dlss/SOURCE.json','dittosr/licenses/LICENSE-snapdragon-gsr.txt','dittosr/licenses/LICENSE-cortao.txt','dittosr/licenses/ffx_api/LICENSE.txt','dittosr/licenses/optiscaler/LICENSE.txt','patches/series.txt','patches/larp-nomesh-legacy-barriers.patch','patches/larp-nomesh-release-0.6.1-guards.patch','BUILD-COMMIT.txt','tools/nomesh-bench.py')
           foreach ($path in $required) {
             if (-not (Test-Path "$stage/$path")) { throw "Missing package item: $path" }
           }
           $zipName = 'larp-nomesh-test-win64.zip'
+          if ($env:GITHUB_REF -eq 'refs/heads/v071-crash-fixes') {
+            $zipName = 'larp-nomesh-v0.7.1-test-win64.zip'
+            '0.7.1-larp-test' | Set-Content -Encoding ascii "$stage/VERSION.txt"
+            $required += 'VERSION.txt'
+          }
           if ($env:RELEASE_CANDIDATE) {
             $zipName = "larp-nomesh-$($env:RELEASE_CANDIDATE)-win64.zip"
             Copy-Item tools/vodka-profile.py "$stage/tools"
@@ -115,7 +130,7 @@ jobs:
           Write-Host "Verified $($sourceFiles.Count) package files; SHA256 $sha"
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ (github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps') && 'larp-nomesh-v0.7.0-candidate' || github.ref == 'refs/heads/vodka-perf' && 'larp-nomesh-vodka-perf-win64' || 'larp-nomesh-test-win64' }}
+          name: ${{ (github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps') && 'larp-nomesh-v0.7.0-candidate' || github.ref == 'refs/heads/v071-view-light' && 'larp-nomesh-view-light-test-win64' || github.ref == 'refs/heads/vodka-perf' && 'larp-nomesh-vodka-perf-win64' || github.ref == 'refs/heads/v071-crash-fixes' && 'larp-nomesh-v0.7.1-test-win64' || 'larp-nomesh-test-win64' }}
           path: |
             dist/larp-nomesh-*.zip
             dist/SHA256SUMS.txt

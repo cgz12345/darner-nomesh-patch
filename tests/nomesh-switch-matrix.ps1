@@ -10,7 +10,7 @@ $matrix = @{
     LARP_MESH_EMULATION = '0'
     LARP_NO_BARYCENTRICS = '0'
     LARP_ALLOW_NO_RT = '0'
-    LARP_DSP_REVERB = '1'
+    LARP_DSP_REVERB = '0'
     LARP_SKIP_SHADOW_MESH = 'keep=3'
     LARP_PROMPTS = 'playstation'
     LARP_RESOLUTION = '1280x720'
@@ -70,7 +70,7 @@ exit 0
     if ($LASTEXITCODE -ne 0) { throw "Default launch failed: $LASTEXITCODE" }
     Assert-Flags (Get-Content $capture -Raw | ConvertFrom-Json) @{
         LARP_MESH_EMULATION=$null; LARP_NO_BARYCENTRICS=$null; LARP_ALLOW_NO_RT='1';
-        LARP_DSP_REVERB='0'; LARP_SKIP_SHADOW_MESH='0'; LARP_PROMPTS='auto';
+        LARP_DSP_REVERB='1'; LARP_SKIP_SHADOW_MESH='0'; LARP_PROMPTS='auto';
         LARP_SHADER_REPLACE=(Join-Path $work 'shader-replace'); LARP_FSR_PATH=(Join-Path $work 'fidelityfx')
     }
     foreach ($name in $matrix.Keys) { Set-Flag $name $matrix[$name] }

@@ -529,6 +529,8 @@
         "share.import_failed": "Nie zaimportowano: {0}",
         "share.imported": "Zaimportowano: zastosowano {0}, pominięto {1}, zignorowano {2}.",
         "share.restart": "Niektóre wymagają ponownego uruchomienia gry.",
+        "status.xess_answers": "XeSS answers.",
+        "status.xess_version_answers": "XeSS {0} answers.",
         "status.ditto_answers": "DittoSR aktywny.",
         "status.ditto_version_answers": "{0} aktywny.",
         "status.dlss_answers": "DLSS aktywny.",

@@ -1,0 +1,9 @@
+# 0.7.1 XeSS SR integration
+
+Source adapter: Vodka's XeSS implementation, introduced by b199bad002c315a5f22b49f92a6954bc0768a084 and reviewed at 8c65543e1b02bdb7c3c84e28a6f285f5685c7121. The existing NoMesh FidelityFX dispatch, settings, list ownership and temporal history are retained; the original DittoSR identifier remains 3, and XeSS SR is 4.
+
+The Intel XeSS 3.0.2 D3D12 ABI is checked against the SDK headers. Quality selection queries the runtime's supported input ranges, chooses the closest valid optimal resolution, and never executes outside the selected range. Invalid dispatch dimensions and resources are rejected; SDK creation/initialization failure disables XeSS for the run. Context and exact host resource references remain held until GPU list retirement. History resets use the existing NoMesh gap, resolution and reset-epoch policies.
+
+Use F10 → Upscaler → XeSS or set `upscaler=xess` in settings.ini / `LARP_UPSCALER=xess`. No prior backend defaults change. The pinned test package includes the original Intel SR DLL, license, third-party notices and source hashes without committing binary files to the repository. Native XeSS FG is intentionally not ported here: Vodka's proxy swapchain integration is a separate lifecycle incompatible with a mechanical cherry-pick into the 0.7.1 backpressure changes. Existing frame generators can consume XeSS SR's successful dispatch inputs, subject to their own hardware support.
+
+Validation: actual Intel SDK archive and individual embedded file hashes; local package installation and integrity/overwrite tests; production policy tests; Windows-target GPU Rust typecheck with real DXC-generated shaders (native D3D12MA C++ compilation omitted locally because the Linux executor lacks MSVC and Windows headers). The Windows build workflow remains unmodified with respect to native compilation. Physical GPU output, driver support, frame pacing, and long-run stability need Windows hardware testing.

@@ -1,0 +1,230 @@
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+index f9c3737..e682f4f 100644
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -454,7 +454,10 @@ RWStructuredBuffer<float4> points : register(u2);
+ 
+ uint2 ready_grid() {
+     float2 g = points[POINTS_READY].yz;
+-    return all(g == float2(TX, TY)) ? uint2(TX, TY) : uint2(PX, PY);
++    if (all(g == float2(TX, TY))) return uint2(TX, TY);
++    if (all(g == float2(64, 36))) return uint2(64, 36);
++    if (all(g == float2(48, 27))) return uint2(48, 27);
++    return uint2(PX, PY);
+ }
+ 
+ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+@@ -540,7 +543,11 @@ bool history_valid() {
+ }
+ 
+ uint2 probe_grid() {
+-    return no_ray != 0 || hybrid != 0 ? uint2(TX, TY) : uint2(PX, PY);
++    if (hybrid != 0) return uint2(TX, TY);
++#ifdef PERF_PROBES
++    if (no_ray != 0) return uint2(PERF_PROBES, PERF_PROBES * 9 / 16);
++#endif
++    return no_ray != 0 ? uint2(TX, TY) : uint2(PX, PY);
+ }
+ 
+ float3 stable_miss(float4 room, float4 recent, float share) {
+@@ -590,6 +597,7 @@ float3 blend_trace(float3 found, float4 traced, float scale) {
+ #define WORLD_STATE (WORLD_POS + CELLS)
+ #define WORLD_ANCHORS (WORLD_STATE + 3)
+ #define WORLD_RESULT (WORLD_ANCHORS + 8)
++#define PROBE_DEPTH (WORLD_RESULT + TX * TY)
+ 
+ float3 to_world(float3 p) {
+     return camera_at.xyz + camera_right.xyz*p.x + camera_up.xyz*p.y + camera_forward.xyz*p.z;
+@@ -1087,6 +1095,9 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+     light *= inv_whole;
+     toward *= inv_whole;
+     uint at0 = (at.y * grid.x + at.x) * 3;
++#ifdef PROBE_Z_CACHE
++    cells[PROBE_DEPTH + at0/3] = float4(p.z,0,0,0);
++#endif
+     points[at0] = float4(red * inv_whole - light.r * toward, light.r);
+     points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
+     points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
+@@ -1235,14 +1246,25 @@ static const float2 AO_OFFSETS[12] = {
+     float2(0.2929848062, 0.9340734643)
+ };
+ float3 unpack(uint v) {
+-    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
++#ifdef FAST_RESOLVE
++    float scale = asfloat((103u + (v >> 27)) << 23);
++#else
++    float scale = exp2(float(v >> 27) - 24.0);
++#endif
++    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * scale;
+ }
+ uint pack(float3 c) {
+     c = clamp(c, 0.0, 65408.0);
+     float top = max(c.r, max(c.g, c.b));
++#ifdef FAST_RESOLVE
++    uint e = uint(clamp(int((asuint(top) >> 23) & 255u) - 111, 0, 31));
++    float scale = asfloat((151u - e) << 23);
++    if (top * scale >= 511.5) { e = min(e + 1, 31u); scale = asfloat((151u - e) << 23); }
++#else
+     int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
+     float scale = exp2(float(24 - e));
+     if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
++#endif
+     uint3 m = min(uint3(c * scale + 0.5), 511u);
+     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+ }
+@@ -1275,7 +1297,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
+             float3 v = seen(p + int2(round(o)), size) - c;
+             float vv = dot(v, v);
+             float over = dot(v, n) - 0.004 * c.z - 0.005;
++            #ifdef FAST_RESOLVE
++            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
++#else
+             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
++#endif
+         }
+         open = max(saturate(1.0 - strength * 2.0 * sum / N), 0.55);
+     }
+@@ -1300,7 +1326,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
+     float sum = 0;
+     for (int k = 0; k < 4; k++) {
+         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
++        #ifdef PROBE_Z_CACHE
++        float z = cells[PROBE_DEPTH + q.y * grid.x + q.x].x;
++#else
+         float z = seen(int2((float2(q) + 0.5) * size / float2(grid)), size).z;
++#endif
+         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+         uint at0 = (q.y * grid.x + q.x) * 3;
+@@ -1398,7 +1428,7 @@ const LEAST: usize = 13;
+ 
+ /// Bytes of the cells' buffer and of the points'.
+ const CELLS: u64 = 64 * 36;
+-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 4 + 2 * (CELLS / 4) + 2 * CELLS + 1 + 12 + 2 * CELLS + 3 + 8 + 80 * 45) * 16;
++const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 4 + 2 * (CELLS / 4) + 2 * CELLS + 1 + 12 + 2 * CELLS + 3 + 8 + 80 * 45 + 160 * 90) * 16;
+ // Includes the readiness element at POINTS_READY in the shaders.
+ const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
+ 
+@@ -1437,6 +1467,12 @@ struct HybridPass {
+     trace: ID3D12PipelineState,
+ }
+ 
++struct PerfPass {
++    gather: ID3D12PipelineState,
++    raise: ID3D12PipelineState,
++    probes: u32,
++}
++
+ struct WorldPass {
+     keep: ID3D12PipelineState,
+     place: ID3D12PipelineState,
+@@ -1457,6 +1493,7 @@ struct Pass {
+     place: ID3D12PipelineState,
+     gather: ID3D12PipelineState,
+     compact: Option<ID3D12PipelineState>,
++    perf: Option<PerfPass>,
+     hybrid: Option<HybridPass>,
+     world: Option<WorldPass>,
+     raise: ID3D12PipelineState,
+@@ -1503,6 +1540,24 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
+     } else {
+         (pipeline("PLACE", s!("place"))?, pipeline("GATHER", s!("gather"))?, None)
+     };
++    let probes = match std::env::var("LARP_AMBIENT_PROBE_GRID").as_deref() {
++        Ok("48") => 48,
++        Ok("64") => 64,
++        _ => 80,
++    };
++    let fast_resolve = std::env::var_os("LARP_AMBIENT_FAST_RESOLVE").is_some_and(|v| v == "1");
++    let perf = if (fast_resolve || probes != 80) && !crate::rt::on() {
++        (|| -> windows::core::Result<PerfPass> {
++            let mut gather_define = format!("GATHER\n#define PERF_PROBES {probes}");
++            if compact.is_some() { gather_define.push_str("\n#define COHERENT_GATHER"); }
++            if fast_resolve { gather_define.push_str("\n#define PROBE_Z_CACHE"); }
++            Ok(PerfPass {
++                gather: pipeline(&gather_define, s!("gather"))?,
++                raise: pipeline(if fast_resolve { "RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE" } else { "RAISE" }, s!("raise"))?,
++                probes,
++            })
++        })().inspect_err(|e| tracing::warn!(error=%e, "optimized probe pipelines not available; keeping original grid")).ok()
++    } else { None };
+     let world = if world_cache_asked() && !crate::rt::on() {
+         (|| -> windows::core::Result<WorldPass> {
+             Ok(WorldPass {
+@@ -1539,6 +1594,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
+         place,
+         gather,
+         compact,
++        perf,
+         hybrid,
+         world,
+         raise,
+@@ -2056,6 +2112,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+         }
+     }
+     if role == Role::Miss && pass.reflect.is_none() { return false; }
++    let perf = pass.perf.as_ref().filter(|_| words[38] != 0 && words[14] == 0 && role == Role::Resolve && constant == 0.0);
++    if let Some(fast) = perf {
++        static PERF_SAID: std::sync::Once = std::sync::Once::new();
++        PERF_SAID.call_once(|| tracing::info!(probes=fast.probes, "optimized diffuse probe resolution enabled"));
++    }
+     crate::cardzones::own(list, match role {
+         Role::Resolve => "layer: ambient diffuse",
+         Role::Radiance => "layer: ambient radiance",
+@@ -2100,12 +2161,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+                     run(pass.world.as_ref().map_or(&pass.place, |w| &w.place), 8, 9, 1);
+                     if let Some(w) = &pass.world { run(&w.update, 1, 1, 1); }
+                     if let Some(compact) = &pass.compact { run(compact, 1, 1, 1); }
+-                    if words[38] != 0 { run(&pass.gather, 5, 6, 1); } else { run(&pass.gather, 10, 12, 1); }
++                    if let Some(fast) = perf {
++                        run(&fast.gather, fast.probes.div_ceil(16), (fast.probes * 9 / 16).div_ceil(8), 1);
++                    } else if words[38] != 0 { run(&pass.gather, 5, 6, 1); } else { run(&pass.gather, 10, 12, 1); }
+                     if let Some(h) = hybrid.filter(|_| words[17] != 0) {
+                         run(&h.trace, 10, 6, 1);
+                     }
+                 }
+-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
++                run(perf.map_or(&pass.raise, |p| &p.raise), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                 if let Some(h) = hybrid {
+                     if words[17] != 0 {
+                         run(&h.snapshot, 40, 23, 1);
+@@ -2143,6 +2206,8 @@ mod tests {
+             ("PLACE\n#define COHERENT_GATHER", s!("place")),
+             ("GATHER\n#define COHERENT_GATHER", s!("gather")),
+             ("COMPACT_CELLS", s!("compact_cells")),
++            ("GATHER\n#define COHERENT_GATHER\n#define PROBE_Z_CACHE\n#define PERF_PROBES 48", s!("gather")),
++            ("RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE", s!("raise")),
+             ("KEEP\n#define WORLD_CACHE", s!("keep")),
+             ("PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER", s!("place")),
+             ("WORLD_UPDATE", s!("world_update")),
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index b16eb07..4c21ab4 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -48,7 +48,7 @@ const RECORD: usize = 32;
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 25] = [
++const RUNTIME_ONLY: [&str; 27] = [
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+     "LARP_KEEP_DRAWN_PIPELINES",
+@@ -74,6 +74,8 @@ const RUNTIME_ONLY: [&str; 25] = [
+     "LARP_MESH_ROOT_DELTA",
+     "LARP_AMBIENT_COHERENT_GATHER",
+     "LARP_AMBIENT_WORLD_CACHE",
++    "LARP_AMBIENT_PROBE_GRID",
++    "LARP_AMBIENT_FAST_RESOLVE",
+ ];
+ /// Nor do those with these prefixes.
+ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+@@ -660,7 +662,7 @@ mod tests {
+     fn changing_tracy_settings_reuses_the_warm_manifest() {
+         let base = parts();
+         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1"), ("LARP_AMBIENT_COHERENT_GATHER", "1"), ("LARP_AMBIENT_WORLD_CACHE", "1")] {
++        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1"), ("LARP_AMBIENT_COHERENT_GATHER", "1"), ("LARP_AMBIENT_WORLD_CACHE", "1"), ("LARP_AMBIENT_PROBE_GRID", "48"), ("LARP_AMBIENT_FAST_RESOLVE", "1")] {
+             let mut recording = base.clone();
+             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+             let entries = decode(&bytes, &recording.identity())

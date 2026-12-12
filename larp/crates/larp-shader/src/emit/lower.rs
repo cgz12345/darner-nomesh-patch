@@ -512,10 +512,51 @@ thread_local! {
     static MESH_VS: std::cell::RefCell<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>> = const { std::cell::RefCell::new(None) };
     static MESH_INDEX_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_VS_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MESH_FUSED_INDEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MESH_DEPTH_PACK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MESH_OUTPUT_MASK: std::cell::RefCell<Option<super::mesh_emu::MeshOutputMask>> = const { std::cell::RefCell::new(None) };
 }
 pub(super) fn mesh_fast_translation() -> bool {
-    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some())
+    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some()) || MESH_OUTPUT_MASK.with(|v| v.borrow().is_some()) || MESH_DEPTH_PACK.get() || MESH_FUSED_INDEX.get()
 }
+pub(super) fn with_mesh_output_mask<R>(mask: super::mesh_emu::MeshOutputMask, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<super::mesh_emu::MeshOutputMask>);
+    impl Drop for Reset {
+        fn drop(&mut self) { MESH_OUTPUT_MASK.replace(self.0.take()); }
+    }
+    let _reset = Reset(MESH_OUTPUT_MASK.replace(Some(mask)));
+    f()
+}
+
+pub(super) fn with_mesh_fused_index<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) { MESH_FUSED_INDEX.set(self.0); }
+    }
+    let _reset = Reset(MESH_FUSED_INDEX.replace(true));
+    with_mesh_vertex_indexed(f)
+}
+
+pub(super) fn with_mesh_depth_pack<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) { MESH_DEPTH_PACK.set(self.0); }
+    }
+    let _reset = Reset(MESH_DEPTH_PACK.replace(true));
+    f()
+}
+
+pub(super) fn depth_packed_offsets(sigs: &[SigElement], primitive: bool) -> (Vec<u32>, u32) {
+    let mut next = 0;
+    let offsets = sigs.iter().map(|s| {
+        if primitive || s.kind != 3 { return u32::MAX; }
+        let offset = next;
+        next += u32::from(s.cols);
+        offset
+    }).collect();
+    (offsets, next)
+}
+
 pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
     let _reset = MeshScopeReset(Some(MESH_VS_INDEXED.replace(true)), None, None);
     f()
@@ -1402,9 +1443,18 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                         && v.sdwa.is_none()
                         && !name.starts_with("v_mbcnt")
                         && !name.starts_with("v_cmpx")
+                        && !name.starts_with("v_div_fmas")
                         && !name.contains("lane") =>
                 {
-                    v.src.clone()
+                    let reads_dst = matches!(
+                        name,
+                        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
+                    ) || name.starts_with("v_dot");
+                    let mut ops = v.src.clone();
+                    if reads_dst && let Some(dst) = v.dst {
+                        ops.push(dst);
+                    }
+                    ops
                 }
                 _ => continue,
             };
@@ -1412,18 +1462,26 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
                 continue; // lanes outside EXEC keep another value
             }
             let alike = ops.iter().all(|op| match *op {
-                Operand::Vector { reg, .. } => {
-                    // every dword of the operand the instruction reads from that register on
-                    let read: Vec<Value> =
-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
-                }
-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
-                Operand::Scalar { code, .. } if code != NULL => {
-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
-                }
-                _ => true,
-            });
+                    Operand::Vector { reg, .. } => {
+                        // every dword of the operand the instruction reads from that register on
+                        let read: Vec<Value> = inst
+                            .reads
+                            .iter()
+                            .filter(|r| matches!(r.0, Reg::V(x) if x >= reg))
+                            .map(|r| r.1)
+                            .collect();
+                        !read.is_empty() && read.iter().all(|x| same.contains(x))
+                    }
+                    // a scalar is one value; a lane mask is not, unless a compare of such values made it
+                    Operand::Scalar { code, dwords } if code != NULL => {
+                        (code..code.saturating_add(dwords)).all(|c| {
+                            inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+                        })
+                    }
+                    // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
+                    Operand::Const(251..=254) | Operand::Attr { .. } => false,
+                    _ => true,
+                });
             if alike {
                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
             }
@@ -3353,8 +3411,8 @@ impl<'a> Lower<'a> {
                 s.inputs.clear();
                 s.outputs.clear();
                 s.prims.clear();
-                let (vertex_offsets, vertex_dwords) = pack_offsets(&x.outputs);
-                let (prim_offsets, prim_dwords) = pack_offsets(&x.prims);
+                let (vertex_offsets, vertex_dwords) = if MESH_DEPTH_PACK.get() { depth_packed_offsets(&x.outputs, false) } else { pack_offsets(&x.outputs) };
+                let (prim_offsets, prim_dwords) = if MESH_DEPTH_PACK.get() { depth_packed_offsets(&x.prims, true) } else { pack_offsets(&x.prims) };
                 mesh_emu = Some(MeshEmuState {
                     threads,
                     max_vertices: ms.max_vertices,
@@ -4359,6 +4417,7 @@ impl<'a> Lower<'a> {
             let to_outputs = |sigs: Vec<SigElement>, offsets: Vec<u32>| {
                 sigs.into_iter()
                     .zip(offsets)
+                    .filter(|&(_, offset)| offset != u32::MAX)
                     .map(|(s, dword_offset)| super::MeshOutput {
                         name: s.name,
                         index: s.index,
@@ -7427,7 +7486,7 @@ impl<'a> Lower<'a> {
                 &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
             );
         }
-        if MESH_INDEX_ONLY.get() {
+        if MESH_INDEX_ONLY.get() || MESH_FUSED_INDEX.get() {
             let first = if MESH_VS_INDEXED.get() { self.s.m.i32(0) } else { self.mesh_ib_first_vertex() };
             self.mesh_ib_store(flat, [first; 3]);
         }
@@ -11446,11 +11505,14 @@ impl<'a> Lower<'a> {
             }
         }
         if let Some((rows, banks)) = masks {
-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
+            // Row (16 lanes, 0..3 across the 64-lane console wave) and bank
+            // (4 lanes of a row) write masks. Must use `console_lane()` so
+            // lanes 32..63 on wave32 test row_mask bits 2..3 instead of 0..1.
+            let clane = self.console_lane();
             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
+            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
             let ri = self.s.m.bin(c, Bin::And, ri, three);
-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
+            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
             let bi = self.s.m.bin(c, Bin::And, bi, three);
             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
@@ -15949,7 +16011,7 @@ impl<'a> Lower<'a> {
                 &[uav, addr, undef, packed, undef, undef, undef, mask1, align4],
             );
         }
-        if MESH_INDEX_ONLY.get() {
+        if MESH_INDEX_ONLY.get() || MESH_FUSED_INDEX.get() {
             let first = self.mesh_ib_first_vertex();
             let c = self.cur;
             let sentinel = if MESH_VS_INDEXED.get() { self.s.m.i32(0) } else { first };
@@ -15976,7 +16038,6 @@ impl<'a> Lower<'a> {
         if (primitive && self.vs.is_some()) || (MESH_INDEX_ONLY.get() && (!primitive || MESH_VS_INDEXED.get())) { return Ok(()); }
         let mut items: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(stores.len());
         for &(id, col, value, half) in stores {
-            let x = self.i32_of(value)?;
             let slot = {
                 let m = self.mesh_emu.as_mut().expect("mesh emu");
                 let (sigs, offsets) = if primitive {
@@ -15985,10 +16046,16 @@ impl<'a> Lower<'a> {
                     (&mut m.vertex_sigs, &m.vertex_offsets)
                 };
                 sigs[id].usage |= 1 << col;
+                if offsets[id] == u32::MAX { continue; }
                 offsets[id] + u32::from(col)
             };
+            if !MESH_OUTPUT_MASK.with(|m| m.borrow().as_ref().is_none_or(|mask| mask.retains(primitive, slot))) {
+                continue;
+            }
+            let x = self.i32_of(value)?;
             items.push((slot, x, half));
         }
+        if items.is_empty() { return Ok(()); }
         items.sort_by_key(|&(slot, _, _)| slot);
         let mut deduped: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(items.len());
         for item in items {
@@ -17774,6 +17841,33 @@ mod int_image_load_tests {
         ]));
         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+    }
+
+    #[test]
+    fn lane_uniform_rejects_v_fmac_with_per_lane_accumulator() {
+        // v_fmac_f32 v0, s0, v1 (VOP2 opcode 0x2b): v0 is an implicit VGPR read
+        // (initial per-lane thread ID). Even if src0/src1 were uniform, v0 is
+        // per-lane so the output of v_fmac_f32 must NOT be marked wave-uniform.
+        // Here: v_mov_b32 v1, 1.0 (uniform); v_fmac_f32 v0, 1.0, v1; s_endpgm
+        // VOP1 v_mov_b32 v1, 1.0 (inline const 0xf2 = 242):
+        let mov_uniform = vop1(0x001, 1, 242);
+        // VOP2 v_fmac_f32 v0, 1.0 (242), v1:
+        let fmac = vop2(0x2b, 0, 1, 242);
+        let bytes: Vec<u8> = [mov_uniform, fmac, S_ENDPGM]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        let program = crate::ir::build(&bytes, true, 8).expect("ir");
+        let st = crate::structure::structure(&program).expect("structure");
+        let all = vec![true; program.blocks.len()];
+        let uniform = super::lane_uniform(&program, &st, &all);
+        let mov_val = program.blocks[0].insts[0].writes[0].1;
+        let fmac_val = program.blocks[0].insts[1].writes[0].1;
+        assert!(uniform.contains(&mov_val), "v_mov_b32 of constant should be uniform");
+        assert!(
+            !uniform.contains(&fmac_val),
+            "v_fmac_f32 reading per-lane accumulator v0 must not be marked uniform"
+        );
     }
 }
 

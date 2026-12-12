@@ -288,7 +288,7 @@ pub fn ask(count: u32) -> u32 {
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=5)) => n,
             _ => 0,
         },
         Relaxed,
@@ -297,7 +297,18 @@ pub fn ask_generator(which: Option<u32>) {
 
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
+pub(crate) fn asked_xess_multiplier() -> u32 {
+    if ASKED_GENERATOR.load(Relaxed) == 5 && asked() != 0 { (asked() + 1).min(4) } else { 0 }
+}
+
 pub fn status() -> String {
+    if crate::xefg::presents() {
+        return crate::xefg::status().map_or_else(crate::xefg::waiting_status,
+            |(version, count)| format!("XeSS FG {version}: {count}x"));
+    }
+    if asked_xess_multiplier() > 0 {
+        return crate::xefg::unavailable_status();
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -355,6 +366,7 @@ fn asked() -> u32 {
 /// The generator asked for, and the count asked for within what it offers.
 fn wanted() -> (Generator, u32) {
     let generator = chosen();
+    if ASKED_GENERATOR.load(Relaxed) == 5 || crate::xefg::presents() { return (generator, 0); }
     match offered_by(generator) {
         Ok(most) if can(generator) => (generator, asked().min(most)),
         _ => (generator, 0),
@@ -802,7 +814,7 @@ pub(crate) struct Dispatched {
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
 /// a list holds a share until the list has run.
-struct InputCopies {
+pub(crate) struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
@@ -921,7 +933,7 @@ fn valid_frame_inputs(sizes: [[u32; 2]; 2], shapes: [InputShape; 2], jitter: [f3
         !size.contains(&0) && u64::from(size[0]) <= shape.width && size[1] <= shape.height
             && shape.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
             && shape.array_or_depth == 1 && shape.samples == 1 && shape.mips != 0
-    }) && jitter.into_iter().chain(scale).all(f32::is_finite)
+    }) && jitter.into_iter().all(f32::is_finite) && scale.into_iter().all(|v| v.is_finite() && v != 0.0)
 }
 
 #[test]
@@ -946,6 +958,7 @@ fn frame_inputs_reject_out_of_bounds_and_nonfinite_values() {
     assert!(!valid_frame_inputs(sizes, [shape, InputShape { samples: 4, ..shape }], [0.0; 2], [1.0; 2]));
     assert!(!valid_frame_inputs(sizes, [shape; 2], [f32::NAN, 0.0], [1.0; 2]));
     assert!(!valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [1.0, f32::INFINITY]));
+    assert!(!valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [1.0, 0.0]));
 }
 
 
@@ -987,7 +1000,7 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         return Some(copies.clone());
     }
     slot.retain(|c| c.made_for == key || Arc::strong_count(c) > 1);
-    if slot.len() >= input_copy_limit(crate::slfg::live(), crate::slfg::buffers()) {
+    if slot.len() >= if crate::xefg::presents() { 12 } else { input_copy_limit(crate::slfg::live(), crate::slfg::buffers()) } {
         return None;
     }
     // As the title's, less what only its own use needs: a copy is written
@@ -1021,17 +1034,26 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::presents() {
         return;
     }
     let epoch = crate::dlss::temporal_epoch();
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         missing(title_list);
+        crate::xefg::capture_stage(2);
         return;
     };
+    crate::xefg::observe_upscaler(d.depth_inverted, d.vectors_jittered);
+    let vector_size = if d.vectors_at_output { d.upscale } else { d.render };
+    if !valid_frame_inputs([d.render, vector_size], [describe(depth).1, describe(vectors).1], d.jitter, d.vectors_scale) {
+        missing(title_list);
+        crate::xefg::capture_stage(3);
+        return;
+    }
     let Some(copies) = input_copies(depth, vectors) else {
         missing(title_list);
+        crate::xefg::capture_stage(4);
         return;
     };
     const COPY_SOURCE: u32 = 0x800;
@@ -1071,12 +1093,14 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
+    crate::xefg::capture_stage(5);
     record_inputs(title_list, Some(inputs));
 }
 
 pub(crate) fn missing(title_list: This) {
-    if generated_each() != 0 || (crate::slfg::live() && asked() != 0) {
+    if generated_each() != 0 || (crate::slfg::live() && asked() != 0) || crate::xefg::presents() {
         record_inputs(title_list, None);
+        crate::xefg::capture_stage(1);
     }
 }
 
@@ -1127,6 +1151,7 @@ pub(crate) fn submitted(lists: &[This]) {
             if let Some(new) = inputs.as_mut() {
                 new.reset |= submitted.as_ref().is_some_and(|earlier| earlier.epoch == new.epoch && earlier.reset);
             }
+            if inputs.is_some() { crate::xefg::capture_stage(6); }
             *submitted = inputs;
         }
     }
@@ -1140,6 +1165,50 @@ fn a_discarded_recording_has_no_inputs_when_its_list_is_reused() {
     assert_eq!(take_pending(&mut pending, 1), Some("discarded recording"));
     assert_eq!(take_pending(&mut pending, 1), None);
     assert_eq!(take_pending(&mut pending, 2), Some("another list"));
+}
+
+pub(crate) struct XefgInputs {
+    pub(crate) copies: Arc<InputCopies>,
+    pub(crate) depth_size: [u32; 2],
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) depth_extent: [u64; 2],
+    pub(crate) vectors_extent: [u64; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) vectors_jittered: bool,
+    pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+}
+
+pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
+static XEFG_LAST: Mutex<Option<(u64, InputSignature, View)>> = Mutex::new(None);
+
+pub(crate) fn skip_xefg() {
+    let _ = take_current_inputs();
+    *held(&XEFG_LAST) = None;
+}
+
+pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+    let mut last = held(&XEFG_LAST);
+    let Some(i) = take_current_inputs() else { *last = None; return None };
+    let Some(view) = i.camera.as_ref().and_then(|c| View::of(c, &i)) else { crate::xefg::capture_stage(7); *last = None; return None };
+    let sig = i.signature();
+    let reset = i.reset || last.as_ref().is_none_or(|(epoch, earlier, camera)| *epoch != i.epoch || *earlier != sig || view.discontinuity_from(camera));
+    *last = Some((i.epoch, sig, view));
+    Some(XefgInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        depth_extent: [i.copies.made_for[0].width, u64::from(i.copies.made_for[0].height)],
+        vectors_extent: [i.copies.made_for[1].width, u64::from(i.copies.made_for[1].height)],
+        depth_size: i.render, vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale, jitter: i.jitter, reset,
+        depth_inverted: i.depth_inverted, vectors_jittered: i.vectors_jittered,
+        camera: Some((single(&view.from_world), single(&view.to_clip))),
+        copies: i.copies,
+    })
 }
 
 fn take_current_inputs() -> Option<Inputs> {
@@ -1463,15 +1532,11 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
-fn completed_fence(value: u64) -> Option<u64> {
-    (value != u64::MAX).then_some(value)
-}
-
 #[test]
 fn frame_generation_fence_removal_is_not_completion() {
-    assert_eq!(completed_fence(0), Some(0));
-    assert_eq!(completed_fence(42), Some(42));
-    assert_eq!(completed_fence(u64::MAX), None);
+    assert_eq!(crate::fence::completed_fence(0), Some(0));
+    assert_eq!(crate::fence::completed_fence(42), Some(42));
+    assert_eq!(crate::fence::completed_fence(u64::MAX), None);
 }
 
 fn matching_hudless(picture: InputShape, hudless: InputShape) -> bool {
@@ -1487,7 +1552,42 @@ fn frame_generation_hudless_rejects_stale_shape() {
     assert!(!matching_hudless(original, InputShape { samples: 4, ..original }));
 }
 
+const FG_LIST_LIMIT: usize = 8;
+
+fn fg_wait_target(sent: impl Iterator<Item = u64>, finished: u64) -> Option<u64> {
+    let mut count = 0;
+    let mut oldest = u64::MAX;
+    for value in sent {
+        if value <= finished {
+            return None;
+        }
+        count += 1;
+        oldest = oldest.min(value);
+    }
+    (count >= FG_LIST_LIMIT).then_some(oldest)
+}
+
+#[test]
+fn frame_generation_backpressure_waits_only_at_capacity() {
+    assert_eq!(fg_wait_target(1..8, 0), None);
+    assert_eq!(fg_wait_target(1..9, 0), Some(1));
+    assert_eq!(fg_wait_target(1..9, 1), None);
+    assert_eq!(fg_wait_target([17, 23, 15, 16, 24, 20, 21, 18].into_iter(), 14), Some(15));
+}
+
 impl Presenting {
+    fn wait_value(&self, target: u64) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.completed() < target {
+            if Instant::now() >= until {
+                crate::host::fail(format_args!(
+                    "frame generation: timed out waiting for fence {target}; context and textures still in use"
+                ));
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
@@ -1520,7 +1620,7 @@ impl Presenting {
     /// of ours that has run lands its marks, in the order the lists ran.
     /// (A list landed already lands nothing.)
     fn completed(&self) -> u64 {
-        completed_fence(unsafe { self.fence.GetCompletedValue() }).unwrap_or_else(|| {
+        crate::fence::completed_fence(unsafe { self.fence.GetCompletedValue() }).unwrap_or_else(|| {
             crate::host::fail(format_args!("frame generation: fence reports device removal"));
         })
     }
@@ -1548,7 +1648,11 @@ impl Presenting {
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
         // SAFETY: our fence.
-        let finished = self.completed();
+        let mut finished = self.completed();
+        if let Some(target) = fg_wait_target(self.lists.iter().map(|l| l.sent), finished) {
+            self.wait_value(target);
+            finished = self.completed();
+        }
         release_finished(&mut self.retiring, finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
@@ -1674,15 +1778,17 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(shown);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, shown: Shown) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
-        PRESENTED.fetch_add(1, Relaxed);
+        let result = unsafe { self.swap_chain.Present(0, crate::host::present_flags()) };
+        crate::benchmark::present_result(matches!(shown, Shown::Generated(_)), result.0);
+        crate::host::presented(result);
+        if result.0 == 0 { PRESENTED.fetch_add(1, Relaxed); }
     }
 
     fn reset_cadence(&mut self) {
@@ -1727,17 +1833,7 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(10);
-        // SAFETY: our fence.
-        while self.completed() < self.sent {
-            if Instant::now() >= until {
-                crate::host::fail(format_args!(
-                    "frame generation: timed out waiting for fence {}; context and textures still in use",
-                    self.sent
-                ));
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        }
+        self.wait_value(self.sent);
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -2655,6 +2751,8 @@ pub(crate) fn present(
                             render: inputs.render,
                             vectors_size: inputs.vectors_size,
                             vectors_scale: inputs.vectors_scale,
+                            jitter: inputs.jitter,
+                            vectors_jittered: inputs.vectors_jittered,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,

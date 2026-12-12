@@ -79,6 +79,10 @@ You do **not** need Rust or Git to play. Just download the self-contained Window
    - For a source build or updated executable, copy the entire matching `target/shader-replace/` tree, including `no-ray/`, `heap-2097152/` and other sidecars.
    - Persistent `data\`, `cache\`, and `logs\` folders are created automatically beside `larp.exe`.
 
+### Intel XeSS SR (0.7.1 development branch)
+
+Select **Upscaler: XeSS** in F10, or set `upscaler=xess` in settings.ini / `LARP_UPSCALER=xess`. The pinned Intel XeSS 3.0.2 SR runtime is in `xess/`; custom installations may set `LARP_XESS_PATH`. The original upscaler IDs and default priority are unchanged. XeSS is optional and independent of the existing frame-generator selection. Requires compatible D3D12 hardware and driver; unsupported devices fall back without selecting XeSS. Native XeSS frame generation is not included in this SR integration.
+
 ### DittoSR (v0.6.1 and later full packages)
 
 The full package contains the dedicated `dittosr/` runtime, separate from AMD's `fidelityfx/` folder. Press F10 and choose **Upscaler: dittosr**; if desired choose **Frame generator: ditto** and **Frame generation: 2x**. Frame generation remains off by default. Restart if you changed `dittosr/dittosr.ini`. Do not replace the AMD runtime or put an `.orig.dll` in the DittoSR folder. The bundled configuration enables DittoSR's own frame generator and disables its competing hotkeys/overlay. If a custom runtime is used, set `LARP_DITTOSR_PATH` to its folder (containing the DLL and INI). For diagnostics, check `play.log` and `dittosr/dittosr.log`. GPU compatibility and image quality remain experimental.
@@ -130,6 +134,9 @@ The full package contains the dedicated `dittosr/` runtime, separate from AMD's 
 | Switch | Purpose |
 | --- | --- |
 | `LARP_MESH_EMU_INDEXED=1` | Experimental ordered shared-vertex hardware indexing (Windows AMD/NVIDIA, compatible batched shaders; preserves the AMD position guard). |
+| `LARP_MESH_EMU_INDEXED=2` | Experimental direct Mesh inline index export (native Windows, unguarded non-AMD pipelines); other draws retain the ordered or baseline path. |
+| `LARP_MESH_SCOPED_BARRIERS=1` | Experimental resource-scoped UAV synchronization for batched mesh preparation and index generation; keep disabled for normal play until hardware A/B validation. Logs scoped/global barrier batches and skipped preparation. |
+| `LARP_MESH_PRUNE_OUTPUTS=1` | Experimental PS-specific mesh compute output pruning, preserving system and corner attributes, full shadow coverage, original layout, root bindings and fallback PSO. |
 | `LARP_MESH_FAST=1` | Experimental index-only/recomputed-vertex path for validated compatible Windows AMD/NVIDIA shaders. AMD uses a guarded geometry stage. |
 | `LARP_HOST_FLOAT=1` | Experimental host DXIL float forms on either vendor, including FMax/FMin, legacy multiply, and constant-bound median. |
 | `LARP_MESH_ROOT_DELTA=1` | Optional per-root argument update optimization. |

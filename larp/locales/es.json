@@ -531,6 +531,8 @@
         "share.import_failed": "No se importó: {0}",
         "share.imported": "Importado: {0} aplicados, {1} omitidos, {2} ignorados.",
         "share.restart": "Algunos necesitan reiniciar.",
+        "status.xess_answers": "XeSS answers.",
+        "status.xess_version_answers": "XeSS {0} answers.",
         "status.ditto_answers": "DittoSR responde.",
         "status.ditto_version_answers": "{0} responde.",
         "status.dlss_answers": "DLSS responde.",

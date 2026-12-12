@@ -165,7 +165,7 @@ pub extern "system" fn CreateWindowExW(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height) = fit(parent, x, y, width, height, style, ex_style, !menu.is_null());
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExW(
@@ -191,7 +191,7 @@ pub extern "system" fn CreateWindowExA(
     instance: HINSTANCE,
     param: *const c_void,
 ) -> HWND {
-    let (x, y, width, height) = fit(parent, x, y, width, height);
+    let (x, y, width, height) = fit(parent, x, y, width, height, style, ex_style, !menu.is_null());
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
@@ -207,17 +207,32 @@ pub extern "system" fn CreateWindowExA(
 /// A top-level window larger than the work area is shrunk to fit, keeping
 /// its proportions, and centred; what it shows is scaled to it (the swap
 /// chain stretches).
-fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
+fn fit(
+    parent: HWND, x: i32, y: i32, width: i32, height: i32,
+    style: u32, ex_style: u32, has_menu: bool,
+) -> (i32, i32, i32, i32) {
     let mut area = RECT::default();
     // SAFETY: `area` receives the primary monitor's work area.
     let known =
         unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
-    let fitted = fit_into(&area, width, height);
-    if !parent.is_null() || known == 0 || fitted == (width, height) {
+    if !parent.is_null() || known == 0 || width <= 0 || height <= 0 || style & wm::WS_CHILD != 0 {
         return (x, y, width, height);
     }
-    tracing::debug!(width, height, to = ?fitted, "title window: fitted to the screen");
-    let (w, h) = fitted;
+    // The title supplies client dimensions. Counting borders as part of the
+    // image changes its aspect ratio and forces XeSS FG off the copy path.
+    let mut frame = RECT::default();
+    // SAFETY: frame is writable and describes an empty client rectangle.
+    if unsafe { wm::AdjustWindowRectEx(&mut frame, style, i32::from(has_menu), ex_style) } == 0 {
+        return (x, y, width, height);
+    }
+    let (dw, dh) = (frame.right - frame.left, frame.bottom - frame.top);
+    let client = RECT { right: area.right - dw, bottom: area.bottom - dh, ..area };
+    let (cw, ch) = fit_into(&client, width, height);
+    let (w, h) = (cw.saturating_add(dw), ch.saturating_add(dh));
+    if (cw, ch) == (width, height) {
+        return (x, y, w, h);
+    }
+    tracing::debug!(width, height, cw, ch, "title window: fitted to the screen");
     let left = area.left + (area.right - area.left - w) / 2;
     let top = area.top + (area.bottom - area.top - h) / 2;
     (left, top, w, h)

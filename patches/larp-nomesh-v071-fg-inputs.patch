@@ -1,0 +1,196 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 170fb5b..c6df32c 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -921,7 +921,7 @@ fn valid_frame_inputs(sizes: [[u32; 2]; 2], shapes: [InputShape; 2], jitter: [f3
+         !size.contains(&0) && u64::from(size[0]) <= shape.width && size[1] <= shape.height
+             && shape.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
+             && shape.array_or_depth == 1 && shape.samples == 1 && shape.mips != 0
+-    }) && jitter.into_iter().chain(scale).all(f32::is_finite)
++    }) && jitter.into_iter().all(f32::is_finite) && scale.into_iter().all(|v| v.is_finite() && v != 0.0)
+ }
+ 
+ #[test]
+@@ -946,6 +946,7 @@ fn frame_inputs_reject_out_of_bounds_and_nonfinite_values() {
+     assert!(!valid_frame_inputs(sizes, [shape, InputShape { samples: 4, ..shape }], [0.0; 2], [1.0; 2]));
+     assert!(!valid_frame_inputs(sizes, [shape; 2], [f32::NAN, 0.0], [1.0; 2]));
+     assert!(!valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [1.0, f32::INFINITY]));
++    assert!(!valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [1.0, 0.0]));
+ }
+ 
+ 
+@@ -1030,6 +1031,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+         missing(title_list);
+         return;
+     };
++    let vector_size = if d.vectors_at_output { d.upscale } else { d.render };
++    if !valid_frame_inputs([d.render, vector_size], [describe(depth).1, describe(vectors).1], d.jitter, d.vectors_scale) {
++        missing(title_list);
++        return;
++    }
+     let Some(copies) = input_copies(depth, vectors) else {
+         missing(title_list);
+         return;
+@@ -2682,6 +2688,8 @@ pub(crate) fn present(
+                             render: inputs.render,
+                             vectors_size: inputs.vectors_size,
+                             vectors_scale: inputs.vectors_scale,
++                            jitter: inputs.jitter,
++                            vectors_jittered: inputs.vectors_jittered,
+                             planes: inputs.planes,
+                             depth_inverted: inputs.depth_inverted,
+                             reset,
+diff --git a/crates/larp-gpu/src/mvfg.hlsl b/crates/larp-gpu/src/mvfg.hlsl
+index 4c237f2..e15a36a 100644
+--- a/crates/larp-gpu/src/mvfg.hlsl
++++ b/crates/larp-gpu/src/mvfg.hlsl
+@@ -26,6 +26,8 @@ cbuffer Constants : register(b0)
+     uint pad0;
+     uint2 vsz;
+     uint2 vszA;
++    float2 jitterCancel;
++    float2 jitterCancelA;
+ };
+ 
+ // flags
+@@ -52,7 +54,7 @@ RWTexture2D<float4> lvl[7] : register(u2);
+ RWTexture2D<float4> outImg : register(u9);
+ SamplerState linearClamp : register(s0);
+ 
+-float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
++float rz_of(float d) { return isfinite(d) ? saturate((flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d) : 0.0; }
+ float meters(float rz)
+ {
+     const float n = min(nearp, farp), f = max(nearp, farp);
+@@ -60,9 +62,10 @@ float meters(float rz)
+     const float finite = n * f / (n + max(rz, 0.0) * (f - n));
+     return rz <= 0.0 ? 1e5 : ((f > 1e6 || f <= n) ? far_inf : finite);
+ }
+-float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
++float2 mv_of(Texture2D<float4> tex, int2 q, float2 s, float2 cancel)
+ {
+-    const float2 m = tex.Load(int3(q, 0)).xy * s;
++    const float2 m = tex.Load(int3(q, 0)).xy * s - cancel;
++    if (!all(isfinite(m))) return float2(0.0, 0.0);
+     return (flags & F_MVFLIP) != 0u ? -m : m;
+ }
+ float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
+@@ -74,8 +77,8 @@ int2 motion_coord(int2 q, uint2 r, uint2 v)
+         return p;
+     return clamp(int2((float2(p) + 0.5) * float2(v) / float2(r)), int2(0, 0), int2(v) - 1);
+ }
+-float2 mB(int2 q) { return mv_of(mvB, motion_coord(q, rsz, vsz), vscale); }
+-float2 mA(int2 q) { return mv_of(mvA, motion_coord(q, rszA, vszA), vscaleA); }
++float2 mB(int2 q) { return mv_of(mvB, motion_coord(q, rsz, vsz), vscale, jitterCancel); }
++float2 mA(int2 q) { return mv_of(mvA, motion_coord(q, rszA, vszA), vscaleA, jitterCancelA); }
+ 
+ #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
+ [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
+diff --git a/crates/larp-gpu/src/mvfg.rs b/crates/larp-gpu/src/mvfg.rs
+index 053c396..8bf4a98 100644
+--- a/crates/larp-gpu/src/mvfg.rs
++++ b/crates/larp-gpu/src/mvfg.rs
+@@ -45,7 +45,7 @@ const SRVS: u32 = 6;
+ const TABLES: u32 = 96;
+ 
+ /// The constants' 32-bit values (`Constants` in the shader).
+-const CONSTANTS: u32 = 20;
++const CONSTANTS: u32 = 24;
+ 
+ /// The passes, by the shader's PASS number.
+ const CLEAR: usize = 0;
+@@ -106,6 +106,8 @@ struct Constants {
+     pad: u32,
+     vsz: [u32; 2],
+     vsz_a: [u32; 2],
++    jitter_cancel: [f32; 2],
++    jitter_cancel_a: [f32; 2],
+ }
+ const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
+ 
+@@ -124,6 +126,8 @@ pub(crate) struct Frame<'a> {
+     pub render: [u32; 2],
+     pub vectors_size: [u32; 2],
+     pub vectors_scale: [f32; 2],
++    pub jitter: [f32; 2],
++    pub vectors_jittered: bool,
+     /// The two plane distances, in the title's order.
+     pub planes: [f32; 2],
+     pub depth_inverted: bool,
+@@ -260,6 +264,9 @@ struct History {
+     vectors_size: [u32; 2],
+     depth_inverted: bool,
+     vectors_scale: [f32; 2],
++    jitter: [f32; 2],
++    jitter_cancel: [f32; 2],
++    vectors_jittered: bool,
+     valid: bool,
+ }
+ 
+@@ -349,6 +356,18 @@ fn render_motion_scale(scale: [f32; 2], render: [u32; 2], vectors: [u32; 2]) ->
+     })
+ }
+ 
++fn motion_jitter_cancel(previous: [f32; 2], current: [f32; 2], render: [u32; 2], vectors: [u32; 2], jittered: bool) -> [f32; 2] {
++    if !jittered { return [0.0; 2]; }
++    [0, 1].map(|i| (previous[i] - current[i]) * render[i] as f32 / vectors[i].max(1) as f32)
++}
++
++#[test]
++fn jitter_cancellation_uses_previous_minus_current_in_depth_pixels() {
++    assert_eq!(motion_jitter_cancel([0.25, -0.25], [-0.25, 0.25], [960, 540], [960, 540], true), [0.5, -0.5]);
++    assert_eq!(motion_jitter_cancel([0.25, -0.25], [-0.25, 0.25], [960, 540], [1920, 1080], true), [0.25, -0.25]);
++    assert_eq!(motion_jitter_cancel([0.25, -0.25], [-0.25, 0.25], [960, 540], [960, 540], false), [0.0; 2]);
++}
++
+ #[test]
+ fn motion_scale_is_in_depth_grid_pixels() {
+     assert_eq!(render_motion_scale([1920.0, -1080.0], [960, 540], [1920, 1080]), [960.0, -540.0]);
+@@ -406,6 +425,9 @@ impl Context {
+                 vectors_size: [0, 0],
+                 depth_inverted: false,
+                 vectors_scale: [0.0, 0.0],
++                jitter: [0.0; 2],
++                jitter_cancel: [0.0; 2],
++                vectors_jittered: false,
+                 valid: false,
+             }),
+             memory,
+@@ -456,7 +478,8 @@ impl Context {
+             return Err("no copies of the frame before".to_owned());
+         };
+         let show_b = !history.valid || f.reset || history.render != f.render
+-            || history.vectors_size != f.vectors_size || history.depth_inverted != f.depth_inverted;
++            || history.vectors_size != f.vectors_size || history.depth_inverted != f.depth_inverted
++            || history.vectors_jittered != f.vectors_jittered;
+         let mut flags = switches();
+         if f.depth_inverted {
+             flags |= F_DEPTH_INVERTED;
+@@ -471,6 +494,8 @@ impl Context {
+         let a_vectors_size = if show_b { f.vectors_size } else { history.vectors_size };
+         let b_scale = render_motion_scale(f.vectors_scale, f.render, f.vectors_size);
+         let a_scale = if show_b { b_scale } else { history.vectors_scale };
++        let jitter_cancel = motion_jitter_cancel(if show_b { f.jitter } else { history.jitter }, f.jitter, f.render, f.vectors_size, f.vectors_jittered);
++        let jitter_cancel_a = if show_b { jitter_cancel } else { history.jitter_cancel };
+         let base = Constants {
+             rsz: [f.render[0].max(1), f.render[1].max(1)],
+             rsz_a: [a_render[0].max(1), a_render[1].max(1)],
+@@ -485,6 +510,8 @@ impl Context {
+             pad: 0,
+             vsz: f.vectors_size,
+             vsz_a: a_vectors_size,
++            jitter_cancel,
++            jitter_cancel_a,
+         };
+ 
+         // The tables: one per generated frame, alike but for the output.
+@@ -609,6 +636,9 @@ impl Context {
+         history.vectors_size = f.vectors_size;
+         history.depth_inverted = f.depth_inverted;
+         history.vectors_scale = b_scale;
++        history.jitter = f.jitter;
++        history.jitter_cancel = jitter_cancel;
++        history.vectors_jittered = f.vectors_jittered;
+         history.valid = true;
+         Ok(())
+     }

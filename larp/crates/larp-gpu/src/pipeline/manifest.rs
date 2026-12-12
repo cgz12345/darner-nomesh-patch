@@ -7,7 +7,7 @@
 //! A blob's name is a hash of the host description, which follows from the
 //! title pipeline's key only for one build of everything between them: the
 //! executable (translator, root signatures, the host's description of the
-//! state), the translation's settings ([`translation_settings`]), the
+//! state), the translation's settings ([`crate::shader_cache::translation_settings`]), the
 //! shader replacements, the driver, the static samplers' places
 //! (`super::samplers`), the host's D3D12 runtime and the environment's
 //! switches. The file holds a hash of all of them ([`Parts`]); a file of
@@ -48,7 +48,7 @@ const RECORD: usize = 32;
 
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging and this switch itself.
-const RUNTIME_ONLY: [&str; 23] = [
+const RUNTIME_ONLY: [&str; 35] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -61,10 +61,15 @@ const RUNTIME_ONLY: [&str; 23] = [
     "LARP_WORKER_STACK_MB",
     "LARP_LOG",
     "LARP_CARD_TIMES",
+    "LARP_CARD_MESH_PIPELINES",
+    "LARP_MAX_INFLIGHT_LISTS",
+    "LARP_MESH_SCOPED_BARRIERS",
+    "LARP_DSP_REVERB",
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
     "LARP_BENCH_CSV",
+    "LARP_BENCH_CPU",
     "LARP_SESSION_WATCH",
     "LARP_STALL_S",
     "LARP_STACKS",
@@ -72,6 +77,13 @@ const RUNTIME_ONLY: [&str; 23] = [
     "LARP_TITLE_WATCHDOG",
     "LARP_FOCUS_MASK_CLEAR",
     "LARP_MESH_ROOT_DELTA",
+    "LARP_AMBIENT_COHERENT_GATHER",
+    "LARP_AMBIENT_WORLD_CACHE",
+    "LARP_AMBIENT_PROBE_GRID",
+    "LARP_AMBIENT_FAST_RESOLVE",
+    "LARP_AMBIENT_AO_TAPS",
+    "LARP_KEPT_BY_HEAP",
+    "LARP_MESH_INDIRECT_SPLIT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -372,7 +384,7 @@ struct Parts {
     /// The executable's hash: the translator, the host's description of a
     /// pipeline and every other compiled part.
     exe: [u8; 32],
-    /// The translation's settings ([`translation_settings`]); its sources
+    /// The translation's settings ([`crate::shader_cache::translation_settings`]); its sources
     /// are in [`Parts::exe`].
     translation: [u8; 32],
     diagnostics: bool,
@@ -434,7 +446,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
     let parts = Parts {
         dir: dir.as_os_str().as_encoded_bytes().to_vec(),
         exe,
-        translation: translation_settings(),
+        translation: crate::shader_cache::translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
@@ -445,78 +457,6 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         env: blob_env(std::env::vars_os()),
     };
     Some(parts.identity())
-}
-
-/// The settings a translation runs with, as the shader cache's identity
-/// takes them in: `build` in `crate::shader_cache` hashes the translator's
-/// sources (`larp_shader::sources`), its own source,
-/// the loop limit (`larp_shader::emit::loop_limit`), the view heap's null
-/// slot (`view_heap_limit`) and the end of the title's slots there
-/// (`view_title_limit`), whether the host runs waves of 32
-/// (`host_uses_wave32`), the host's float lowering mode
-/// (`host_float_bits`), whether the host is NVIDIA's (`host_nvidia`),
-/// every switch a translation reads
-/// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
-/// hashes the same settings, by the same accessors, the switches by name
-/// whatever their prefix, so none is left to [`blob_env`]; the sources, that
-/// file are in the executable's hash
-/// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
-/// An input added to `build` is to be added here.
-fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
-}
-
-/// [`translation_settings`], with the host's float bits given so a test can
-/// prove they change the identity.
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
-    // The view heap's limits follow from the host's regions, known once
-    // they are probed (as the shader cache's identity probes them).
-    crate::descriptor::host::probe_view_limit();
-    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[
-        u8::from(larp_shader::emit::host_uses_wave32()),
-        if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
-        u8::from(larp_shader::emit::no_barycentrics()),
-        u8::from(larp_shader::emit::barycentrics_emulated()),
-        u8::from(larp_shader::emit::heap_first_lane_enabled()),
-        u8::from(larp_shader::emit::coherent_views_enabled()),
-        u8::from(larp_shader::emit::bvh_fences_enabled()),
-        u8::from(larp_shader::emit::mesh_position_guard_enabled()),
-        u8::from(larp_shader::emit::sites::missed()),
-        u8::from(larp_shader::emit::loop_exit()),
-        u8::from(larp_shader::emit::join_edges()),
-    ]);
-    if let Some(value) = larp_shader::emit::no_live_quads_key() {
-        hash.update(b"LARP_NO_LIVE_QUADS=");
-        hash.update(value.as_bytes());
-        hash.update(&[0]);
-    }
-    // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
-    // under another mode must not be reused.
-    hash.update(&float_bits.to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-    hash.update(&[u8::from(larp_shader::emit::ps_keep_waterfall_enabled())]);
-    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-    hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
-    for name in larp_shader::SWITCHES {
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        match std::env::var_os(name) {
-            Some(value) => {
-                let value = value.as_encoded_bytes();
-                hash.update(&[1]);
-                hash.update(&(value.len() as u64).to_le_bytes());
-                hash.update(value);
-            }
-            None => {
-                hash.update(&[0]);
-            }
-        }
-    }
-    *hash.finalize().as_bytes()
 }
 
 fn exe_hash() -> io::Result<[u8; 32]> {
@@ -600,12 +540,13 @@ mod tests {
     }
 
     #[test]
-    fn a_host_float_mode_changes_the_translation_identity() {
+    fn host_float_and_wave_width_change_the_translation_identity() {
         // `shader_cache::build` hashes the same bits; a warm entry made under
         // one mode must not be reused under another.
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        assert_ne!(crate::shader_cache::translation_settings_for(0, false), crate::shader_cache::translation_settings_for(1, false));
+        assert_ne!(crate::shader_cache::translation_settings_for(1, false), crate::shader_cache::translation_settings_for(0b111, false));
+        assert_eq!(crate::shader_cache::translation_settings_for(0b101, false), crate::shader_cache::translation_settings_for(0b101, false));
+        assert_ne!(crate::shader_cache::translation_settings_for(0b101, false), crate::shader_cache::translation_settings_for(0b101, true));
     }
 
     #[test]
@@ -658,7 +599,7 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1")] {
+        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_BENCH_CPU", "1"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1"), ("LARP_AMBIENT_COHERENT_GATHER", "1"), ("LARP_AMBIENT_WORLD_CACHE", "1"), ("LARP_AMBIENT_PROBE_GRID", "48"), ("LARP_AMBIENT_FAST_RESOLVE", "1"), ("LARP_AMBIENT_AO_TAPS", "8"), ("LARP_CARD_MESH_PIPELINES", "1"), ("LARP_MAX_INFLIGHT_LISTS", "128"), ("LARP_MESH_SCOPED_BARRIERS", "1"), ("LARP_DSP_REVERB", "1")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())

@@ -13,10 +13,10 @@ class Visibility(unittest.TestCase):
     def test_gather_all_lanes_reach_group_barriers(self):
         root = Path(__file__).resolve().parents[2]
         source = (root / "larp/crates/larp-gpu/src/ambient.rs").read_text(encoding="utf-8")
-        gather = source.split("void gather(", 1)[1].split("#endif", 1)[0]
+        gather = source.split("void gather(", 1)[1].split("#ifdef AIR", 1)[0]
         before_last_barrier = gather.rsplit("GroupMemoryBarrierWithGroupSync();", 1)[0]
         self.assertNotIn("return", before_last_barrier)
-        self.assertIn("if (valid)", before_last_barrier)
+        self.assertIn("if (valid && tile<count)", before_last_barrier)
         self.assertIn("at.x < grid.x && at.y < grid.y", gather)
         self.assertEqual(gather.count("GroupMemoryBarrierWithGroupSync();"), 2)
 
@@ -38,6 +38,22 @@ class Visibility(unittest.TestCase):
         self.assertEqual(source.count("local_probe((float2(at.xy) + 0.5)"), 1)
         self.assertIn("stable_miss(cells[CELLS], cells[MEAN_META + 2], level)", source)
         self.assertIn("sky = min(cap_luma(sky, dot(found, LUMA)), found)", source)
+
+    def test_ao_rotation_preserves_sampling_disk(self):
+        import re
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "larp/crates/larp-gpu/src/ambient.rs").read_text()
+        block = source.split("static const float2 AO_OFFSETS[12] = {", 1)[1].split("};", 1)[0]
+        samples = np.array(re.findall(r"float2\(([-.0-9]+), ([-.0-9]+)\)", block), dtype=float)
+        self.assertEqual(samples.shape, (12, 2))
+        i = np.arange(12)
+        radius = np.sqrt((i + .5) / 12)
+        for noise in np.linspace(0, 1, 101):
+            a = i * 2.399963 + noise * 6.2831853
+            expected = np.stack([np.cos(a) * radius, np.sin(a) * radius], axis=1)
+            sin, cos = np.sin(noise * 6.2831853), np.cos(noise * 6.2831853)
+            rotated = samples @ np.array([[cos, sin], [-sin, cos]])
+            np.testing.assert_allclose(rotated, expected, atol=1e-9)
 
     def test_zero_strength_preserves_existing_gather(self):
         data = v.physics.primary("hidden", 0, (32, 18))
@@ -173,8 +189,9 @@ class Visibility(unittest.TestCase):
                      "#define HIST_DEPTH (SNAP_DEPTH + HX * HY)",
                      "#define TRACE (HIST_DEPTH + HX * HY)",
                      "#define MEAN_META (TRACE + TX * TY)",
-                     "2 * 320 * 180 + 80 * 45 + 3",
-                     "no_ray != 0 || hybrid != 0 ? uint2(TX, TY) : uint2(PX, PY)",
+                     "2 * 320 * 180 + 80 * 45 + 4",
+                     "if (hybrid != 0) return uint2(TX, TY);",
+                     "return no_ray != 0 ? uint2(TX, TY) : uint2(PX, PY);",
                      "found = blend_trace(found, traced, level * open)",
                      "float compatible = 1.0 - smoothstep(0.03, 0.10, relative_depth)",
                      "run(&pass.gather, 5, 6, 1)",

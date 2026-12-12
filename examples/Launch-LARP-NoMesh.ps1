@@ -33,6 +33,7 @@ param(
     [ValidateRange(-1, 60000)]
     [int]$PipelineWaitMs = -1,
     [switch]$DebugDred,
+    [switch]$ViewLightTest,
     [switch]$Reconfigure
 )
 
@@ -162,8 +163,8 @@ if (-not $resolvedGame) {
 $gameDir = Split-Path -Parent $resolvedGame
 
 # Ensure persistent home / save data / shader cache / logs directories beside larp.exe
-$dataDir  = Join-Path $larpDir 'data'
-$cacheDir = Join-Path $larpDir 'cache'
+$dataDir  = if ([string]::IsNullOrWhiteSpace($env:LARP_DATA_DIR)) { Join-Path $larpDir 'data' } else { $env:LARP_DATA_DIR }
+$cacheDir = if ([string]::IsNullOrWhiteSpace($env:LARP_CACHE_DIR)) { Join-Path $larpDir 'cache' } else { $env:LARP_CACHE_DIR }
 $logsDir  = Join-Path $larpDir 'logs'
 New-Item -ItemType Directory -Force -Path $dataDir, $cacheDir, $logsDir | Out-Null
 
@@ -188,9 +189,14 @@ if ($DisplayMode) { $env:LARP_DISPLAY_MODE = $DisplayMode }
 if ([string]::IsNullOrWhiteSpace($env:LARP_ALLOW_NO_RT)) { $env:LARP_ALLOW_NO_RT = '1' }
 $env:LARP_SKIP_SHADOW_MESH = $ShadowMode
 $env:LARP_PROMPTS = $Prompts
-if ([string]::IsNullOrWhiteSpace($env:LARP_DSP_REVERB)) { $env:LARP_DSP_REVERB = '0' }
+if ([string]::IsNullOrWhiteSpace($env:LARP_DSP_REVERB)) { $env:LARP_DSP_REVERB = '1' }
 
 if ($PipelineWaitMs -ge 0) { $env:LARP_PIPELINE_WAIT_MS = [string]$PipelineWaitMs }
+
+if ($ViewLightTest) {
+    $env:LARP_AMBIENT_WORLD_CACHE = '1'
+    $env:LARP_FRAME_GENERATION = 'off'
+}
 
 if ($DebugDred) {
     $env:LARP_D3D12_DRED = '1'
@@ -219,6 +225,7 @@ Write-Host "  Log     : $logFile"
 Write-Host "  DittoSR : $(if ($env:LARP_DITTOSR_PATH) { $env:LARP_DITTOSR_PATH } else { 'runtime not found' })"
 Write-Host "  Shadows : $ShadowMode | Console: $Console | StreamBudget: $(if ($StreamBudget -gt 0) { "$StreamBudget MB" } else { 'auto' })"
 Write-Host "  CardBudget: $(if ($CardBudget -gt 0) { "$CardBudget MB" } else { 'auto' }) | PipelineWait: $(if ($env:LARP_PIPELINE_WAIT_MS) { "$env:LARP_PIPELINE_WAIT_MS ms" } else { 'default' })"
+if ($ViewLightTest) { Write-Host "  Experiment: world light cache only (FG off)" -ForegroundColor Yellow }
 Write-Host "  Keys    : F10=Settings, F9=FPS Overlay, F7=First-Person; Alt+Enter=Fullscreen"
 Write-Host "============================================================" -ForegroundColor Cyan
 

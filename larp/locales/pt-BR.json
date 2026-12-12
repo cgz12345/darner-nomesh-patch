@@ -529,6 +529,8 @@
         "share.import_failed": "Não importado: {0}",
         "share.imported": "Importado: {0} aplicados, {1} pulados, {2} ignorados.",
         "share.restart": "Alguns precisam de reinício.",
+        "status.xess_answers": "XeSS answers.",
+        "status.xess_version_answers": "XeSS {0} answers.",
         "status.ditto_answers": "DittoSR responde.",
         "status.ditto_version_answers": "{0} responde.",
         "status.dlss_answers": "DLSS responde.",

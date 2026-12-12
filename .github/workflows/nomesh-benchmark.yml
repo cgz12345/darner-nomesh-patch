@@ -1,7 +1,7 @@
 name: NoMesh benchmark system tests
 on:
   push:
-    branches: [test, fsr-fg-fixes, ff7-fast-benchmark, v061-stability-followup, v063-legacy-barriers, vodka-perf, v070-release-prep, v070-low-fps]
+    branches: [test, fsr-fg-fixes, ff7-fast-benchmark, v061-stability-followup, v063-legacy-barriers, vodka-perf, v070-release-prep, v070-low-fps, v071-view-light, v071-crash-fixes]
   workflow_dispatch:
 permissions:
   contents: read
@@ -17,13 +17,21 @@ jobs:
       - working-directory: larp
         run: cargo test --locked --release -p larp-formats bcpack_throughput_compare -- --ignored --nocapture
       - run: python tools/test-nomesh-bench.py
+      - run: python tools/test-dsp-portable.py larp
       - run: python tools/test-nomesh-mvfg.py
       - run: python tools/test-package-dittosr.py
+      - run: python tools/test-package-xess.py
+      - run: |
+          rustc --edition 2024 --test larp/crates/larp-gpu/src/xess/policy.rs -o /tmp/xess-policy-tests
+          /tmp/xess-policy-tests
       - if: github.ref == 'refs/heads/v070-release-prep' || github.ref == 'refs/heads/v070-low-fps'
         run: python tools/test-verify-v070-package.py
       - run: |
           rustc --edition 2024 --test larp/crates/larp-gpu/src/fgcadence.rs -o /tmp/fgcadence-tests
           /tmp/fgcadence-tests
+      - run: |
+          rustc --edition 2024 -O --test larp/crates/larp-gpu/src/write_ranges.rs -o /tmp/write-ranges-tests
+          /tmp/write-ranges-tests --nocapture
       - run: python tools/test-memory-lifecycle.py
       - run: python tools/bench-nomesh-diff.py --reps 30
       - run: |
@@ -31,3 +39,5 @@ jobs:
           /tmp/benchmark-capture disabled
           d=$(mktemp -d)
           LARP_BENCH_CSV="$d/frames.csv" /tmp/benchmark-capture enabled
+          d=$(mktemp -d)
+          LARP_BENCH_CPU=1 LARP_BENCH_CSV="$d/frames.csv" /tmp/benchmark-capture enabled

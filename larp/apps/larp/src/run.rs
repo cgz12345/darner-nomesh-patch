@@ -44,7 +44,11 @@ pub fn run(
         keep.as_deref(),
     ));
     let images = cfg.cache_subdir("images")?;
-    larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
+    let shaders = cfg.cache_subdir("shaders")?;
+    let pipelines = pipelines_dir(&cfg, &settings)?;
+    println!("shader cache   {}", shaders.display());
+    println!("pipeline cache {}", pipelines.display());
+    larp_hle::modules::d3d12x::use_shader_cache(shaders, pipelines);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -497,8 +501,20 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
             }
         }
     }
+    if !ready || dlss::xess_requested() {
+        match larp_hle::xess::prepare() {
+            Ok(line) => {
+                println!("dlss           XeSS: {line}");
+                ready = true;
+            }
+            Err(why) => {
+                println!("dlss           XeSS not there: {why}");
+                dlss::missing(dlss::XESS, &why);
+            }
+        }
+    }
     if !ready {
-        not_used("neither DLSS, FSR nor DittoSR is there");
+        not_used("no DLSS, FSR, DittoSR or XeSS runtime is ready");
         // #4191: frame generation goes by the layer's upscaler, and the menu
         // still takes it; said here, with what an UPDATE package alone lacks.
         println!("dlss           no frame generation in this run either: it goes by the layer's upscaler");

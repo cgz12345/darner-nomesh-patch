@@ -291,6 +291,7 @@ pub fn join_edges() -> bool {
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
 ///   128 experimental control-flow and PHI-edge optimization.
+///   256 experimental block-local reuse of cheap ALU operations.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -432,6 +433,35 @@ pub struct UserData {
 
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
+pub fn translate_mesh_output_pruned(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let mask = mesh_emu::mesh_output_mask(emu, ps_dxil)?;
+    if mask.vertex.iter().chain(&mask.primitive).all(|&used| used) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh output has no unused channels" });
+    }
+    let shader = lower::with_mesh_output_mask(mask, || translate(container))?;
+    if shader.mesh_emu.as_ref() != Some(emu) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh output pruning changed the original layout" });
+    }
+    Ok(shader)
+}
+
+pub fn translate_mesh_depth_packed(container: &[u8], emu: &MeshEmu) -> Result<HostShader, ShaderError> {
+    let expected = mesh_emu::depth_packed_layout(emu).ok_or(ShaderError::Unsupported { offset: 0, what: "mesh depth packing requires position-only raster output and unused attributes" })?;
+    let shader = lower::with_mesh_depth_pack(|| translate(container))?;
+    if shader.mesh_emu.as_ref() != Some(&expected) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh depth packing layout mismatch" });
+    }
+    Ok(shader)
+}
+
+pub fn translate_mesh_fused_index(container: &[u8], emu: &MeshEmu) -> Result<HostShader, ShaderError> {
+    let shader = lower::with_mesh_fused_index(|| translate(container))?;
+    if shader.mesh_emu.as_ref() != Some(emu) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh fused index layout mismatch" });
+    }
+    Ok(shader)
+}
+
 pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_mesh_index_only(|| translate(container))
 }

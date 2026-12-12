@@ -10,6 +10,8 @@ on:
       - vodka-perf
       - v070-release-prep
       - v070-low-fps
+      - v071-view-light
+      - v071-crash-fixes
   workflow_dispatch:
 permissions:
   contents: read
@@ -189,6 +191,14 @@ jobs:
         working-directory: larp
         shell: pwsh
         run: python ../tools/test-nomesh-cpu.py
+      - name: General shader raw-load liveness and GPU regression
+        working-directory: larp
+        shell: pwsh
+        run: |
+          $env:LARP_D3D12_DEBUG = '1'
+          cargo test --locked -p larp-shader --lib raw_buffer_load_ -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:LARP_D3D12_DEBUG
       - name: Production barrier unit tests
         working-directory: larp
         shell: pwsh
@@ -208,6 +218,18 @@ jobs:
           cargo test --locked -p larp-formats --profile vodka-perf
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib 'barriers::'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'legacy_barrier_tests'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'twin_copy_indices_tests'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'layout_tests'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'copy_bracket_tests'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib 'free_run_tests'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-hle --lib 'a_past_eof_file_read_fails_without_allocating_source_size'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --test build_patch
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -321,6 +343,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib texture_heap_trim_starts_before_budget_exhaustion
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked -p larp-gpu --lib texture_heap_tracking_warp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test --locked -p larp-gpu --lib texture_trim_warp_keeps_live_allocations
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:LARP_D3D12_DEBUG = '1'
@@ -333,6 +357,14 @@ jobs:
           $env:LARP_MESH_EMU_GUARD_POS = '1'
           cargo test --locked -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_MESH_SCOPED_BARRIERS = '1'
+          cargo test --locked -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:LARP_MESH_EMU_INDEXED = '2'
+          $env:LARP_MESH_EMU_GUARD_POS = '0'
+          cargo test --locked -p larp-gpu --lib v100_mesh_emu_full_e2e_test -- --nocapture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item Env:LARP_MESH_SCOPED_BARRIERS
           Remove-Item Env:LARP_MESH_EMU_INDEXED
           Remove-Item Env:LARP_MESH_EMU_GUARD_POS
           cargo test --locked -p larp-gpu --lib sparse_tile_mappings

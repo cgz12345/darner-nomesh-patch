@@ -45,6 +45,9 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
+    fn larp_d3d12ma_set_tracking(enabled: i32);
+    fn larp_d3d12ma_texture_heap(texture: *mut c_void, bytes: *mut u64) -> u64;
+    fn larp_d3d12ma_heap_used(heap: u64) -> u64;
     fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
@@ -97,6 +100,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
+                    larp_d3d12ma_set_tracking(i32::from(kept_by_heap()));
                     larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
                     Ok(Allocator(allocator, block))
                 })()
@@ -263,5 +267,66 @@ fn texture_trim_warp_keeps_live_allocations() {
         assert_eq!(idle - freed, after);
         assert_eq!(after, 0);
         larp_d3d12ma_destroy(allocator);
+    }
+}
+
+
+pub(crate) fn kept_by_heap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_KEPT_BY_HEAP").is_some_and(|v| v == "1"))
+}
+
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<(u64, u64)> {
+    let mut bytes = 0;
+    let heap = unsafe { larp_d3d12ma_texture_heap(texture.as_raw(), &mut bytes) };
+    (heap != 0 && bytes != 0).then_some((heap, bytes))
+}
+
+pub(crate) fn heap_used(heap: u64) -> u64 {
+    unsafe { larp_d3d12ma_heap_used(heap) }
+}
+
+#[test]
+fn texture_heap_tracking_warp() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    unsafe {
+        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let adapter: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+        let device = device.unwrap();
+        let mut allocator = std::ptr::null_mut();
+        larp_d3d12ma_set_tracking(1);
+        larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), 32 << 20, &mut allocator).ok().unwrap();
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let make = || {
+            let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+            larp_d3d12ma_texture(allocator, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, &mut texture, &mut bytes, &mut how, &mut saved).ok().unwrap();
+            (ID3D12Resource::from_raw(texture), bytes)
+        };
+        let (a, ab) = make();
+        let (b, bb) = make();
+        let (heap, a_bytes) = heap_of(&a).unwrap();
+        let (b_heap, b_bytes) = heap_of(&b).unwrap();
+        assert_eq!(heap, b_heap);
+        assert_eq!([a_bytes, b_bytes], [ab, bb]);
+        assert_eq!(heap_used(heap), a_bytes + b_bytes);
+        drop(a);
+        assert_eq!(heap_used(heap), b_bytes);
+        assert_eq!(larp_d3d12ma_trim_empty(allocator), 0);
+        drop(b);
+        assert_eq!(heap_used(heap), 0);
+        assert!(larp_d3d12ma_trim_empty(allocator) > 0);
+        larp_d3d12ma_destroy(allocator);
+        larp_d3d12ma_set_tracking(0);
     }
 }

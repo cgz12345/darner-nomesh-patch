@@ -427,7 +427,7 @@ cbuffer Set : register(b0) {
     uint frame_lo;
     uint frame_hi; uint camera_valid; float camera_near; float camera_tan;
     float4 camera_right; float4 camera_up; float4 camera_forward; float4 camera_at;
-    float camera_far; float camera_aspect; uint no_ray; float unused1;
+    float camera_far; float camera_aspect; uint no_ray; uint time_ms;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -448,10 +448,16 @@ RWStructuredBuffer<float4> points : register(u2);
 #define HIST_DEPTH (SNAP_DEPTH + HX * HY)
 #define TRACE (HIST_DEPTH + HX * HY)
 #define MEAN_META (TRACE + TX * TY)
+#define CLUSTERS (CELLS / 4)
+#define CLUSTER_POS (MEAN_META + 4)
+#define CLUSTER_LIGHT (CLUSTER_POS + CLUSTERS)
 
 uint2 ready_grid() {
     float2 g = points[POINTS_READY].yz;
-    return all(g == float2(TX, TY)) ? uint2(TX, TY) : uint2(PX, PY);
+    if (all(g == float2(TX, TY))) return uint2(TX, TY);
+    if (all(g == float2(64, 36))) return uint2(64, 36);
+    if (all(g == float2(48, 27))) return uint2(48, 27);
+    return uint2(PX, PY);
 }
 
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
@@ -537,7 +543,11 @@ bool history_valid() {
 }
 
 uint2 probe_grid() {
-    return no_ray != 0 || hybrid != 0 ? uint2(TX, TY) : uint2(PX, PY);
+    if (hybrid != 0) return uint2(TX, TY);
+#ifdef PERF_PROBES
+    if (no_ray != 0) return uint2(PERF_PROBES, PERF_PROBES * 9 / 16);
+#endif
+    return no_ray != 0 ? uint2(TX, TY) : uint2(PX, PY);
 }
 
 float3 stable_miss(float4 room, float4 recent, float share) {
@@ -547,12 +557,191 @@ float3 stable_miss(float4 room, float4 recent, float share) {
     return max(luma, 0.0) * max(share, 0.0);
 }
 
+float turn_hold(float previous, float before, float recent, float seconds, float alignment, float moved, bool continuous) {
+    if (!continuous || !finite1(previous) || !finite1(before) || !finite1(recent) ||
+        !finite1(seconds) || !finite1(alignment) || !finite1(moved) ||
+        moved > 1.25 || alignment < 0.5 || seconds > 0.5) return 0.0;
+    float held = max(previous - max(seconds, 0.0) * 0.025, 0.0);
+    if (alignment < 0.99995 && recent < before) held = max(held, 0.25 * (before - recent));
+    return min(held, 0.04);
+}
+
+float visible_turn_hold() {
+    if (camera_valid == 0 || no_ray == 0) return 0.0;
+    float4 meta = cells[MEAN_META];
+    uint lo = asuint(meta.x), hi = asuint(meta.y);
+    bool same = frame_lo == lo && frame_hi == hi;
+    bool adjacent = lo == 0xffffffffu ? frame_lo == 0 && frame_hi == hi + 1
+                                      : frame_lo == lo + 1 && frame_hi == hi;
+    float4 previous = cells[MEAN_META + 3];
+    float seconds = float(time_ms - asuint(meta.w)) * 0.001;
+    return turn_hold(previous.w, 0.0, 0.0, seconds,
+        dot(previous.xyz, camera_forward.xyz), length(cells[MEAN_META + 1].xyz - camera_at.xyz),
+        meta.z == 1.0 && (same || adjacent));
+}
+
 float3 blend_trace(float3 found, float4 traced, float scale) {
     if (!finite4(traced) || traced.w <= 0.0) return found;
     float confidence = saturate(traced.w);
     float3 contribution = min(max(traced.rgb, 0.0) * scale, max(found, 0.0) * confidence);
     return found * (1.0 - 0.5 * confidence) + 0.5 * contribution;
 }
+
+#define PACKED_POS (CLUSTER_LIGHT + CLUSTERS)
+#define PACKED_LIGHT (PACKED_POS + CELLS)
+#define PACKED_COUNT (PACKED_LIGHT + CELLS)
+#define WORLD_RGB_META (PACKED_COUNT + 1)
+#define WORLD_POS_META (WORLD_RGB_META + 6)
+#define WORLD_RGB (WORLD_POS_META + 6)
+#define WORLD_POS (WORLD_RGB + CELLS)
+#define WORLD_STATE (WORLD_POS + CELLS)
+#define WORLD_ANCHORS (WORLD_STATE + 3)
+#define WORLD_RESULT (WORLD_ANCHORS + 8)
+#define PROBE_DEPTH (WORLD_RESULT + TX * TY)
+
+float3 to_world(float3 p) {
+    return camera_at.xyz + camera_right.xyz*p.x + camera_up.xyz*p.y + camera_forward.xyz*p.z;
+}
+float3 to_view_vector(float3 p) {
+    return float3(dot(p,camera_right.xyz),dot(p,camera_up.xyz),dot(p,camera_forward.xyz));
+}
+void world_meta(uint idx) {
+    cells[idx] = float4(asfloat(frame_lo),asfloat(frame_hi),float(camera_valid),asfloat(time_ms));
+    cells[idx+1] = float4(camera_near,camera_tan,camera_aspect,camera_far);
+    cells[idx+2] = camera_right;
+    cells[idx+3] = camera_up;
+    cells[idx+4] = camera_forward;
+    cells[idx+5] = camera_at;
+}
+bool frame_matches(uint idx) {
+    float4 v=cells[idx];
+    float4 pr=cells[idx+1];
+    return camera_valid!=0 && v.z==1 && asuint(v.x)==frame_lo && asuint(v.y)==frame_hi &&
+        abs(pr.x-camera_near)<max(1e-5,.001*camera_near) && abs(pr.y-camera_tan)<.005*camera_tan &&
+        abs(pr.z-camera_aspect)<.005*camera_aspect && abs(pr.w-camera_far)<.005*camera_far && dot(cells[idx+2].xyz,camera_right.xyz)>.9999 &&
+        dot(cells[idx+3].xyz,camera_up.xyz)>.9999 && dot(cells[idx+4].xyz,camera_forward.xyz)>.9999 &&
+        length(cells[idx+5].xyz-camera_at.xyz)<.05;
+}
+float world_edge(float3 p) {
+    float3 v=to_view_vector(p-camera_at.xyz);
+    if (v.z<=0.01) return 4.0;
+    return max(abs(v.x)/(v.z*camera_tan*camera_aspect),abs(v.y)/(v.z*camera_tan));
+}
+bool world_continuous() {
+    float4 v=cells[WORLD_STATE];
+    uint lo=asuint(v.x),hi=asuint(v.y);
+    bool same=lo==frame_lo && hi==frame_hi;
+    bool next=lo==0xffffffffu ? frame_lo==0 && frame_hi==hi+1 : frame_lo==lo+1 && frame_hi==hi;
+    return camera_valid!=0 && no_ray!=0 && v.z==1 && (same||next) &&
+        time_ms-asuint(v.w)<=500 && length(cells[WORLD_STATE+1].xyz-camera_at.xyz)<2.0 &&
+        dot(cells[WORLD_STATE+2].xyz,camera_forward.xyz)>.5;
+}
+float world_score(float4 pos,float3 rgb) {
+    if(pos.w!=1 || !finite3(pos.xyz) || !finite3(rgb)) return 0.0;
+    float peak=max(rgb.r,max(rgb.g,rgb.b)), low=min(rgb.r,min(rgb.g,rgb.b));
+    return peak>.15 && low<peak*.45 && dot(rgb,LUMA)>.022 ? min(peak-low,4.0) : 0.0;
+}
+#ifdef WORLD_UPDATE
+groupshared float score[64];
+groupshared uint picked[64];
+[RootSignature(RS)]
+[numthreads(64,1,1)]
+void world_update(uint tid:SV_GroupIndex) {
+    bool match = no_ray!=0 && frame_matches(WORLD_RGB_META) && frame_matches(WORLD_POS_META);
+    uint sector=tid/16, lane=tid%16;
+    uint best=0;
+    float val=0;
+    if(match) {
+        for(uint j=lane;j<576;j+=16) {
+            uint idx=(sector/2*18+j/32)*CX+sector%2*32+j%32;
+            float s=world_score(cells[WORLD_POS+idx],cells[WORLD_RGB+idx].rgb);
+            if(s>val) {val=s;best=idx;}
+        }
+    }
+    score[tid]=val;picked[tid]=best;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for(uint stride=8;stride>0;stride/=2) {
+        if(lane<stride && score[tid+stride]>score[tid]) {
+            score[tid]=score[tid+stride];picked[tid]=picked[tid+stride];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if(tid!=0)return;
+    bool continuous=world_continuous();
+    bool same=asuint(cells[WORLD_STATE].x)==frame_lo && asuint(cells[WORLD_STATE].y)==frame_hi;
+    bool already=continuous && same && cells[WORLD_STATE+1].w>0;
+    [unroll]
+    for(uint a=0;a<4;a++) {
+        uint slot=WORLD_ANCHORS+2*a;
+        float4 pos=cells[slot], rgb=cells[slot+1];
+        if(!continuous || time_ms-asuint(pos.w)>2200 || (match && !already && rgb.w>0 && world_edge(pos.xyz)<.95))
+            cells[slot+1]=0;
+    }
+    if(match && !already) {
+        [unroll]
+        for(uint q=0;q<4;q++) {
+            if(score[q*16]<=0)continue;
+            uint idx=picked[q*16];
+            float3 pos=cells[WORLD_POS+idx].xyz;
+            float3 rgb=cells[WORLD_RGB+idx].rgb;
+            uint chosen=4,empty=4;
+            [unroll]
+            for(uint a=0;a<4;a++) {
+                uint slot=WORLD_ANCHORS+2*a;
+                if(cells[slot+1].w<=0)empty=a;
+                else if(length(cells[slot].xyz-pos)<.75)chosen=a;
+            }
+            if(chosen==4)chosen=empty;
+            if(chosen==4)continue;
+            uint slot=WORLD_ANCHORS+2*chosen;
+            cells[slot]=float4(pos,asfloat(time_ms));
+            cells[slot+1]=float4(min(rgb,3.0),1.0);
+        }
+    }
+    cells[WORLD_STATE]=float4(asfloat(frame_lo),asfloat(frame_hi),float(camera_valid!=0 && no_ray!=0),asfloat(time_ms));
+    cells[WORLD_STATE+1]=float4(camera_at.xyz,match||already?1:0);
+    cells[WORLD_STATE+2]=camera_forward;
+}
+#endif
+#ifdef WORLD_REFLECT
+[RootSignature(RS)]
+[numthreads(8,8,1)]
+void world_reflect(uint3 at:SV_DispatchThreadID) {
+    if(at.x>=TX || at.y>=TY)return;
+    uint idx=WORLD_RESULT+at.y*TX+at.x;
+    cells[idx]=0;
+    if(!world_continuous())return;
+    int2 p=int2((float2(at.xy)+.5)*float2(width,height)/float2(TX,TY));
+    float3 c=camera_seen(p);
+    if(c.z<.15||c.z>60)return;
+    float3 l=camera_seen(p+int2(-1,0)),r=camera_seen(p+int2(1,0));
+    float3 u=camera_seen(p+int2(0,-1)),d=camera_seen(p+int2(0,1));
+    float3 dx=abs(l.z-c.z)<abs(r.z-c.z)?c-l:r-c;
+    float3 dy=abs(u.z-c.z)<abs(d.z-c.z)?c-u:d-c;
+    if(max(abs(dx.z),abs(dy.z))>max(.04,.04*c.z))return;
+    float3 n=cross(dy,dx);
+    if(!finite3(n)||dot(n,n)<1e-16)return;
+    n=normalize(n);
+    float3 pos=to_world(c), ray=reflect(normalize(c),n);
+    float3 result=0;
+    [unroll]
+    for(uint a=0;a<4;a++) {
+        float4 proxy=cells[WORLD_ANCHORS+2*a], rgb=cells[WORLD_ANCHORS+2*a+1];
+        float age=float(time_ms-asuint(proxy.w))*.001;
+        if(rgb.w<=0 || age>2.2)continue;
+        float3 delta=to_view_vector(proxy.xyz-pos);
+        float dist=dot(delta,delta);
+        if(dist<.04||dist>900)continue;
+        float alignment=saturate(dot(delta*rsqrt(dist),ray));
+        float off=smoothstep(.92,1.12,world_edge(proxy.xyz));
+        float fade=1.0-smoothstep(1.3,2.2,age);
+        float strength=pow(alignment,64.0)*off*fade*.22;
+        result=max(result,min(rgb.rgb*strength,0.60));
+    }
+    cells[idx]=float4(cap_luma(result,.18),c.z);
+}
+#endif
 
 #ifdef SNAPSHOT
 [RootSignature(RS)]
@@ -710,8 +899,14 @@ void keep(uint3 at : SV_DispatchThreadID) {
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
+#ifdef WORLD_CACHE
+        if (x==2 && y==2 && camera_valid!=0 && no_ray!=0) cells[WORLD_RGB+at.y*CX+at.x]=float4(c,1);
+#endif
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+#ifdef WORLD_CACHE
+    if(at.x==0&&at.y==0)world_meta(WORLD_RGB_META);
+#endif
 }
 groupshared float3 sh_mean[64];
 [RootSignature(RS)]
@@ -729,6 +924,7 @@ void mean(uint tid : SV_GroupIndex) {
     if (tid == 0) {
         float4 was = cells[CELLS];
         float3 now = sh_mean[0] / CELLS;
+        float4 recent = cells[MEAN_META + 2];
         cells[MEAN_META + 2] = float4(now, 1.0);
         float4 meta = cells[MEAN_META];
         uint old_lo = asuint(meta.x), old_hi = asuint(meta.y);
@@ -740,8 +936,16 @@ void mean(uint tid : SV_GroupIndex) {
         float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
         cells[CELLS] = float4(was.a > 0.0 && !cut ? lerp(was.rgb, now, rate) : now, 1.0);
         if (cut) points[POINTS_READY] = 0;
+        if (camera_valid == 0 || no_ray == 0) cells[MEAN_META + 3] = 0.0;
         if (!same || meta.z == 0.0) {
-            cells[MEAN_META] = float4(asfloat(frame_lo), asfloat(frame_hi), float(camera_valid), 0.0);
+            float4 previous = cells[MEAN_META + 3];
+            float seconds = float(time_ms - asuint(meta.w)) * 0.001;
+            float held = turn_hold(previous.w, dot(max(recent.rgb, 0.0), LUMA),
+                dot(max(now, 0.0), LUMA), seconds, dot(previous.xyz, camera_forward.xyz),
+                length(cells[MEAN_META + 1].xyz - camera_at.xyz),
+                no_ray != 0 && camera_valid != 0 && meta.z == 1.0 && adjacent && recent.a > 0.0 && !cut);
+            cells[MEAN_META + 3] = float4(camera_forward.xyz, held);
+            cells[MEAN_META] = float4(asfloat(frame_lo), asfloat(frame_hi), float(camera_valid), asfloat(time_ms));
             cells[MEAN_META + 1] = camera_at;
         }
     }
@@ -749,15 +953,89 @@ void mean(uint tid : SV_GroupIndex) {
 #endif
 
 #ifdef PLACE
+#ifdef COHERENT_GATHER
+groupshared float4 tile_pos[32];
+groupshared float3 tile_rgb[32];
+#endif
 [RootSignature(RS)]
 [numthreads(8, 4, 1)]
-void place(uint3 at : SV_DispatchThreadID) {
+void place(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
-    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+    uint index = at.y * CX + at.x;
+    float4 position = float4(p, p.z * p.z);
+    cells[CELLS + 1 + index] = position;
+#ifdef WORLD_CACHE
+    if (camera_valid!=0 && no_ray!=0) {
+        float3 v=camera_seen(int2((float2(at.xy)+.5)*size/float2(CX,CY)));
+        cells[WORLD_POS+index]=float4(to_world(v),v.z>.15&&v.z<40?1:0);
+    }
+    if(at.x==0&&at.y==0)world_meta(WORLD_POS_META);
+#endif
+#ifdef COHERENT_GATHER
+    tile_pos[tid] = position;
+    tile_rgb[tid] = cells[index].rgb;
+    GroupMemoryBarrierWithGroupSync();
+    if ((at.x & 1u) == 0 && (at.y & 1u) == 0) {
+        float4 p0 = tile_pos[tid], p1 = tile_pos[tid+1], p2 = tile_pos[tid+8], p3 = tile_pos[tid+9];
+        float3 l0 = tile_rgb[tid], l1 = tile_rgb[tid+1], l2 = tile_rgb[tid+8], l3 = tile_rgb[tid+9];
+        float weight = p0.w+p1.w+p2.w+p3.w;
+        float3 center = (p0.xyz*p0.w+p1.xyz*p1.w+p2.xyz*p2.w+p3.xyz*p3.w)/max(weight,1e-6);
+        float3 color = (l0*p0.w+l1*p1.w+l2*p2.w+l3*p3.w)/max(weight,1e-6);
+        float tolerance = 0.025*center.z;
+        float spread = max(max(length(p0.xyz-center),length(p1.xyz-center)),max(length(p2.xyz-center),length(p3.xyz-center)));
+        float3 error = max(max(abs(l0-color),abs(l1-color)),max(abs(l2-color),abs(l3-color)));
+        bool coherent = finite3(center) && finite3(color) && finite1(weight) && center.z < 200 &&
+            spread <= tolerance && all(error <= max(0.0015,0.05*color));
+        uint group_index = (at.y/2)*(CX/2)+at.x/2;
+        cells[CLUSTER_POS+group_index] = float4(center,weight);
+        cells[CLUSTER_LIGHT+group_index] = float4(color,coherent ? 1.0 : 0.0);
+    }
+#endif
 }
 #endif
 
+#ifdef COMPACT_CELLS
+groupshared uint offsets[64];
+[RootSignature(RS)]
+[numthreads(64,1,1)]
+void compact_cells(uint tid:SV_GroupIndex) {
+    uint count=0;
+    [unroll]
+    for(uint j=0;j<9;j++) count+=cells[CLUSTER_LIGHT+tid*9+j].w>0?1:4;
+    offsets[tid]=count;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for(uint stride=1;stride<64;stride*=2) {
+        uint extra=0;
+        if(tid>=stride)extra=offsets[tid-stride];
+        GroupMemoryBarrierWithGroupSync();
+        offsets[tid]+=extra;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    uint out_index=offsets[tid]-count;
+    if(tid==63)cells[PACKED_COUNT]=float4(float(offsets[tid]),0,0,0);
+    [unroll]
+    for(uint j=0;j<9;j++) {
+        uint idx=tid*9+j;
+        float4 color=cells[CLUSTER_LIGHT+idx];
+        if(color.w>0) {
+            cells[PACKED_POS+out_index]=cells[CLUSTER_POS+idx];
+            cells[PACKED_LIGHT+out_index]=float4(color.rgb,0);
+            out_index++;
+        } else {
+            uint first=(idx/(CX/2))*2*CX+(idx%(CX/2))*2;
+            [unroll]
+            for(uint k=0;k<4;k++) {
+                uint cell=first+(k/2)*CX+k%2;
+                cells[PACKED_POS+out_index]=cells[CELLS+1+cell];
+                cells[PACKED_LIGHT+out_index]=cells[cell];
+                out_index++;
+            }
+        }
+    }
+}
+#endif
 #ifdef GATHER
 groupshared float4 sh_cpos[128];
 groupshared float3 sh_clight[128];
@@ -772,25 +1050,38 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+#ifdef COHERENT_GATHER
+    uint count=clamp(uint(cells[PACKED_COUNT].x),1u,CELLS);
+#else
+    uint count=CELLS;
+#endif
     for (uint tile = 0; tile < CELLS; tile += 128) {
         uint idx = tile + tid;
+#ifdef COHERENT_GATHER
+        if(idx<count) {
+            sh_cpos[tid]=cells[PACKED_POS+idx];
+            sh_clight[tid]=cells[PACKED_LIGHT+idx].rgb;
+        }
+#else
         sh_cpos[tid] = cells[CELLS + 1 + idx];
         sh_clight[tid] = cells[idx].rgb;
+#endif
         GroupMemoryBarrierWithGroupSync();
-        if (valid) {
-            for (uint k = 0; k < 128; k++) {
-                float4 c = sh_cpos[k];
-                float3 L = sh_clight[k];
+        if (valid && tile<count) {
+            for (uint k = 0; k < min(128u,count-tile); k++) {
+                float4 c=sh_cpos[k];
+                float3 L=sh_clight[k];
                 float3 d = c.xyz - p;
                 float dd = dot(d, d);
                 float w = c.w * rcp(dd + r2);
                 float3 dir = d * rsqrt(dd + 0.25 * r2);
                 whole += w;
-                toward += w * dir;
+                float3 moment = w * dir;
+                toward += moment;
                 light += w * L;
-                red += w * L.r * dir;
-                green += w * L.g * dir;
-                blue += w * L.b * dir;
+                red += L.r * moment;
+                green += L.g * moment;
+                blue += L.b * moment;
             }
         }
         GroupMemoryBarrierWithGroupSync();
@@ -804,11 +1095,14 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     light *= inv_whole;
     toward *= inv_whole;
     uint at0 = (at.y * grid.x + at.x) * 3;
+#ifdef PROBE_Z_CACHE
+    cells[PROBE_DEPTH + at0/3] = float4(p.z,0,0,0);
+#endif
     points[at0] = float4(red * inv_whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
     // The UAV barrier after this dispatch makes the points and flag visible together.
-    if (at0 == 0) points[POINTS_READY] = float4(1, float2(grid), 0);
+    if (at0 == 0) points[POINTS_READY] = float4(1, float2(grid), visible_turn_hold());
 }
 #endif
 
@@ -902,6 +1196,7 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
 
 #ifdef BOUND
 RWTexture2D<float3> reflected : register(u0);
+groupshared float bound_held;
 // The same image where the scene's depth was not among the program's tables
 // (no point, no normal, so no reflected direction): each texel takes the
 // light the points around the surface seen there hold, whatever its
@@ -909,11 +1204,28 @@ RWTexture2D<float3> reflected : register(u0);
 // `level` and `constant` as above.
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
-void bound_light(uint3 at : SV_DispatchThreadID) {
+void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+    if (tid == 0) bound_held = visible_turn_hold();
+    GroupMemoryBarrierWithGroupSync();
     uint w, h;
     reflected.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
     float3 found = stable_miss(cells[CELLS], cells[MEAN_META + 2], level);
+    if (no_ray != 0) {
+        float limit = dot(found, LUMA) * 1.25;
+        found = max(found, min(bound_held * max(level, 0.0), limit));
+    } else {
+        found = max(found, bound_held * max(level, 0.0));
+    }
+#ifdef WORLD_BOUND
+    uint2 q=min(uint2((float2(at.xy)+.5)*float2(TX,TY)/float2(w,h)),uint2(TX-1,TY-1));
+    float4 extra=cells[WORLD_RESULT+q.y*TX+q.x];
+    if(extra.w>0 && finite4(extra) && any(extra.rgb>0)) {
+        float z=camera_seen(int2((float2(at.xy)+.5)*float2(width,height)/float2(w,h))).z;
+        float compatible=1.0-smoothstep(.04,.12,abs(z-extra.w)/max(z,.01));
+        found+=extra.rgb*compatible*max(level,0.0);
+    }
+#endif
 #ifdef BOUND_SKY
     reflected[at.xy] = mix_specular(found, reflected[at.xy], constant);
 #else
@@ -924,15 +1236,65 @@ void bound_light(uint3 at : SV_DispatchThreadID) {
 
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
+#ifndef AO_TAPS
+#define AO_TAPS 12
+#endif
+#if AO_TAPS == 6
+static const float2 AO_OFFSETS[6] = {
+    float2(0.2886751346, 0.0000000000),
+    float2(-0.3686844390, 0.3377451471),
+    float2(0.0564330626, -0.6430256419),
+    float2(0.4647028560, 0.6061225857),
+    float2(-0.8527868937, -0.1508459939),
+    float2(0.8078341916, -0.5138779871)
+};
+#elif AO_TAPS == 8
+static const float2 AO_OFFSETS[8] = {
+    float2(0.2500000000, 0.0000000000),
+    float2(-0.3192900902, 0.2924958774),
+    float2(0.0488724659, -0.5568765411),
+    float2(0.4024444785, 0.5249175570),
+    float2(-0.7385351140, -0.1306364628),
+    float2(0.6996049319, -0.4450313913),
+    float2(-0.2340041582, 0.8704838045),
+    float2(-0.4462713077, -0.8592682468)
+};
+#else
+static const float2 AO_OFFSETS[12] = {
+    float2(0.2041241452, 0.0000000000),
+    float2(-0.2606992121, 0.2388219437),
+    float2(0.0399039924, -0.4546878102),
+    float2(0.3285948361, 0.4285931641),
+    float2(-0.6030114935, -0.1066636711),
+    float2(0.5712246176, -0.3633672655),
+    float2(-0.1910626154, 0.7107473135),
+    float2(-0.3643801251, -0.7015889996),
+    float2(0.7905572032, 0.2887085760),
+    float2(-0.8224417843, 0.3394940030),
+    float2(0.3964696782, -0.8472377436),
+    float2(0.2929848062, 0.9340734643)
+};
+#endif
 float3 unpack(uint v) {
-    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * exp2(float(v >> 27) - 24.0);
+#ifdef FAST_RESOLVE
+    float scale = asfloat((103u + (v >> 27)) << 23);
+#else
+    float scale = exp2(float(v >> 27) - 24.0);
+#endif
+    return float3(v & 511, (v >> 9) & 511, (v >> 18) & 511) * scale;
 }
 uint pack(float3 c) {
     c = clamp(c, 0.0, 65408.0);
     float top = max(c.r, max(c.g, c.b));
+#ifdef FAST_RESOLVE
+    uint e = uint(clamp(int((asuint(top) >> 23) & 255u) - 111, 0, 31));
+    float scale = asfloat((151u - e) << 23);
+    if (top * scale >= 511.5) { e = min(e + 1, 31u); scale = asfloat((151u - e) << 23); }
+#else
     int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
     float scale = exp2(float(24 - e));
     if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+#endif
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
@@ -955,14 +1317,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
-        const int N = 12;
+        const int N = AO_TAPS;
+        float si, co;
+        sincos(noise * 6.2831853, si, co);
+        [unroll]
         for (int i = 0; i < N; i++) {
-            float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
+            float2 v0 = AO_OFFSETS[i];
+            float2 o = float2(co * v0.x - si * v0.y, si * v0.x + co * v0.y) * px;
             float3 v = seen(p + int2(round(o)), size) - c;
             float vv = dot(v, v);
             float over = dot(v, n) - 0.004 * c.z - 0.005;
+            #ifdef FAST_RESOLVE
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+#else
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+#endif
         }
         open = max(saturate(1.0 - strength * 2.0 * sum / N), 0.55);
     }
@@ -987,7 +1356,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float sum = 0;
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
+        #ifdef PROBE_Z_CACHE
+        float z = cells[PROBE_DEPTH + q.y * grid.x + q.x].x;
+#else
         float z = seen(int2((float2(q) + 0.5) * size / float2(grid)), size).z;
+#endif
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
         uint at0 = (q.y * grid.x + q.x) * 3;
@@ -1033,6 +1406,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
         ? min(FLOOR, max(min(FLOOR, 0.01), room_luma * 0.25))
         : 0.0;
     float3 floor_light = floor_tint * (adaptive_floor * open);
+    if (no_ray != 0) floor_light = max(floor_light, points[POINTS_READY].w * level * open);
     found = (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
@@ -1084,7 +1458,7 @@ const LEAST: usize = 13;
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 3) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 4 + 2 * (CELLS / 4) + 2 * CELLS + 1 + 12 + 2 * CELLS + 3 + 8 + 80 * 45 + 160 * 90) * 16;
 // Includes the readiness element at POINTS_READY in the shaders.
 const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
 
@@ -1123,13 +1497,35 @@ struct HybridPass {
     trace: ID3D12PipelineState,
 }
 
+struct PerfPass {
+    gather: ID3D12PipelineState,
+    raise: ID3D12PipelineState,
+    probes: u32,
+}
+
+struct WorldPass {
+    keep: ID3D12PipelineState,
+    place: ID3D12PipelineState,
+    update: ID3D12PipelineState,
+    reflect: ID3D12PipelineState,
+    bound: ID3D12PipelineState,
+}
+
+pub(crate) fn world_cache_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_AMBIENT_WORLD_CACHE").is_some_and(|v| v == "1"))
+}
+
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    compact: Option<ID3D12PipelineState>,
+    perf: Option<PerfPass>,
     hybrid: Option<HybridPass>,
+    world: Option<WorldPass>,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: Option<ID3D12PipelineState>,
@@ -1166,8 +1562,50 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     };
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
-    let place = pipeline("PLACE", s!("place"))?;
-    let gather = pipeline("GATHER", s!("gather"))?;
+    let (place, gather, compact) = if std::env::var_os("LARP_AMBIENT_COHERENT_GATHER").is_some_and(|v| v == "1") {
+        match (pipeline("PLACE\n#define COHERENT_GATHER", s!("place")), pipeline("GATHER\n#define COHERENT_GATHER", s!("gather")), pipeline("COMPACT_CELLS", s!("compact_cells"))) {
+            (Ok(place), Ok(gather), Ok(compact)) => (place, gather, Some(compact)),
+            _ => (pipeline("PLACE", s!("place"))?, pipeline("GATHER", s!("gather"))?, None),
+        }
+    } else {
+        (pipeline("PLACE", s!("place"))?, pipeline("GATHER", s!("gather"))?, None)
+    };
+    let probes = match std::env::var("LARP_AMBIENT_PROBE_GRID").as_deref() {
+        Ok("48") => 48,
+        Ok("64") => 64,
+        _ => 80,
+    };
+    let fast_resolve = std::env::var_os("LARP_AMBIENT_FAST_RESOLVE").is_some_and(|v| v == "1");
+    let ao_taps = match std::env::var("LARP_AMBIENT_AO_TAPS").as_deref() {
+        Ok("6") => 6,
+        Ok("8") => 8,
+        _ => 12,
+    };
+    let perf = if (fast_resolve || probes != 80 || ao_taps != 12) && !crate::rt::on() {
+        (|| -> windows::core::Result<PerfPass> {
+            let mut gather_define = format!("GATHER\n#define PERF_PROBES {probes}");
+            if compact.is_some() { gather_define.push_str("\n#define COHERENT_GATHER"); }
+            if fast_resolve { gather_define.push_str("\n#define PROBE_Z_CACHE"); }
+            let mut raise_define = format!("RAISE\n#define AO_TAPS {ao_taps}");
+            if fast_resolve { raise_define.push_str("\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE"); }
+            Ok(PerfPass {
+                gather: pipeline(&gather_define, s!("gather"))?,
+                raise: pipeline(&raise_define, s!("raise"))?,
+                probes,
+            })
+        })().inspect_err(|e| tracing::warn!(error=%e, "optimized probe pipelines not available; keeping original grid")).ok()
+    } else { None };
+    let world = if world_cache_asked() && !crate::rt::on() {
+        (|| -> windows::core::Result<WorldPass> {
+            Ok(WorldPass {
+                keep: pipeline("KEEP\n#define WORLD_CACHE", s!("keep"))?,
+                place: pipeline(if compact.is_some() { "PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER" } else { "PLACE\n#define WORLD_CACHE" }, s!("place"))?,
+                update: pipeline("WORLD_UPDATE", s!("world_update"))?,
+                reflect: pipeline("WORLD_REFLECT", s!("world_reflect"))?,
+                bound: pipeline(if specular().is_some_and(|s| s.sky > 0.0) { "BOUND\n#define WORLD_BOUND\n#define BOUND_SKY" } else { "BOUND\n#define WORLD_BOUND" }, s!("bound_light"))?,
+            })
+        })().inspect_err(|e| tracing::warn!(error = %e, "world lighting cache unavailable; keeping neutral reflection fill")).ok()
+    } else { None };
     let hybrid = if std::env::var_os("LARP_AMBIENT_HISTORY").is_some_and(|v| v == "1") { (|| -> windows::core::Result<HybridPass> {
         Ok(HybridPass {
             snapshot: pipeline("SNAPSHOT", s!("snapshot"))?,
@@ -1192,7 +1630,10 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        compact,
+        perf,
         hybrid,
+        world,
         raise,
         air,
         reflect,
@@ -1531,6 +1972,10 @@ pub(crate) fn note_miss(note: MissNote) {
 /// recorded nothing. The pass leaves the image alone until the GPU has kept
 /// a room mean.
 pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
+    reflection_fill(list, views, false)
+}
+
+pub(crate) fn reflection_fill(list: &HostList, views: &Views, world_depth: bool) -> bool {
     let Some(Specular { share, sky }) = specular() else {
         return false;
     };
@@ -1560,6 +2005,18 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip([share, sky]) {
         *to = v.to_bits();
     }
+    words[38] = u32::from(!crate::rt::on());
+    if words[38] != 0 {
+        let size = if world_depth { views.depth_size } else { views.size };
+        words[6] = size[0];
+        words[7] = size[1];
+        camera_words(&mut words, size, crate::frame::current(), crate::dlssfg::current_camera());
+    }
+    let world = pass.world.as_ref().filter(|_| world_depth && words[17] != 0 && words[38] != 0);
+    if world.is_some() {
+        static WORLD_SAID: std::sync::Once = std::sync::Once::new();
+        WORLD_SAID.call_once(|| tracing::info!("world lighting cache: validated opaque depth and camera; directional miss fill enabled"));
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the view set; the title's
     // program has just used the image through this view, so its texture is in the
@@ -1569,11 +2026,18 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
-        l.SetComputeRootDescriptorTable(1, views.image);
+        l.SetComputeRootDescriptorTable(1, if world.is_some() { views.depth } else { views.image });
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        l.SetPipelineState(bound);
+        if let Some(w) = world {
+            l.SetPipelineState(&w.reflect);
+            l.Dispatch(10, 6, 1);
+            uav_barrier(l);
+            l.SetPipelineState(&w.bound);
+        } else {
+            l.SetPipelineState(bound);
+        }
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
         uav_barrier(l);
     }
@@ -1584,6 +2048,7 @@ fn camera_words(words: &mut [u32; WORDS], size: [u32; 2], frame: u64, camera: Op
     words[15] = frame as u32;
     words[16] = (frame >> 32) as u32;
     words[17] = 0;
+    words[39] = crate::host::now_ms() as u32;
     let Some(c) = camera else { return };
     if frame == 0 || size.contains(&0) || !c.matrix.iter().flatten().all(|v| v.is_finite()) {
         return;
@@ -1684,6 +2149,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     if role == Role::Miss && pass.reflect.is_none() { return false; }
+    let perf = pass.perf.as_ref().filter(|_| words[38] != 0 && words[14] == 0 && role == Role::Resolve && constant == 0.0);
+    if let Some(fast) = perf {
+        static PERF_SAID: std::sync::Once = std::sync::Once::new();
+        PERF_SAID.call_once(|| tracing::info!(probes=fast.probes, "optimized diffuse probe resolution enabled"));
+    }
     crate::cardzones::own(list, match role {
         Role::Resolve => "layer: ambient diffuse",
         Role::Radiance => "layer: ambient radiance",
@@ -1709,8 +2179,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
+                run(pass.world.as_ref().map_or(&pass.keep, |w| &w.keep), 8, 9, 1);
                 run(&pass.mean, 1, 1, 1);
+                if let Some(w) = &pass.world { run(&w.update, 1, 1, 1); }
                 if let Some(h) = hybrid {
                     if words[17] != 0 {
                         run(&h.link, 40, 23, 1);
@@ -1724,13 +2195,17 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             }
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    if words[38] != 0 { run(&pass.gather, 5, 6, 1); } else { run(&pass.gather, 10, 12, 1); }
+                    run(pass.world.as_ref().map_or(&pass.place, |w| &w.place), 8, 9, 1);
+                    if let Some(w) = &pass.world { run(&w.update, 1, 1, 1); }
+                    if let Some(compact) = &pass.compact { run(compact, 1, 1, 1); }
+                    if let Some(fast) = perf {
+                        run(&fast.gather, fast.probes.div_ceil(16), (fast.probes * 9 / 16).div_ceil(8), 1);
+                    } else if words[38] != 0 { run(&pass.gather, 5, 6, 1); } else { run(&pass.gather, 10, 12, 1); }
                     if let Some(h) = hybrid.filter(|_| words[17] != 0) {
                         run(&h.trace, 10, 6, 1);
                     }
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run(perf.map_or(&pass.raise, |p| &p.raise), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 if let Some(h) = hybrid {
                     if words[17] != 0 {
                         run(&h.snapshot, 40, 23, 1);
@@ -1743,6 +2218,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
                 run(&pass.place, 8, 9, 1);
+                if let Some(compact) = &pass.compact { run(compact, 1, 1, 1); }
                 if words[38] != 0 { run(&pass.gather, 5, 6, 1); } else { run(&pass.gather, 10, 12, 1); }
                 run(pass.reflect.as_ref().unwrap(), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
@@ -1764,6 +2240,18 @@ mod tests {
             ("KEEP", s!("mean")),
             ("PLACE", s!("place")),
             ("GATHER", s!("gather")),
+            ("PLACE\n#define COHERENT_GATHER", s!("place")),
+            ("GATHER\n#define COHERENT_GATHER", s!("gather")),
+            ("COMPACT_CELLS", s!("compact_cells")),
+            ("GATHER\n#define COHERENT_GATHER\n#define PROBE_Z_CACHE\n#define PERF_PROBES 48", s!("gather")),
+            ("RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE", s!("raise")),
+            ("RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE\n#define AO_TAPS 6", s!("raise")),
+            ("RAISE\n#define PROBE_Z_CACHE\n#define FAST_RESOLVE\n#define AO_TAPS 8", s!("raise")),
+            ("KEEP\n#define WORLD_CACHE", s!("keep")),
+            ("PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER", s!("place")),
+            ("WORLD_UPDATE", s!("world_update")),
+            ("WORLD_REFLECT", s!("world_reflect")),
+            ("BOUND\n#define WORLD_BOUND", s!("bound_light")),
             ("SNAPSHOT", s!("snapshot")),
             ("LINK_HISTORY", s!("link_history")),
             ("TRACE_DIFFUSE", s!("trace_diffuse")),

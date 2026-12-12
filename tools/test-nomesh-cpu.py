@@ -37,7 +37,9 @@ def extract(file, name, kind="fn"):
 parts = ["#![allow(dead_code)]", "use std::{collections::{BTreeMap, HashMap}, sync::Arc, time::Duration};"]
 for name in ["RING", "MAX_GROUP_CAP", "COMPACT_IB_OFFSET"]:
     parts.append(extract("mesh_emu.rs", name, "const"))
+parts.extend(extract("pipeline/make.rs", name) for name in ["in_world_caps", "worker_lanes", "in_world_pipeline_lanes_preserve_requested_jobs_under_pressure"])
 parts.extend([extract("pager.rs", "REFUSALS_EVERY", "const"), extract("pager.rs", "Refused", "struct")])
+parts.extend([extract("pager.rs", "ELASTIC_STEP", "const"), extract("pager.rs", "ELASTIC_CALM", "const"), extract("pager.rs", "elastic_next"), extract("pager.rs", "the_elastic_budget_rises_for_a_scene_while_the_card_has_room_and_never_drops_under_the_use")]);
 parts.extend([extract("pager.rs", "LOAN_STEP", "const"), "const MIB: u64 = 1 << 20;"])
 parts.extend([extract("texheap.rs", "BLOCK", "const"), extract("heaps.rs", "HEAP", "const"), extract("heaps.rs", "Kind", "enum")])
 parts.extend([extract("cardmem.rs", "ROOM_UNIT", "const"), extract("cardmem.rs", "NO_FIGURES", "const")])
@@ -48,13 +50,13 @@ files = {
         "for_each_changed_run", "changed_runs", "merge_piece",
         "changed_runs_matches_scalar_across_edge_cases_and_fuzz",
         "changed_runs_exhaustive_masks_crossing_vector_boundary",
-        "merge_preserves_concurrent_title_bytes_outside_changed_runs",
+        "merge_preserves_concurrent_title_bytes_outside_changed_runs", "clip_window_to_gap", "clip_window_to_gap_keeps_the_ask_covered_or_refuses_it",
     ],
     "host.rs": ["join_ranges", "join_copy_ranges", "joining_ranges_compacts_in_place_without_changing_coverage", "automatic_shader_modes", "automatic_shader_modes_respect_hardware_and_explicit_forcing"],
     "mesh_emu.rs": [
         "batch_enabled_for", "compact_enabled_for", "root_delta_enabled_for", "queue_enabled_for", "batch_limit_for",
-        "fast_enabled_for", "indexed_unpack_enabled_for", "mesh_output_size_for", "changed_view", "delta_view_bindings_match_exact_replay", "safe_indirect_count", "fast_index_capacity",
-        "compact_fits", "mesh_memory_limit", "mesh_ring_size", "mesh_pool_bytes",
+        "fast_enabled_for", "indexed_unpack_enabled_for", "fused_index_enabled_for", "mesh_output_size_for", "changed_view", "delta_view_bindings_match_exact_replay", "safe_indirect_count", "fast_index_capacity",
+        "compact_fits", "mesh_memory_limit", "mesh_ring_size", "mesh_ring_candidates", "mesh_pool_bytes",
         "mesh_pool_allowed", "bounded_group_cap", "mesh_switch_matrix",
         "mesh_indirect_count_and_compact_capacity_are_bounded", "mesh_pool_scales_slots_not_geometry_capacity",
         "fast_indirect_never_reduces_original_group_capacity", "indirect_fast_cap", "indirect_fast_cap_preserves_coverage", "mesh_group_cap_never_exceeds_allocation",
@@ -113,7 +115,7 @@ parts.append(extract("barriers/scope.rs", "LAYOUT_UNDEFINED", "const"))
 for name in ["LAYOUT_GENERIC_READ", "LAYOUT_SHADER_RESOURCE", "LAYOUT_DIRECT_GENERIC_READ", "LAYOUT_RENDER_TARGET", "ALL_SUBRESOURCES", "WHOLE"]:
     parts.append(extract("barriers.rs", name, "const"))
 parts.extend(extract("barriers.rs", name) for name in ["focus_mask_candidate", "focus_mask_clear_is_narrow"])
-parts.extend(extract("mvfg.rs", name) for name in ["render_motion_scale", "motion_scale_is_in_depth_grid_pixels"])
+parts.extend(extract("mvfg.rs", name) for name in ["render_motion_scale", "motion_scale_is_in_depth_grid_pixels", "motion_jitter_cancel", "jitter_cancellation_uses_previous_minus_current_in_depth_pixels"])
 parts.append(extract("shadow.rs", "DIFF_CHUNK", "const"))
 parts.extend(extract("shadow.rs", name) for name in ["first_difference_scalar", "last_difference_scalar", "first_difference_avx2", "last_difference_avx2", "first_difference", "last_difference", "difference_bounds_match_scalar"])
 for file, names in files.items():
@@ -136,6 +138,24 @@ parts.extend(extract(save, name) for name in [
     "a_newer_version_with_a_torn_manifest_does_not_displace_the_last_complete_save",
     "the_blob_count_keeps_old_and_empty_saves_readable",
 ])
+barrier_names = ("ACCESS_COPY_SOURCE", "ACCESS_COPY_DEST", "ACCESS_SHADER_RESOURCE", "LAYOUT_COMMON", "LAYOUT_COPY_SOURCE", "LAYOUT_COPY_DEST", "LAYOUT_UNORDERED_ACCESS", "ALL_SUBRESOURCES", "WHOLE")
+parts.extend(["mod barriers {", *(extract("barriers.rs", name, "const") for name in barrier_names),
+              *(extract("barriers.rs", name) for name in ["holds", "subresource_in_range", "resolve_subresource_layout"]), "}"])
+parts.extend([extract("resource.rs", "Layouts", "struct"), extract("resource.rs", "Layouts", "impl"),
+              extract("resource.rs", "layout_tests", "mod")])
+parts.extend([extract("host.rs", "twin_copy_indices"), extract("host.rs", "twin_copy_indices_tests", "mod")])
+parts.extend([extract("descriptor/host.rs", name) for name in ["search_order", "free_run"]])
+parts.append(extract("descriptor/host.rs", "free_run_tests", "mod"))
+parts.extend(["type This = *const std::ffi::c_void;", extract("list.rs", "Barrier", "struct"),
+              extract("list.rs", "LegacyBarrierHost", "enum"), extract("list.rs", "resolve_legacy_barrier"),
+              extract("list.rs", "legacy_barrier_tests", "mod"), extract("list.rs", "CopyBracket", "enum"),
+              extract("list.rs", "copy_bracket"), extract("list.rs", "copy_bracket_tests", "mod")])
+parts.extend([extract("mesh_emu.rs", name) for name in ["indirect_chunk_bases", "indirect_chunks_preserve_group_ids"]])
+parts.extend([extract("fence.rs", name) for name in ["completed_fence", "device_removal_is_not_fence_completion"]])
+parts.extend([extract("xess.rs", name, "const") for name in ["HIGH_RES_MV", "INVERTED_DEPTH", "EXPOSURE_SCALE_TEXTURE", "LDR_INPUT_COLOR", "JITTERED_MV", "ENABLE_AUTOEXPOSURE", "FFX_HDR", "FFX_DISPLAY_RESOLUTION_MV", "FFX_MV_JITTERED", "FFX_DEPTH_INVERTED", "FFX_AUTO_EXPOSURE"]])
+parts.extend([extract("xess.rs", name) for name in ["init_flags", "prebuild_flags", "prebuild_requires_identical_flags_for_either_exposure_input"]])
+parts.extend([*(extract("benchmark.rs", n, "static") for n in ["NATIVE_PRESENT", "GENERATED_PRESENT", "FAILED_PRESENT"]), extract("benchmark.rs", "present_result"), extract("benchmark.rs", "successful_present_counts_exclude_nonzero_status")])
+parts.extend(extract("mips.rs", n) for n in ["heap_plan", "heap_eviction_prefers_releasable_heaps"])
 with tempfile.TemporaryDirectory(prefix="nomesh-cpu-") as tmp:
     harness = Path(tmp) / "tests.rs"
     binary = Path(tmp) / ("tests.exe" if os.name == "nt" else "tests")

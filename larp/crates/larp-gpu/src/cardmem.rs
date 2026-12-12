@@ -389,7 +389,8 @@ pub(crate) fn pressure_tick(frame: u64) {
         return;
     }
     let Some((refused_total, used, budget)) = crate::pager::pressure_sample() else { return };
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let figures = figures();
+    let card_over = figures.is_some_and(|f| f.used > f.target());
     let Ok(mut g) = PRESSURE.try_lock() else { return };
     let (p, seen, last_sample) = &mut *g;
     let now = Instant::now();
@@ -421,6 +422,10 @@ pub(crate) fn pressure_tick(frame: u64) {
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
+    }
+    drop(g);
+    if let Some(f) = figures {
+        crate::pager::auto_elastic_tick(frame, refused, f.used, f.target());
     }
 }
 

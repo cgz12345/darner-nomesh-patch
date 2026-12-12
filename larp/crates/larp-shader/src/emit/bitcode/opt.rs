@@ -57,6 +57,7 @@ pub const REUSE: u32 = 4;
 /// What a branch taken says about its condition.
 pub const FACTS: u32 = 8;
 pub const PHI_FACTS: u32 = 128;
+pub const LOCAL_REUSE: u32 = 256;
 /// One read for one place within a block, while nothing is stored.
 pub const LOADS: u32 = 16;
 /// One read for one place of a buffer the program cannot change, over the
@@ -68,10 +69,10 @@ pub const FIXED: u32 = 64;
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | PHI_FACTS;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | PHI_FACTS | LOCAL_REUSE;
 /// Established default passes.
-pub const ALL: u32 = (MODULE & !PHI_FACTS) | FIRST;
-pub const AVAILABLE: u32 = ALL | PHI_FACTS;
+pub const ALL: u32 = (MODULE & !(PHI_FACTS | LOCAL_REUSE)) | FIRST;
+pub const AVAILABLE: u32 = ALL | PHI_FACTS | LOCAL_REUSE;
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -524,7 +525,83 @@ impl Module {
         }
         if passes & DEAD != 0 {
             self.drop_dead();
+            let reuse = passes & (REUSE | LOADS | FIXED | LOCAL_REUSE);
+            if self.narrow_raw_loads(reuse != 0) {
+                if self.merge(reuse) {
+                    self.drop_dead();
+                }
+            }
+            self.drop_unused_functions();
+            self.drop_unused_tables();
         }
+    }
+
+    fn narrow_raw_loads(&mut self, check_reuse: bool) -> bool {
+        let raw: Vec<bool> = self.funcs.iter().map(|f| {
+            matches!(f.name.as_str(), "dx.op.rawBufferLoad.f32" | "dx.op.rawBufferLoad.i32")
+                && f.attr == Some(Attr::ReadOnly)
+        }).collect();
+        if !raw.iter().any(|&v| v) {
+            return false;
+        }
+        let mut masks = vec![0u8; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                match &self.insts[i as usize].op {
+                    Op::Extract(V::Inst(src), channel) if *channel < 4 => {
+                        masks[*src as usize] |= 1 << *channel;
+                    }
+                    op => for_each_operand(op, |v| {
+                        if let V::Inst(src) = v {
+                            masks[src as usize] = 0xff;
+                        }
+                    }),
+                }
+            }
+            if let Some(Term::CondBr(V::Inst(src), ..)) = blk.term {
+                masks[src as usize] = 0xff;
+            }
+        }
+        let mut updates = Vec::new();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                let used = masks[i as usize];
+                if !(1..=15).contains(&used) {
+                    continue;
+                }
+                let Op::Call(f, args) = &self.insts[i as usize].op else { continue };
+                if !raw[*f as usize] || args.len() != 6 {
+                    continue;
+                }
+                if !matches!(args[3], V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)) {
+                    continue;
+                }
+                let Some((8, old @ (1 | 3 | 7 | 15))) = self.int_k(args[4]) else { continue };
+                let required = (1u64 << (u8::BITS - used.leading_zeros())) - 1;
+                if used as u64 & !old != 0 || required >= old {
+                    continue;
+                }
+                updates.push((i, required as u8));
+            }
+        }
+        for &(i, mask) in &updates {
+            let mask = self.i8(mask);
+            let Op::Call(_, args) = &mut self.insts[i as usize].op else { unreachable!() };
+            args[4] = mask;
+        }
+        if updates.is_empty() || !check_reuse {
+            return false;
+        }
+        let mut loads = InstSet::default();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if matches!(&self.insts[i as usize].op, Op::Call(f, _) if raw[*f as usize])
+                    && matches!(loads.get_or_insert(&self.insts, &self.types, i), Lookup::Hit(_)) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Per function: what a call of it does.
@@ -1155,6 +1232,7 @@ impl Module {
         let mut known_undo: Vec<(u64, u32)> = Vec::new();
         // The reads of the block being walked since its last store.
         let mut read = InstSet::default();
+        let mut cheap = InstSet::default();
         let mut facts = Facts::new(self.insts.len(), passes & PHI_FACTS != 0);
         let mut joins_at: FxHashMap<u32, usize> = FxHashMap::default();
         let mut edges: FxHashMap<u32, u64> = FxHashMap::default();
@@ -1220,6 +1298,7 @@ impl Module {
                 _ => v,
             };
             read.clear();
+            cheap.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 joins.clear();
@@ -1312,7 +1391,17 @@ impl Module {
                         .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
                     _ => false,
                 };
-                if unchanging {
+                let local = passes & LOCAL_REUSE != 0 && class == Effect::Pure
+                    && matches!(&self.insts[i as usize].op,
+                        Op::Bin(Bin::Add | Bin::Sub | Bin::And | Bin::Or | Bin::Xor | Bin::Shl | Bin::LShr | Bin::AShr, ..)
+                        | Op::Cmp(..) | Op::Select(..));
+                if unchanging && local {
+                    if let Lookup::Hit(first) = cheap.get_or_insert(&self.insts, &self.types, i) {
+                        repl[i as usize] = Some(first);
+                        changed = true;
+                        continue;
+                    }
+                } else if unchanging {
                     match known.get_or_insert(&self.insts, &self.types, i) {
                         Lookup::Hit(first) => {
                             repl[i as usize] = Some(first);
@@ -1504,8 +1593,6 @@ impl Module {
                 blk.phis.clear();
             }
         }
-        self.drop_unused_functions();
-        self.drop_unused_tables();
     }
 
     /// See [`Usage`]: over the blocks reached from the entry.
@@ -1724,6 +1811,113 @@ mod tests {
         })
     }
 
+    fn raw_load_fixture(reads: &[u32], original_mask: u8, structured: bool) -> (crate::emit::shader::Shader, u32) {
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let iu = s.m.undef(s.t.i32);
+        let mask = s.m.i8(original_mask);
+        let one = s.m.i8(1);
+        let four = s.m.i32(4);
+        let offset = if structured { zero } else { iu };
+        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, zero, offset, mask, four]);
+        let V::Inst(id) = r else { panic!("load") };
+        for n in 0..4 {
+            s.m.extract(b, r, n);
+        }
+        for (i, &n) in reads.iter().enumerate() {
+            let v = s.m.extract(b, r, n);
+            let v = if n < 4 { s.m.cast(b, Cast::Bitcast, v, s.t.i32) } else { v };
+            let off = s.m.i32(i as u32 * 4);
+            s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, off, iu, v, iu, iu, iu, one, four]);
+        }
+        s.m.terminate(b, Term::Ret);
+        (s, id)
+    }
+
+    #[test]
+    fn raw_buffer_load_trims_only_unobserved_trailing_components() {
+        for (reads, original, structured, expected) in [
+            (&[0][..], 15, false, 1),
+            (&[1][..], 15, false, 3),
+            (&[0, 2][..], 15, false, 7),
+            (&[3][..], 15, false, 15),
+            (&[0, 4][..], 15, false, 15),
+            (&[0][..], 3, false, 1),
+            (&[0][..], 15, true, 15),
+            (&[2][..], 3, false, 3),
+            (&[0][..], 5, false, 5),
+        ] {
+            let (mut s, id) = raw_load_fixture(reads, original, structured);
+            s.m.optimise(DEAD);
+            let Op::Call(_, args) = &s.m.insts[id as usize].op else { panic!("load") };
+            assert_eq!(s.m.int_k(args[4]), Some((8, expected)), "reads={reads:?}, original={original}");
+        }
+    }
+
+    #[test]
+    fn raw_buffer_load_component_budget_is_measurably_reduced() {
+        let mut before = 0u32;
+        let mut after = 0u32;
+        for reads in [&[0][..], &[0, 1], &[0, 2], &[3], &[0, 4]] {
+            let (mut s, id) = raw_load_fixture(reads, 15, false);
+            before += 4;
+            s.m.optimise(ALL);
+            let Op::Call(_, args) = &s.m.insts[id as usize].op else { panic!("load") };
+            after += s.m.int_k(args[4]).unwrap().1.count_ones();
+        }
+        assert_eq!((before, after), (20, 14));
+        eprintln!("synthetic raw load component budget: {before} -> {after} (30% fewer requested dwords)");
+    }
+
+    #[test]
+    fn raw_buffer_load_narrowing_reuses_existing_scalar_read() {
+        let (mut s, _) = raw_load_fixture(&[0], 15, false);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let one = s.m.i8(1);
+        let four = s.m.i32(4);
+        let iu = s.m.undef(s.t.i32);
+        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, zero, iu, one, four]);
+        let v = s.m.extract(b, r, 0);
+        let v = s.m.cast(b, Cast::Bitcast, v, s.t.i32);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, four, iu, v, iu, iu, iu, one, four]);
+        let load_count = |m: &Module| m.blocks.iter().flat_map(|b| &b.body).filter(|&&i| {
+            matches!(&m.insts[i as usize].op, Op::Call(f, _) if m.funcs[*f as usize].name == "dx.op.rawBufferLoad.f32")
+        }).count();
+        s.m.optimise(ALL);
+        assert_eq!(load_count(&s.m), 2, "the intervening UAV store may alias the load");
+        let (mut s, _) = raw_load_fixture(&[0], 15, false);
+        let b = s.entry;
+        let h_srv = s.root_srv_handle(0);
+        let h_uav = s.root_uav_handle(1);
+        let zero = s.m.i32(0);
+        let one = s.m.i8(1);
+        let four = s.m.i32(4);
+        let iu = s.m.undef(s.t.i32);
+        let r = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &[h_srv, zero, iu, one, four]);
+        let V::Inst(id) = r else { panic!("load") };
+        let body = &mut s.m.blocks[b].body;
+        body.retain(|&i| i != id);
+        let first_store = body.iter().position(|&i| matches!(s.m.insts[i as usize].op, Op::Call(f, _) if s.m.funcs[f as usize].name == "dx.op.rawBufferStore.i32")).unwrap();
+        body.insert(first_store, id);
+        let v = s.m.extract(b, r, 0);
+        let v = s.m.cast(b, Cast::Bitcast, v, s.t.i32);
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, s.t.void, 140, &[h_uav, four, iu, v, iu, iu, iu, one, four]);
+        s.m.optimise(ALL);
+        assert_eq!(load_count(&s.m), 1, "the two same-address reads need only one narrow load");
+        #[cfg(windows)]
+        if let Ok(mut validator) = crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref()) {
+            let (fixture, _) = raw_load_fixture(&[0], 15, false);
+            validator.validate(&mut fixture.finish()).expect("narrowed buffer load DXIL");
+        }
+    }
+
     #[test]
     fn integer_cast_chain_folding_preserves_sign_and_low_bits() {
         let mut m = Module::default();
@@ -1837,6 +2031,31 @@ mod tests {
         }
         assert_eq!(set.len, 0);
         assert!(ref_map.is_empty());
+    }
+
+    #[test]
+    fn local_reuse_rematerializes_cheap_ops_without_repeating_expensive_ops() {
+        fn sample(passes: u32) -> (bool, bool, bool) {
+            let mut m = Module::default();
+            let ty = m.int(32);
+            let entry = m.new_block();
+            let child = m.new_block();
+            let ptr = m.global("input", ty, 0);
+            let x = m.load(entry, ptr);
+            let y = m.i32(3);
+            m.bin(entry, Bin::Add, x, y);
+            m.bin(entry, Bin::UDiv, x, y);
+            m.terminate(entry, Term::Br(child));
+            let V::Inst(add) = m.bin(child, Bin::Add, x, y) else { panic!("add"); };
+            let V::Inst(duplicate) = m.bin(child, Bin::Add, x, y) else { panic!("duplicate"); };
+            let V::Inst(divide) = m.bin(child, Bin::UDiv, x, y) else { panic!("divide"); };
+            m.terminate(child, Term::Ret);
+            m.merge(passes);
+            let body = &m.blocks[child].body;
+            (body.contains(&add), body.contains(&duplicate), body.contains(&divide))
+        }
+        assert_eq!(sample(REUSE), (false, false, false));
+        assert_eq!(sample(REUSE | LOCAL_REUSE), (true, false, false));
     }
 
     fn branch_phi_fixture(read_both: bool) -> (Module, u32, V, V) {

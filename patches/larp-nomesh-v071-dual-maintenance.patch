@@ -1,0 +1,633 @@
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 8df4b91..36fd468 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -1463,15 +1463,11 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
+ /// Told when [`Presenting::waiting`] gains a picture.
+ static WAITING: Condvar = Condvar::new();
+ 
+-fn completed_fence(value: u64) -> Option<u64> {
+-    (value != u64::MAX).then_some(value)
+-}
+-
+ #[test]
+ fn frame_generation_fence_removal_is_not_completion() {
+-    assert_eq!(completed_fence(0), Some(0));
+-    assert_eq!(completed_fence(42), Some(42));
+-    assert_eq!(completed_fence(u64::MAX), None);
++    assert_eq!(crate::fence::completed_fence(0), Some(0));
++    assert_eq!(crate::fence::completed_fence(42), Some(42));
++    assert_eq!(crate::fence::completed_fence(u64::MAX), None);
+ }
+ 
+ fn matching_hudless(picture: InputShape, hudless: InputShape) -> bool {
+@@ -1555,7 +1551,7 @@ impl Presenting {
+     /// of ours that has run lands its marks, in the order the lists ran.
+     /// (A list landed already lands nothing.)
+     fn completed(&self) -> u64 {
+-        completed_fence(unsafe { self.fence.GetCompletedValue() }).unwrap_or_else(|| {
++        crate::fence::completed_fence(unsafe { self.fence.GetCompletedValue() }).unwrap_or_else(|| {
+             crate::host::fail(format_args!("frame generation: fence reports device removal"));
+         })
+     }
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 3b9698e..e343db7 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -6496,7 +6496,9 @@ impl State {
+         } else {
+             (args_base, 0u32, 0u32)
+         };
+-        if let Some(fast) = emu.fast.as_ref()
++        let split = single_fast && emu.batch_safe && crate::mesh_emu::split_indirect_asked();
++        if !split
++            && let Some(fast) = emu.fast.as_ref()
+             && emu.fast_indirect_safe
+             && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
+             && let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info))
+@@ -6504,7 +6506,7 @@ impl State {
+             return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
+         }
+         let batching = crate::mesh_emu::batch_enabled();
+-        let can_batch = single_fast
++        let can_batch = !split && single_fast
+             && crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
+             && emu.batch_safe;
+ 
+@@ -6582,162 +6584,165 @@ impl State {
+         self.sync_mesh_emu_flush(list);
+ 
+ 
+-        let slot = bufs.next_slot();
+         let l = &list.list;
+-        crate::mesh_emu::uav_barrier_all(l);
+-        let ind_before = list.mesh_emu_take_indirect(slot.index);
+-        let out_before = list.mesh_emu_take_output(slot.index);
+-        if single_fast {
+-            crate::mesh_emu::transitions(
+-                l,
+-                &[
+-                    (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+-                    (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+-                ],
+-            );
+-            let fast_consts: [u32; 4] = [cap, emu.info.max_primitives, args_off, 0];
+-            // SAFETY: an open list with live fast prep root signature, PSO and buffers.
+-            unsafe {
+-                l.SetComputeRootSignature(&bufs.prep_fast_root);
+-                l.SetPipelineState(&bufs.prep_fast_pso);
+-                l.SetComputeRoot32BitConstants(0, 4, fast_consts.as_ptr().cast(), 0);
+-                l.SetComputeRootShaderResourceView(1, args_base);
+-                l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+-                crate::mesh_emu::note_dred(list, || format!(
+-                    "mesh_emu prep immediate slot={} args={:#x}+{} cap={} {}",
+-                    slot.index, args_base, args_off, cap, p.name
+-                ));
+-                l.Dispatch(1, 1, 1);
++        for first_group in crate::mesh_emu::indirect_chunk_bases(cap, split) {
++            let slot = bufs.next_slot();
++            crate::mesh_emu::uav_barrier_all(l);
++            let ind_before = list.mesh_emu_take_indirect(slot.index);
++            let out_before = list.mesh_emu_take_output(slot.index);
++            if single_fast {
++                crate::mesh_emu::transitions(
++                    l,
++                    &[
++                        (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                        (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                    ],
++                );
++                let fast_consts: [u32; 4] = [cap, emu.info.max_primitives, args_off, first_group];
++                // SAFETY: an open list with live fast prep root signature, PSO and buffers.
++                unsafe {
++                    l.SetComputeRootSignature(&bufs.prep_fast_root);
++                    l.SetPipelineState(&bufs.prep_fast_pso);
++                    l.SetComputeRoot32BitConstants(0, 4, fast_consts.as_ptr().cast(), 0);
++                    l.SetComputeRootShaderResourceView(1, args_base);
++                    l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
++                    crate::mesh_emu::note_dred(list, || format!(
++                        "mesh_emu prep immediate slot={} args={:#x}+{} cap={} {}",
++                        slot.index, args_base, args_off, cap, p.name
++                    ));
++                    l.Dispatch(1, 1, 1);
++                }
++                crate::mesh_emu::transition(
++                    l,
++                    &slot.indirect,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
++                );
++            } else {
++                let map_before = list.mesh_emu_take_slot_map(slot.index);
++                crate::mesh_emu::transitions(
++                    l,
++                    &[
++                        (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                        (&slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                        (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
++                    ],
++                );
++                let prep_consts: [u32; 8] = [
++                    safe_max,
++                    stride,
++                    cap,
++                    emu.info.max_primitives,
++                    args_off,
++                    count_off,
++                    has_count,
++                    0,
++                ];
++                // SAFETY: an open list with live prep root signature, PSO and buffers.
++                unsafe {
++                    l.SetComputeRootSignature(&bufs.prep_root);
++                    l.SetPipelineState(&bufs.prep_pso);
++                    l.SetComputeRoot32BitConstants(0, 8, prep_consts.as_ptr().cast(), 0);
++                    l.SetComputeRootShaderResourceView(1, args_base);
++                    l.SetComputeRootShaderResourceView(2, count_base);
++                    l.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
++                    l.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
++                    crate::mesh_emu::note_dred(list, || format!(
++                        "mesh_emu prep immediate slot={} args={:#x}+{} cap={} {}",
++                        slot.index, args_base, args_off, cap, p.name
++                    ));
++                    l.Dispatch(1, 1, 1);
++                }
++                crate::mesh_emu::transitions(
++                    l,
++                    &[
++                        (&slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
++                        (&slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
++                    ],
++                );
+             }
+-            crate::mesh_emu::transition(
+-                l,
+-                &slot.indirect,
+-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+-            );
+-        } else {
+-            let map_before = list.mesh_emu_take_slot_map(slot.index);
+-            crate::mesh_emu::transitions(
+-                l,
+-                &[
+-                    (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+-                    (&slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+-                    (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+-                ],
+-            );
+-            let prep_consts: [u32; 8] = [
+-                safe_max,
+-                stride,
+-                cap,
+-                emu.info.max_primitives,
+-                args_off,
+-                count_off,
+-                has_count,
+-                0,
+-            ];
+-            // SAFETY: an open list with live prep root signature, PSO and buffers.
++            self.host_roots[1] = 0;
++            self.host_pipeline = 0;
++
++            if !self.bind_inner(
++                list,
++                p,
++                &emu.cs_pso,
++                &emu.cs_root,
++                std::slice::from_ref(&emu.cs_stage),
++                false,
++                true,
++            ) {
++                crate::mesh_emu::transition(
++                    l,
++                    &slot.output,
++                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
++                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
++                );
++                return false;
++            }
++            if emu.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
++            // SAFETY: an open list with `emu.cs_root` bound and live indirect buffers.
+             unsafe {
+-                l.SetComputeRootSignature(&bufs.prep_root);
+-                l.SetPipelineState(&bufs.prep_pso);
+-                l.SetComputeRoot32BitConstants(0, 8, prep_consts.as_ptr().cast(), 0);
+-                l.SetComputeRootShaderResourceView(1, args_base);
+-                l.SetComputeRootShaderResourceView(2, count_base);
+-                l.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
+-                l.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
++                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
++                if let Some(base_param) = emu.cs_base_param {
++                    let base_val = if single_fast {
++                        first_group
++                    } else {
++                        larp_shader::emit::INDIRECT_SLOT_MAP_FLAG
++                    };
++                    l.SetComputeRoot32BitConstant(base_param, base_val, 0);
++                }
++                if let Some(map_param) = emu.cs_map_param {
++                    let map_va = if single_fast {
++                        bufs.dummy_srv_va
++                    } else {
++                        slot.slot_map_va
++                    };
++                    l.SetComputeRootShaderResourceView(map_param, map_va);
++                }
+                 crate::mesh_emu::note_dred(list, || format!(
+-                    "mesh_emu prep immediate slot={} args={:#x}+{} cap={} {}",
+-                    slot.index, args_base, args_off, cap, p.name
++                    "mesh_emu cs immediate slot={} out={:#x} ind={:#x} cap={} {}",
++                    slot.index, slot.output_va, slot.indirect_va, cap, p.name
+                 ));
+-                l.Dispatch(1, 1, 1);
++                l.ExecuteIndirect(
++                    &bufs.dispatch_sig,
++                    1,
++                    &slot.indirect,
++                    crate::mesh_emu::INDIRECT_DISPATCH_OFFSET,
++                    None,
++                    0,
++                );
+             }
+-            crate::mesh_emu::transitions(
+-                l,
+-                &[
+-                    (&slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+-                    (&slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+-                ],
+-            );
+-        }
+-        self.host_roots[1] = 0;
+-        self.host_pipeline = 0;
+ 
+-        if !self.bind_inner(
+-            list,
+-            p,
+-            &emu.cs_pso,
+-            &emu.cs_root,
+-            std::slice::from_ref(&emu.cs_stage),
+-            false,
+-            true,
+-        ) {
+             crate::mesh_emu::transition(
+                 l,
+                 &slot.output,
+                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+             );
+-            return false;
+-        }
+-        if emu.pruned_outputs { crate::benchmark::mesh_pruned_draw(); }
+-        // SAFETY: an open list with `emu.cs_root` bound and live indirect buffers.
+-        unsafe {
+-            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+-            if let Some(base_param) = emu.cs_base_param {
+-                let base_val = if single_fast {
+-                    0
+-                } else {
+-                    larp_shader::emit::INDIRECT_SLOT_MAP_FLAG
+-                };
+-                l.SetComputeRoot32BitConstant(base_param, base_val, 0);
++
++            if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
++                return false;
+             }
+-            if let Some(map_param) = emu.cs_map_param {
+-                let map_va = if single_fast {
+-                    bufs.dummy_srv_va
+-                } else {
+-                    slot.slot_map_va
+-                };
+-                l.SetComputeRootShaderResourceView(map_param, map_va);
++            // SAFETY: an open list with `p.pso` bound and live indirect draw args.
++            unsafe {
++                crate::mesh_emu::note_dred(list, || format!(
++                    "mesh_emu draw immediate indirect slot={} out={:#x} ind={:#x} cap={} max_prims={} stride={} {}",
++                    slot.index, slot.output_va, slot.indirect_va, cap, emu.info.max_primitives, emu.info.group_bytes(), p.name
++                ));
++                if !crate::mesh_emu::skip_draw() {
++                    l.ExecuteIndirect(
++                        &bufs.draw_sig,
++                        1,
++                        &slot.indirect,
++                        crate::mesh_emu::INDIRECT_DRAW_OFFSET,
++                        None,
++                        0,
++                    );
++                }
+             }
+-            crate::mesh_emu::note_dred(list, || format!(
+-                "mesh_emu cs immediate slot={} out={:#x} ind={:#x} cap={} {}",
+-                slot.index, slot.output_va, slot.indirect_va, cap, p.name
+-            ));
+-            l.ExecuteIndirect(
+-                &bufs.dispatch_sig,
+-                1,
+-                &slot.indirect,
+-                crate::mesh_emu::INDIRECT_DISPATCH_OFFSET,
+-                None,
+-                0,
+-            );
+-        }
+ 
+-        crate::mesh_emu::transition(
+-            l,
+-            &slot.output,
+-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+-        );
+-
+-        if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
+-            return false;
+-        }
+-        // SAFETY: an open list with `p.pso` bound and live indirect draw args.
+-        unsafe {
+-            crate::mesh_emu::note_dred(list, || format!(
+-                "mesh_emu draw immediate indirect slot={} out={:#x} ind={:#x} cap={} max_prims={} stride={} {}",
+-                slot.index, slot.output_va, slot.indirect_va, cap, emu.info.max_primitives, emu.info.group_bytes(), p.name
+-            ));
+-            if !crate::mesh_emu::skip_draw() {
+-                l.ExecuteIndirect(
+-                    &bufs.draw_sig,
+-                    1,
+-                    &slot.indirect,
+-                    crate::mesh_emu::INDIRECT_DRAW_OFFSET,
+-                    None,
+-                    0,
+-                );
+-            }
+         }
+ 
+         if self.topology_set && self.topology != 4 {
+diff --git a/crates/larp-gpu/src/fence.rs b/crates/larp-gpu/src/fence.rs
+index e7e3271..f717a58 100644
+--- a/crates/larp-gpu/src/fence.rs
++++ b/crates/larp-gpu/src/fence.rs
+@@ -422,3 +422,22 @@ mod tests {
+         }
+     }
+ }
++
++
++pub(crate) fn completed_fence(value: u64) -> Option<u64> {
++    (value != u64::MAX).then_some(value)
++}
++
++pub(crate) fn host_completed(fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence) -> u64 {
++    completed_fence(unsafe { fence.GetCompletedValue() }).unwrap_or_else(|| {
++        crate::host::fail(format_args!("host fence reports device removal"));
++    })
++}
++
++#[cfg(test)]
++#[test]
++fn device_removal_is_not_fence_completion() {
++    assert_eq!(completed_fence(0), Some(0));
++    assert_eq!(completed_fence(u64::MAX - 1), Some(u64::MAX - 1));
++    assert_eq!(completed_fence(u64::MAX), None);
++}
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 39481f0..ed1f00d 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2067,7 +2067,7 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
+     let reached = |fence: &ID3D12Fence, value: u64| {
+         // SAFETY: a plain query; the fence and this thread's event.
+         unsafe {
+-            if fence.GetCompletedValue() < value && fence.SetEventOnCompletion(value, event).is_ok() {
++            if crate::fence::host_completed(fence) < value && fence.SetEventOnCompletion(value, event).is_ok() {
+                 WaitForSingleObject(event, INFINITE);
+             }
+         }
+@@ -2086,7 +2086,7 @@ fn card_clock_held(clock: &'static CardClock, queue: usize) {
+         };
+         reached(&clock.fences[queue], before);
+         // SAFETY: a plain query.
+-        if unsafe { clock.host[other].GetCompletedValue() } >= value {
++        if crate::fence::host_completed(&clock.host[other]) >= value {
+             continue;
+         }
+         {
+@@ -7685,6 +7685,10 @@ fn relay_worker() {
+                     .collect();
+                 // SAFETY: plain queries.
+                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
++                if completed.iter().any(|&value| crate::fence::completed_fence(value).is_none()) {
++                    drop(line);
++                    fail(format_args!("submission retirement: fence reports device removal"));
++                }
+                 let n = landable(&fences, completed);
+                 if n == 0 {
+                     // The first thing is a flight the card has not run.
+@@ -8953,7 +8957,7 @@ impl Host {
+         waited[queue] = value;
+         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+         // SAFETY: a plain query.
+-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
++        if crate::fence::host_completed(&self.copy_fence) >= value {
+             return;
+         }
+         // SAFETY: our queue and the copy queue's fence, at a value whose
+@@ -10661,7 +10665,7 @@ impl Host {
+     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
+         let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
+         // SAFETY: a plain query.
+-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
++        if value <= waited[queue] || crate::fence::host_completed(&self.fences[crate::queues::other(queue)]) >= value {
+             return false;
+         }
+         // SAFETY: our queue and the other queue's fence, at a value whose
+@@ -10813,7 +10817,7 @@ impl Host {
+             let other = crate::queues::other(queue);
+             let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[queue];
+             // SAFETY: a plain query.
+-            let done = unsafe { self.fences[other].GetCompletedValue() };
++            let done = crate::fence::host_completed(&self.fences[other]);
+             crate::queues::sent(queue, self.signalled[other].load(Ordering::Acquire) > waited.max(done));
+         }
+         #[cfg(not(feature = "diagnostics"))]
+@@ -10858,7 +10862,7 @@ impl Host {
+             return false;
+         }
+         // SAFETY: a plain query.
+-        let done = unsafe { self.fences[of].GetCompletedValue() };
++        let done = crate::fence::host_completed(&self.fences[of]);
+         latest > floor.max(done)
+     }
+ 
+@@ -10871,7 +10875,7 @@ impl Host {
+         let latest = self.signalled[of].load(Ordering::Acquire);
+         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
+         // SAFETY: a plain query.
+-        let done = unsafe { self.fences[of].GetCompletedValue() };
++        let done = crate::fence::host_completed(&self.fences[of]);
+         let floor = floor.max(done);
+         if latest <= floor {
+             return None;
+@@ -10993,7 +10997,7 @@ impl Host {
+         }
+         self.tiles_waited.store(value, Ordering::Relaxed);
+         // SAFETY: a plain query.
+-        if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
++        if crate::fence::host_completed(&self.tiles_fence) >= value {
+             return;
+         }
+         // SAFETY: our queue and a fence of ours, at a value whose signal is
+@@ -11120,7 +11124,7 @@ impl Host {
+         };
+         let Some((fence, value)) = mark else { return };
+         // SAFETY: a plain query.
+-        if unsafe { fence.GetCompletedValue() } >= value {
++        if crate::fence::host_completed(&fence) >= value {
+             return;
+         }
+         // SAFETY: our queue and the relay's fence, at a value whose signal
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index e328455..84b2784 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -390,6 +390,34 @@ pub(crate) fn note_dred(list: &crate::host::HostList, what: impl FnOnce() -> Str
+     list.note_op(what);
+ }
+ 
++pub(crate) fn split_indirect_asked() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("LARP_MESH_INDIRECT_SPLIT").is_some_and(|v| v == "1"))
++}
++
++pub(crate) fn indirect_chunk_bases(cap: u32, split: bool) -> impl Iterator<Item = u32> {
++    let step = cap.max(1);
++    let end = if split && cap != 0 { 65535 } else { 1 };
++    (0..end).step_by(step as usize)
++}
++
++#[cfg(test)]
++#[test]
++fn indirect_chunks_preserve_group_ids() {
++    for cap in [1u32, 7, 256, 4096, 65535] {
++        assert_eq!(indirect_chunk_bases(cap, false).collect::<Vec<_>>(), [0]);
++        for total in [0u32, 1, cap, 65534, 65535, 65536, u32::MAX] {
++            let emitted: Vec<u32> = indirect_chunk_bases(cap, true)
++                .flat_map(|base| {
++                    let count = if total <= 65535 { total.saturating_sub(base).min(cap) } else { 0 };
++                    base..base + count
++                }).collect();
++            let expected = if total <= 65535 { total } else { 0 };
++            assert_eq!(emitted, (0..expected).collect::<Vec<_>>());
++        }
++    }
++}
++
+ /// Returns whether 3-phase emulated mesh batching is enabled (default: on).
+ pub(crate) fn batch_enabled() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+@@ -1323,7 +1351,7 @@ cbuffer PrepFastArgs : register(b0) {
+     uint group_cap;
+     uint max_primitives;
+     uint args_offset;
+-    uint _pad;
++    uint first_group;
+ };
+ 
+ ByteAddressBuffer args_buf  : register(t0);
+@@ -1332,7 +1360,7 @@ RWByteAddressBuffer out_ind : register(u0);
+ [numthreads(1, 1, 1)]
+ void main() {
+     uint gx = args_buf.Load(args_offset);
+-    uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
++    uint emitted = (gx > first_group && gx <= 65535u) ? min(gx - first_group, group_cap) : 0u;
+     out_ind.Store3(0, uint3(emitted, 1, 1));
+     out_ind.Store4(16, uint4(emitted * max_primitives * 3, 1, 0, 0));
+     out_ind.Store(32, 0u);
+diff --git a/crates/larp-gpu/src/xess.rs b/crates/larp-gpu/src/xess.rs
+index 5fd61a2..39c4d02 100644
+--- a/crates/larp-gpu/src/xess.rs
++++ b/crates/larp-gpu/src/xess.rs
+@@ -372,6 +372,7 @@ struct Runtime {
+ 
+ #[derive(Default)]
+ struct State {
++    prebuilt: Option<u32>,
+     initialised: Option<u32>,
+     range: Option<([u32; 2], [u32; 2])>,
+     failed: bool,
+@@ -442,6 +443,10 @@ fn init_flags(ffx_flags: u32, exposure_texture: bool) -> u32 {
+     flags
+ }
+ 
++fn prebuild_flags(ffx_flags: u32) -> Option<u32> {
++    (ffx_flags & FFX_AUTO_EXPOSURE != 0).then(|| init_flags(ffx_flags, false))
++}
++
+ /// `ffxCreateContext` for XeSS: a runtime context for the title's flags and
+ /// sizes (`ffxCreateContextDescUpscale`: flags at 0x10, the largest render
+ /// size at 0x14, the output size at 0x1C).
+@@ -484,9 +489,20 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
+     }
+     // SAFETY: the context just made; a callback that lives for the program.
+     unsafe { (api.logging)(handle, 2, Some(log)) };
++    let mut state = State::default();
++    if let Some(flags) = prebuild_flags(flags) {
++        let result = unsafe { (api.build)(handle, std::ptr::null_mut(), false, flags) };
++        if result < SUCCESS {
++            once_failed("starting asynchronous pipeline build", result);
++            unsafe { (api.destroy)(handle) };
++            disable("XeSS pipeline creation failed");
++            return (ctx, FFX_ERROR);
++        }
++        state.prebuilt = Some(flags);
++    }
+     let runtime = Arc::new(Runtime {
+         handle,
+-        state: Mutex::new(State::default()),
++        state: Mutex::new(state),
+     });
+     CREATED.fetch_add(1, Relaxed);
+     ctx.runtime = Some(runtime);
+@@ -632,12 +648,20 @@ pub(crate) fn dispatch(
+                 disable("XeSS: no SDK quality preset supports the render dimensions");
+                 return Err("XeSS has no matching input-resolution preset");
+             };
+-            let built = unsafe { (api.build)(runtime.handle, std::ptr::null_mut(), true, flags) };
+-            if built < SUCCESS {
+-                s.failed = true;
+-                once_failed("building pipelines", built);
+-                disable("XeSS pipeline creation failed");
+-                return Err("XeSS pipeline creation failed");
++            if let Some(prebuilt) = s.prebuilt {
++                if prebuilt != flags {
++                    s.failed = true;
++                    disable("XeSS prebuilt pipeline flags mismatch");
++                    return Err("XeSS prebuilt pipeline flags mismatch");
++                }
++            } else {
++                let built = unsafe { (api.build)(runtime.handle, std::ptr::null_mut(), true, flags) };
++                if built < SUCCESS {
++                    s.failed = true;
++                    once_failed("building pipelines", built);
++                    disable("XeSS pipeline creation failed");
++                    return Err("XeSS pipeline creation failed");
++                }
+             }
+             let params = InitParams {
+                 output: ctx.output,
+@@ -820,6 +844,18 @@ pub(crate) fn report(frames: f64) -> String {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn prebuild_requires_identical_flags_for_either_exposure_input() {
++        for flags in 0..64 {
++            if let Some(prebuilt) = prebuild_flags(flags) {
++                assert_eq!(prebuilt, init_flags(flags, false));
++                assert_eq!(prebuilt, init_flags(flags, true));
++            } else {
++                assert_ne!(init_flags(flags, false), init_flags(flags, true));
++            }
++        }
++    }
++
+     #[test]
+     fn flags_follow_the_title() {
+         // The title's 0x29: HDR, inverted depth, auto exposure.

@@ -43,7 +43,7 @@ pub(crate) fn counts() -> (u64, u64) {
 
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
+/// program's key takes its own, [`cached`]), of this file (the entries' encoding),
 /// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
@@ -62,59 +62,65 @@ fn build() -> &'static [u8; 32] {
             hash.update(&(source.len() as u64).to_le_bytes());
             hash.update(source.as_bytes());
         }
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then), emulation/AMD workarounds, and the switches whose
-        // default differs under Wine (`LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`).
-        hash.update(&[
-            u8::from(larp_shader::emit::host_uses_wave32()),
-            u8::from(larp_shader::emit::host_wave64_only()),
-            if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
-            u8::from(larp_shader::emit::no_barycentrics()),
-        u8::from(larp_shader::emit::barycentrics_emulated()),
-            u8::from(larp_shader::emit::heap_first_lane_enabled()),
-            u8::from(larp_shader::emit::coherent_views_enabled()),
-            u8::from(larp_shader::emit::bvh_fences_enabled()),
-            u8::from(larp_shader::emit::mesh_position_guard_enabled()),
-            u8::from(larp_shader::emit::sites::missed()),
-            u8::from(larp_shader::emit::loop_exit()),
-            u8::from(larp_shader::emit::join_edges()),
-        ]);
-        hash.update(&larp_shader::emit::host_float_bits().to_le_bytes());
-        // And whether the host is NVIDIA's, whose graphics stages read user
-        // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
-        hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        hash.update(&[u8::from(larp_shader::emit::ps_keep_waterfall_enabled())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
-        // included (the host device is made by now, as for the fences above): nothing when
-        // it takes no program, so the keys of other hosts stay as they were.
-        if let Some(value) = larp_shader::emit::no_live_quads_key() {
-            hash.update(b"LARP_NO_LIVE_QUADS=");
-            hash.update(value.as_bytes());
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+        hash.update(&translation_settings());
         *hash.finalize().as_bytes()
     })
+}
+
+pub(crate) fn translation_settings() -> [u8; 32] {
+    translation_settings_for(larp_shader::emit::host_float_bits(), larp_shader::emit::host_wave64_only())
+}
+
+pub(crate) fn translation_settings_for(float_bits: u32, wave64_only: bool) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
+    // The view heap's limits follow from the host's regions, known once
+    // they are probed (as the shader cache's identity probes them).
+    crate::descriptor::host::probe_view_limit();
+    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
+    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
+    hash.update(&[
+        u8::from(larp_shader::emit::host_uses_wave32()),
+        u8::from(wave64_only),
+        if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
+        u8::from(larp_shader::emit::no_barycentrics()),
+        u8::from(larp_shader::emit::barycentrics_emulated()),
+        u8::from(larp_shader::emit::heap_first_lane_enabled()),
+        u8::from(larp_shader::emit::coherent_views_enabled()),
+        u8::from(larp_shader::emit::bvh_fences_enabled()),
+        u8::from(larp_shader::emit::mesh_position_guard_enabled()),
+        u8::from(larp_shader::emit::sites::missed()),
+        u8::from(larp_shader::emit::loop_exit()),
+        u8::from(larp_shader::emit::join_edges()),
+    ]);
+    if let Some(value) = larp_shader::emit::no_live_quads_key() {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
+    // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
+    // under another mode must not be reused.
+    hash.update(&float_bits.to_le_bytes());
+    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    hash.update(&[u8::from(larp_shader::emit::ps_keep_waterfall_enabled())]);
+    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
+    hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
+    for name in larp_shader::SWITCHES {
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name.as_bytes());
+        match std::env::var_os(name) {
+            Some(value) => {
+                let value = value.as_encoded_bytes();
+                hash.update(&[1]);
+                hash.update(&(value.len() as u64).to_le_bytes());
+                hash.update(value);
+            }
+            None => {
+                hash.update(&[0]);
+            }
+        }
+    }
+    *hash.finalize().as_bytes()
 }
 
 /// The translation of a console shader container, from the cache when
@@ -147,6 +153,27 @@ fn mesh_vertex_scope(rules: &[u8; 32], emu: &MeshEmu, ps: Option<&[u8]>) -> [u8;
         }
     }
     *hash.finalize().as_bytes()
+}
+
+pub(crate) fn mesh_output_pruned_shader(container: &[u8], emu: &MeshEmu, ps: Option<&[u8]>) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_output_pruned(c, emu, ps).map_err(|e| e.to_string());
+    if CACHE.get().is_none() { return translate(container); }
+    let scope = mesh_vertex_scope(&larp_shader::emit::rules_for(container), emu, ps);
+    translation_scoped(container, "mesh-output-pruned.dxil", &scope, translate)
+}
+
+pub(crate) fn mesh_fused_index_shader(container: &[u8], emu: &MeshEmu) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_fused_index(c, emu).map_err(|e| e.to_string());
+    if CACHE.get().is_none() { return translate(container); }
+    let scope = mesh_vertex_scope(&larp_shader::emit::rules_for(container), emu, None);
+    translation_scoped(container, "mesh-fused-index.dxil", &scope, translate)
+}
+
+pub(crate) fn mesh_depth_packed_shader(container: &[u8], emu: &MeshEmu) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| larp_shader::emit::translate_mesh_depth_packed(c, emu).map_err(|e| e.to_string());
+    if CACHE.get().is_none() { return translate(container); }
+    let scope = mesh_vertex_scope(&larp_shader::emit::rules_for(container), emu, None);
+    translation_scoped(container, "mesh-depth-packed.dxil", &scope, translate)
 }
 
 pub(crate) fn mesh_vertex_shader(container: &[u8], emu: &MeshEmu, ps: Option<&[u8]>, indexed: bool) -> Result<HostShader, String> {

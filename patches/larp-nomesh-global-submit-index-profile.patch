@@ -1,0 +1,540 @@
+diff --git a/crates/larp-gpu/src/benchmark.rs b/crates/larp-gpu/src/benchmark.rs
+index a9b9e2a..7d83b2f 100644
+--- a/crates/larp-gpu/src/benchmark.rs
++++ b/crates/larp-gpu/src/benchmark.rs
+@@ -12,11 +12,64 @@ struct Capture {
+     failed: bool,
+     phases: Option<BufWriter<std::fs::File>>,
+     phases_failed: bool,
++    cpu_path: std::path::PathBuf,
++    cpu: Option<BufWriter<std::fs::File>>,
++    cpu_failed: bool,
+ }
+ 
+ static CAPTURE: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
+ static FAST: AtomicU64 = AtomicU64::new(0);
+ static DROPPED: AtomicU64 = AtomicU64::new(0);
++const CPU_NAMES: [&str; 7] = ["submission", "plan_card_order", "late_blocked", "copyback_record", "mesh_batch_record", "heap_upload_send", "descriptor_sweep"];
++static CPU_NS: [AtomicU64; CPU_NAMES.len()] = [const { AtomicU64::new(0) }; CPU_NAMES.len()];
++static CPU_CALLS: [AtomicU64; CPU_NAMES.len()] = [const { AtomicU64::new(0) }; CPU_NAMES.len()];
++
++fn cpu_enabled() -> bool {
++    static ENABLED: OnceLock<bool> = OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("LARP_BENCH_CPU").is_some_and(|v| v == "1") && std::env::var_os("LARP_BENCH_CSV").is_some())
++}
++
++#[derive(Clone, Copy)]
++pub(crate) enum CpuPhase { Submission, Plan, Blocked, Copyback, Mesh, Upload, DescriptorSweep }
++
++pub(crate) struct CpuZone {
++    phase: usize,
++    started: Option<Instant>,
++}
++
++pub(crate) fn cpu_zone(phase: CpuPhase) -> CpuZone {
++    CpuZone { phase: phase as usize, started: cpu_enabled().then(Instant::now) }
++}
++
++impl Drop for CpuZone {
++    fn drop(&mut self) {
++        if let Some(start) = self.started {
++            CPU_NS[self.phase].fetch_add(start.elapsed().as_nanos().min(u64::MAX as u128) as u64, Relaxed);
++            CPU_CALLS[self.phase].fetch_add(1, Relaxed);
++        }
++    }
++}
++
++fn cpu_sample(c: &mut Capture, elapsed: u128) {
++    if !cpu_enabled() || c.cpu_failed { return; }
++    let result = (|| -> std::io::Result<()> {
++        if c.cpu.is_none() {
++            let mut file = BufWriter::new(OpenOptions::new().write(true).create_new(true).open(&c.cpu_path)?);
++            writeln!(file, "elapsed_us,phase,total_ns,total_calls")?;
++            c.cpu = Some(file);
++        }
++        let file = c.cpu.as_mut().unwrap();
++        for (i, name) in CPU_NAMES.iter().enumerate() {
++            writeln!(file, "{elapsed},{name},{},{}", CPU_NS[i].load(Relaxed), CPU_CALLS[i].load(Relaxed))?;
++        }
++        file.flush()
++    })();
++    if let Err(error) = result {
++        c.cpu_failed = true;
++        tracing::warn!(%error, "benchmark CPU phase capture failed");
++    }
++}
++
+ 
+ pub(crate) fn fast_draw() {
+     FAST.fetch_add(1, Relaxed);
+@@ -40,7 +93,7 @@ fn capture() -> Option<&'static Mutex<Capture>> {
+             tracing::warn!(?path, "benchmark CSV header could not be written");
+             return None;
+         }
+-        Some(Mutex::new(Capture { file, phase_path: std::path::PathBuf::from(path).with_extension("phases.csv"), start: Instant::now(), sampled: None, failed: false, phases: None, phases_failed: false }))
++        Some(Mutex::new(Capture { file, phase_path: std::path::PathBuf::from(&path).with_extension("phases.csv"), start: Instant::now(), sampled: None, failed: false, phases: None, phases_failed: false, cpu_path: std::path::PathBuf::from(path).with_extension("cpu.csv"), cpu: None, cpu_failed: false }))
+     }).as_ref()
+ }
+ 
+@@ -55,6 +108,7 @@ pub(crate) fn record(window: usize, now: Instant, interval: Duration) {
+         c.sampled = Some(now);
+         crate::host::host_if_initialized().and_then(|h| h.video_memory_groups())
+     } else { None };
++    if sample { cpu_sample(&mut c, elapsed); }
+     let fast = FAST.load(Relaxed);
+     let dropped = DROPPED.load(Relaxed);
+     let written = match memory {
+diff --git a/crates/larp-gpu/src/copyback.rs b/crates/larp-gpu/src/copyback.rs
+index 46061db..0706b1e 100644
+--- a/crates/larp-gpu/src/copyback.rs
++++ b/crates/larp-gpu/src/copyback.rs
+@@ -230,6 +230,7 @@ pub(crate) fn behind(
+     number: u64,
+     moved: &mut Vec<usize>,
+ ) -> Option<ID3D12CommandList> {
++    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Copyback);
+     let last = runs.last()?;
+     // The textures read through a buffer that the runs' lists wrote.
+     let kept = buffers::written(runs);
+@@ -245,8 +246,14 @@ pub(crate) fn behind(
+     // copy reads it, where those do not hold that, and back.
+     let mut to = Vec::new();
+     let mut from = Vec::new();
++    let mut seen = (kept.len() > 32).then(|| crate::host::FastSet::with_capacity_and_hasher(kept.len(), Default::default()));
+     for (i, (_, copy)) in kept.iter().enumerate() {
+-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
++        let first = if let Some(seen) = &mut seen {
++            seen.insert(Arc::as_ptr(copy) as usize)
++        } else {
++            first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize)
++        };
++        if !first {
+             continue;
+         }
+         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index e7b6d22..89e54dd 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -2215,6 +2215,7 @@ fn sweep_table_incremental(
+ /// the sets of threads that make views no more. Called before a submission
+ /// starts, by the thread that submits.
+ pub(crate) fn sweep() {
++    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::DescriptorSweep);
+     static SWEPT: AtomicU64 = AtomicU64::new(0);
+     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
+     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
+diff --git a/crates/larp-gpu/src/heapfeed.rs b/crates/larp-gpu/src/heapfeed.rs
+index d6909f0..96a9399 100644
+--- a/crates/larp-gpu/src/heapfeed.rs
++++ b/crates/larp-gpu/src/heapfeed.rs
+@@ -1796,6 +1796,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
+ /// pieces taken by `number`. The submission's queue goes behind them where
+ /// its lists are sent (`Host::behind_copies`).
+ pub(crate) fn send(host: &crate::host::Host, number: u64) {
++    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Upload);
+     let (queued, buffer) = {
+         let mut feed = feed();
+         QUEUED.store(false, Ordering::Release);
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 11da68b..e32d4e9 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -6351,9 +6351,10 @@ impl ReadSettle {
+             (line.written.clone(), line.by_copy.clone())
+         };
+         let (mut before, mut total) = (None, 0u64);
++        let mut other_writes = crate::write_ranges::OtherWrites::new(&by_copy);
+         for list in runs {
+             for step in &list.deferred().copies {
+-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
++                if before.is_none() && blocked_by_steps(&written, &mut other_writes, std::iter::once(step)).is_some() {
+                     before = Some(total);
+                     read_first(step, &written, &by_copy);
+                 }
+@@ -6642,6 +6643,7 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
+ /// [`refresh_late`]); and, with [`fill_late`], counts its fills that meet
+ /// a flight's writes now.
+ fn plan_card_order(runs: &[&HostList]) {
++    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Plan);
+     let _zone = larp_tracy::zone!("plan_card_order");
+     use std::sync::Arc;
+     PLANNED.with(|p| p.borrow_mut().clear());
+@@ -6656,21 +6658,20 @@ fn plan_card_order(runs: &[&HostList]) {
+         if line.written.is_empty() {
+             return;
+         }
+-        let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
++        let mut owners: FastMap<usize, Arc<crate::shadow::Shadow>> = FastMap::default();
+         for item in &line.line {
+             if let Late::Run(flight) = item {
+                 // (Closed ranges count as the copy's they came from.)
+                 for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
+                     let key = Arc::as_ptr(shadow) as usize;
+-                    if !owners.iter().any(|o| o.0 == key) {
+-                        owners.push((key, shadow.clone()));
+-                    }
++                    owners.entry(key).or_insert_with(|| shadow.clone());
+                 }
+             }
+         }
+         (line.written.clone(), line.by_copy.clone(), owners)
+     };
+     let any_written = |from: usize, to: usize| touches(&written, from, to);
++    let mut other_writes = crate::write_ranges::OtherWrites::new(&by_copy);
+     // The steps, one list after another: (list, step index, step address, kind,
+     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
+     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
+@@ -6731,11 +6732,7 @@ fn plan_card_order(runs: &[&HostList]) {
+         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
+         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
+     }
+-    let one_owner = |from: usize, to: usize| -> Option<usize> {
+-        let mut owners = by_copy.iter().filter(|&&(_, a, b)| a < to && from < b).map(|&(o, _, _)| o);
+-        let first = owners.next()?;
+-        owners.all(|o| o == first).then_some(first)
+-    };
++
+     // (Not the fed heap: the layer puts no copy of its own into it.)
+     let usable = |c: &crate::shadow::Shadow, from: usize, len: usize| {
+         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
+@@ -6762,7 +6759,7 @@ fn plan_card_order(runs: &[&HostList]) {
+                 if !any_written(src, src + len) {
+                     continue;
+                 }
+-                if let Some(owner) = one_owner(src, src + len)
++                if let Some(owner) = other_writes.unique_owner(src, src + len)
+                     && let Some(shadow) = crate::shadow::find(src as u64, len as u64)
+                     && key(&shadow) == owner
+                     && usable(&shadow, src, len)
+@@ -6792,7 +6789,7 @@ fn plan_card_order(runs: &[&HostList]) {
+                     if !usable(&source, src, len) || !usable(&dest, dst, len) || key(&source) == key(&dest) {
+                         return Err("the fed heap's copy, too short, or the same copy");
+                     }
+-                    if by_copy.iter().any(|&(o, a, b)| a < src + len && src < b && o != key(&source)) {
++                    if other_writes.overlaps(key(&source), src, src + len) {
+                         return Err("another copy's shaders write its source");
+                     }
+                     // The other steps over the destination's bytes. One before
+@@ -6874,7 +6871,7 @@ fn plan_card_order(runs: &[&HostList]) {
+                 }
+                 let (from, to) = (t.from, t.to);
+                 let mine = t.shadow_ptr;
+-                if !touches_other(&written, &by_copy, mine, from, to) {
++                if !any_written(from, to) || !other_writes.overlaps(mine, from, to) {
+                     continue;
+                 }
+                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
+@@ -6894,10 +6891,10 @@ fn plan_card_order(runs: &[&HostList]) {
+                         if o == 0 {
+                             return Err("a read-back writes those bytes");
+                         }
+-                        if by_copy.iter().any(|&(p, c, d)| p != o && c < b && a < d) {
++                        if other_writes.overlaps(o, a, b) {
+                             return Err("two copies' shaders write the same bytes");
+                         }
+-                        let source = owners.iter().find(|w| w.0 == o).map(|w| w.1.clone()).ok_or("the writing flight is being landed")?;
++                        let source = owners.get(&o).cloned().ok_or("the writing flight is being landed")?;
+                         if !usable(&source, a, b - a) || !usable(&copy, a, b - a) {
+                             return Err("the fed heap's copy, or too short");
+                         }
+@@ -7050,21 +7047,6 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+     ranges.get(at).is_some_and(|r| r.0 < to)
+ }
+ 
+-/// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
+-/// another host copy or to a read-back (`owner == 0`).
+-fn touches_other(
+-    written: &[(usize, usize)],
+-    by_copy: &[(usize, usize, usize)],
+-    copy: usize,
+-    from: usize,
+-    to: usize,
+-) -> bool {
+-    touches(written, from, to)
+-        && by_copy
+-            .iter()
+-            .any(|&(owner, a, b)| owner != copy && a < to && b > from)
+-}
+-
+ /// `ranges` with `more`, in order, joined where they overlap or touch.
+ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+@@ -7129,6 +7111,7 @@ fn flying() -> bool {
+ /// another host copy over the same bytes) and runs steps of ours that may
+ /// read or write it anywhere; what the flights write is not there yet.
+ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
++    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Blocked);
+     let _zone = larp_tracy::zone!("late_blocked");
+     let (written, by_copy) = {
+         let line = line();
+@@ -7147,7 +7130,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+ /// (`Step::HostRead`, run-first ordering).
+ fn blocked_by_steps<'a>(
+     written: &[(usize, usize)],
+-    by_copy: &[(usize, usize, usize)],
++    other_writes: &mut crate::write_ranges::OtherWrites<'_>,
+     steps: impl IntoIterator<Item = &'a Step>,
+ ) -> Option<(usize, Option<usize>)> {
+     if written.is_empty() {
+@@ -7181,7 +7164,7 @@ fn blocked_by_steps<'a>(
+                 if read_stat.is_none() && !planned(step) {
+                     let (from, to) = (*address, *address + *len);
+                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
+-                    if touches_other(written, by_copy, copy, from, to) {
++                    if any_written(from, to) && other_writes.overlaps(copy, from, to) {
+                         read_stat = Some(Some(17));
+                     }
+                 }
+@@ -7191,7 +7174,7 @@ fn blocked_by_steps<'a>(
+                 if read_stat.is_none() {
+                     let (from, to) = (*address, *address + *len);
+                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
+-                    if touches_other(written, by_copy, copy, from, to) {
++                    if any_written(from, to) && other_writes.overlaps(copy, from, to) {
+                         read_stat = Some(Some(17));
+                     }
+                 }
+@@ -7216,9 +7199,10 @@ fn blocked_by(
+         return None;
+     }
+     let mut read_stat: Option<Option<usize>> = None;
++    let mut other_writes = crate::write_ranges::OtherWrites::new(by_copy);
+     for list in runs {
+         let deferred = list.deferred();
+-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
++        if let Some((why, stat)) = blocked_by_steps(written, &mut other_writes, &deferred.copies) {
+             if why == WHY_RUN {
+                 return Some(WHY_RUN);
+             }
+@@ -11291,6 +11275,7 @@ impl Host {
+         queue: usize,
+         after: [u64; 2],
+     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
++        let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Submission);
+         let queue = if late { queue } else { crate::queues::GRAPHICS };
+         // Diagnostics, with the fed heap's check: the lists' host queue,
+         // for its lines (`crate::heapfeed::Reads::check`).
+diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
+index 5732a26..2a1392e 100644
+--- a/crates/larp-gpu/src/lib.rs
++++ b/crates/larp-gpu/src/lib.rs
+@@ -91,6 +91,7 @@ pub mod hdr;
+ pub mod hwinfo;
+ pub(crate) mod hudless;
+ mod host;
++mod write_ranges;
+ pub mod nvapi;
+ mod indirect;
+ pub mod list;
+diff --git a/crates/larp-gpu/src/mesh_emu.rs b/crates/larp-gpu/src/mesh_emu.rs
+index 63c6584..7060145 100644
+--- a/crates/larp-gpu/src/mesh_emu.rs
++++ b/crates/larp-gpu/src/mesh_emu.rs
+@@ -398,8 +398,9 @@ fn indexed_unpack_enabled_for(value: Option<&str>, batch: bool, compact: bool, w
+ }
+ 
+ pub(crate) fn indexed_unpack_enabled() -> bool {
+-    indexed_unpack_enabled_for(std::env::var("LARP_MESH_EMU_INDEXED").ok().as_deref(),
+-        batch_enabled(), compact_enabled(), crate::host::on_wine())
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| indexed_unpack_enabled_for(std::env::var("LARP_MESH_EMU_INDEXED").ok().as_deref(),
++        batch_enabled(), compact_enabled(), crate::host::on_wine()))
+ }
+ 
+ fn root_delta_enabled() -> bool {
+@@ -439,11 +440,12 @@ fn fast_enabled_for(value: Option<&str>, wine: bool, clear: bool) -> bool {
+ }
+ 
+ pub(crate) fn fast_enabled() -> bool {
+-    fast_enabled_for(
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| fast_enabled_for(
+         std::env::var("LARP_MESH_FAST").ok().as_deref(),
+         crate::host::on_wine(),
+         std::env::var_os("LARP_MESH_EMU_CLEAR").is_some_and(|v| v == "1"),
+-    )
++    ))
+ }
+ 
+ fn mesh_output_size_for(value: Option<&str>) -> Option<u64> {
+@@ -502,6 +504,7 @@ pub(crate) fn flush_batch(
+     items: &[PendingMeshDraw],
+     tail_om: &[OmChange],
+ ) {
++    let _cpu = crate::benchmark::cpu_zone(crate::benchmark::CpuPhase::Mesh);
+     if items.is_empty() {
+         apply_om(list, tail_om);
+         return;
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index 3100e3c..890872f 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -48,7 +48,7 @@ const RECORD: usize = 32;
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 28] = [
++const RUNTIME_ONLY: [&str; 29] = [
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+     "LARP_KEEP_DRAWN_PIPELINES",
+@@ -65,6 +65,7 @@ const RUNTIME_ONLY: [&str; 28] = [
+     "LARP_TRACY_WAIT",
+     "LARP_WARM_MANIFEST",
+     "LARP_BENCH_CSV",
++    "LARP_BENCH_CPU",
+     "LARP_SESSION_WATCH",
+     "LARP_STALL_S",
+     "LARP_STACKS",
+@@ -663,7 +664,7 @@ mod tests {
+     fn changing_tracy_settings_reuses_the_warm_manifest() {
+         let base = parts();
+         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1"), ("LARP_AMBIENT_COHERENT_GATHER", "1"), ("LARP_AMBIENT_WORLD_CACHE", "1"), ("LARP_AMBIENT_PROBE_GRID", "48"), ("LARP_AMBIENT_FAST_RESOLVE", "1"), ("LARP_AMBIENT_AO_TAPS", "8")] {
++        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_BENCH_CPU", "1"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1"), ("LARP_AMBIENT_COHERENT_GATHER", "1"), ("LARP_AMBIENT_WORLD_CACHE", "1"), ("LARP_AMBIENT_PROBE_GRID", "48"), ("LARP_AMBIENT_FAST_RESOLVE", "1"), ("LARP_AMBIENT_AO_TAPS", "8")] {
+             let mut recording = base.clone();
+             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+             let entries = decode(&bytes, &recording.identity())
+diff --git a/crates/larp-gpu/src/write_ranges.rs b/crates/larp-gpu/src/write_ranges.rs
+new file mode 100644
+index 0000000..2ee0e4e
+--- /dev/null
++++ b/crates/larp-gpu/src/write_ranges.rs
+@@ -0,0 +1,136 @@
++pub(crate) struct OtherWrites<'a> {
++    ranges: &'a [(usize, usize, usize)],
++    index: Option<Vec<(usize, usize, usize, usize)>>,
++    queries: usize,
++}
++
++impl<'a> OtherWrites<'a> {
++    pub(crate) fn new(ranges: &'a [(usize, usize, usize)]) -> Self {
++        Self { ranges, index: None, queries: 0 }
++    }
++
++    fn build(ranges: &[(usize, usize, usize)]) -> Vec<(usize, usize, usize, usize)> {
++        let mut sorted = ranges.to_vec();
++        sorted.sort_unstable_by_key(|r| r.1);
++        let mut index = Vec::with_capacity(sorted.len());
++        let (mut owner, mut longest, mut second) = (0, 0, 0);
++        for (o, start, end) in sorted {
++            if o == owner {
++                longest = longest.max(end);
++            } else if end > longest {
++                second = longest;
++                owner = o;
++                longest = end;
++            } else {
++                second = second.max(end);
++            }
++            index.push((start, owner, longest, second));
++        }
++        index
++    }
++
++    fn prefix(&mut self, to: usize) -> Option<(usize, usize, usize)> {
++        if self.ranges.len() >= 128 && self.index.is_none() {
++            self.queries += 1;
++            if self.queries >= 16 {
++                self.index = Some(Self::build(self.ranges));
++            }
++        }
++        if let Some(index) = &self.index {
++            let n = index.partition_point(|r| r.0 < to);
++            return Some(n.checked_sub(1).map_or((0, 0, 0), |i| {
++                let (_, owner, longest, second) = index[i];
++                (owner, longest, second)
++            }));
++        }
++        None
++    }
++
++    pub(crate) fn overlaps(&mut self, excluded: usize, from: usize, to: usize) -> bool {
++        if from >= to { return false; }
++        if let Some((owner, longest, second)) = self.prefix(to) {
++            return (if owner == excluded { second } else { longest }) > from;
++        }
++        self.ranges.iter().any(|&(owner, a, b)| owner != excluded && a < to && b > from)
++    }
++
++    pub(crate) fn unique_owner(&mut self, from: usize, to: usize) -> Option<usize> {
++        if from >= to { return None; }
++        if let Some((owner, longest, second)) = self.prefix(to) {
++            return (longest > from && second <= from).then_some(owner);
++        }
++        let mut owners = self.ranges.iter().filter(|&&(_, a, b)| a < to && b > from).map(|&(o, _, _)| o);
++        let first = owners.next()?;
++        owners.all(|o| o == first).then_some(first)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::OtherWrites;
++
++    fn reference(ranges: &[(usize, usize, usize)], owner: usize, a: usize, b: usize) -> bool {
++        a < b && ranges.iter().any(|&(o, start, end)| o != owner && start < b && end > a)
++    }
++
++    #[test]
++    fn indexed_queries_match_linear_scan() {
++        let mut seed = 7139u64;
++        let mut next = || {
++            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
++            (seed >> 32) as usize
++        };
++        for count in [0, 1, 127, 128, 129, 1024, 8192] {
++            let ranges: Vec<_> = (0..count).map(|_| {
++                let start = next() % 16384;
++                (next() % 32, start, start + 1 + next() % 512)
++            }).collect();
++            let mut index = OtherWrites::new(&ranges);
++            for _ in 0..8192 {
++                let from = next() % 16900;
++                let to = from + next() % 1024;
++                let owner = next() % 33;
++                assert_eq!(index.overlaps(owner, from, to), reference(&ranges, owner, from, to));
++                let mut owners = ranges.iter().filter(|&&(_, a, b)| from < to && a < to && b > from).map(|&(o, _, _)| o);
++                let expected = owners.next().filter(|&first| owners.all(|o| o == first));
++                assert_eq!(index.unique_owner(from,to),expected);
++            }
++            assert_eq!(index.index.is_some(), count >= 128);
++        }
++    }
++
++    #[test]
++    fn nested_single_owner_and_readback_ranges() {
++        let mut ranges = vec![(8, 0, 100), (2, 10, 30), (8, 20, 500), (0, 590, 610)];
++        ranges.extend((0..256).map(|i| (8, i, i+1)));
++        let mut index = OtherWrites::new(&ranges);
++        for _ in 0..32 {
++            for (owner, from, to) in [(8,30,590),(8,0,11),(8,600,602),(0,600,602),(2,30,31),(8,30,30),(8,29,30),(8,610,611)] {
++                assert_eq!(index.overlaps(owner,from,to),reference(&ranges,owner,from,to));
++            }
++        }
++    }
++
++    #[test]
++    fn compare_large_owner_only_workload() {
++        use std::hint::black_box;
++        use std::time::Instant;
++        let ranges: Vec<_> = (0..8192).map(|i| (1+i%2, i*64, i*64+32)).collect();
++        let queries: Vec<_> = (0..8192).map(|i| (1+i%2,i*64,i*64+32)).collect();
++        let mut linear = Vec::new();
++        let mut indexed = Vec::new();
++        for _ in 0..5 {
++            let start=Instant::now();
++            let a=queries.iter().filter(|&&(o,a,b)| reference(black_box(&ranges),o,a,b)).count();
++            linear.push(start.elapsed());
++            let start=Instant::now();
++            let mut ix=OtherWrites::new(black_box(&ranges));
++            let b=queries.iter().filter(|&&(o,a,b)| ix.overlaps(o,a,b)).count();
++            indexed.push(start.elapsed());
++            assert_eq!(black_box(a),black_box(b));
++        }
++        linear.sort_unstable();
++        indexed.sort_unstable();
++        println!("write-range query median linear {:.3} ms indexed {:.3} ms",linear[2].as_secs_f64()*1000.0,indexed[2].as_secs_f64()*1000.0);
++    }
++}

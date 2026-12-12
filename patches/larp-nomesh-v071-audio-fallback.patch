@@ -1,0 +1,30 @@
+diff --git a/crates/larp-hle/src/modules/dsp.rs b/crates/larp-hle/src/modules/dsp.rs
+index 7203635..0ef6425 100644
+--- a/crates/larp-hle/src/modules/dsp.rs
++++ b/crates/larp-hle/src/modules/dsp.rs
+@@ -83,7 +83,7 @@ impl Processing {
+         if !reverb || desc.frames != BLOCK_SIZE as u32 {
+             return Self::Dry;
+         }
+-        ConvolutionState::from_desc(desc).map_or(Self::Silence, Self::Convolution)
++        ConvolutionState::from_desc(desc).map_or(Self::Dry, Self::Convolution)
+     }
+ }
+ 
+@@ -222,7 +222,7 @@ pub extern "system" fn XDspActivate(
+     }
+     let processing = Processing::for_desc(desc, reverb_enabled());
+     if matches!(&processing, Processing::Dry) && reverb_enabled() {
+-        tracing::debug!(frames, channels, "audio DSP: using dry fallback for unsupported mono convolution block");
++        tracing::debug!(frames, channels, "audio DSP: using dry fallback for unsupported mono convolution block or missing IR");
+     } else if matches!(&processing, Processing::Silence) && kind == CONVOLUTION {
+         tracing::debug!(frames, channels, options, "audio DSP: unsupported convolution layout or missing IR; output is silent");
+     }
+@@ -385,6 +385,7 @@ mod tests {
+         for (kind, frames, channels, ir) in [
+             (CONVOLUTION, BLOCK_SIZE as u32, 2, &[][..]),
+             (CONVOLUTION, 0x200, 1, dummy_ir.as_slice()),
++            (CONVOLUTION, BLOCK_SIZE as u32, 1, &[][..]),
+             (2, BLOCK_SIZE as u32, 1, &[][..]),
+         ] {
+             let desc = test_desc(kind, frames, channels, ir);

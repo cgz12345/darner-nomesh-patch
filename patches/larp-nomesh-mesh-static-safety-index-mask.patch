@@ -1,0 +1,186 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 5234e33..4b15df7 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -5848,16 +5848,6 @@ impl State {
+         }
+     }
+ 
+-    fn mesh_emu_batch_safe(stage: &crate::pipeline::host::Stage) -> bool {
+-        let t = stage.translated();
+-        !t.stores
+-            && !t.stores_images
+-            && stage.root_uavs.is_empty()
+-            && !stage.plan.memory
+-            && !stage.plan.structures
+-            && !stage.heap_structures
+-            && !stage.walks_listed
+-    }
+ 
+     /// Pre-resolves all descriptor tables, root constants, and root CBV/SRV/Table
+     /// bindings for one read-only shader stage so it can be replayed inside a
+@@ -6034,8 +6024,7 @@ impl State {
+             return false;
+         }
+         if let Some(fast) = emu.fast.as_ref()
+-            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+-            && p.stages.iter().all(Self::mesh_emu_batch_safe)
++            && emu.batch_safe
+         {
+             let fast_cap = bufs.fast_group_cap(&emu.info);
+             if fast_cap != 0 {
+@@ -6044,8 +6033,7 @@ impl State {
+         }
+         let batching = crate::mesh_emu::batch_enabled();
+         let can_batch = crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
+-            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+-            && p.stages.iter().all(Self::mesh_emu_batch_safe);
++            && emu.batch_safe;
+ 
+         if can_batch {
+             self.ensure_mesh_emu_heaps(list);
+@@ -6492,9 +6480,7 @@ impl State {
+             (args_base, 0u32, 0u32)
+         };
+         if let Some(fast) = emu.fast.as_ref()
+-            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+-            && p.stages.iter().all(Self::mesh_emu_batch_safe)
+-            && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
++            && emu.fast_indirect_safe
+             && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
+             && let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info))
+         {
+@@ -6503,8 +6489,7 @@ impl State {
+         let batching = crate::mesh_emu::batch_enabled();
+         let can_batch = single_fast
+             && crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
+-            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+-            && p.stages.iter().all(Self::mesh_emu_batch_safe);
++            && emu.batch_safe;
+ 
+         if can_batch {
+             self.ensure_mesh_emu_heaps(list);
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 45d116f..416375d 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -546,6 +546,13 @@ impl Plan {
+ }
+ 
+ impl Stage {
++    fn mesh_batch_safe(&self) -> bool {
++        let t = self.translated();
++        !t.stores && !t.stores_images && self.root_uavs.is_empty()
++            && !self.plan.memory && !self.plan.structures
++            && !self.heap_structures && !self.walks_listed
++    }
++
+     pub(crate) fn translated(&self) -> &Translated {
+         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
+             .expect("host pipelines are made from translated shaders")
+@@ -582,6 +589,8 @@ fn mesh_fast_interface_matches(a: &larp_shader::emit::HostShader, b: &larp_shade
+ /// Compute + unpack-VS pipeline state for a mesh shader emulated on GPUs
+ /// without hardware mesh shaders (`LARP_MESH_EMULATION=1`).
+ pub(crate) struct EmulatedMeshPipeline {
++    pub(crate) batch_safe: bool,
++    pub(crate) fast_indirect_safe: bool,
+     pub(crate) info: larp_shader::emit::MeshEmu,
+     pub(crate) cs_pso: ID3D12PipelineState,
+     pub(crate) cs_root: ID3D12RootSignature,
+@@ -1234,6 +1243,8 @@ impl HostPipeline {
+                     used: std::sync::atomic::AtomicBool::new(false),
+                 })
+             })();
++            let batch_safe = cs_stage.mesh_batch_safe() && gfx_bound.iter().all(Stage::mesh_batch_safe);
++            let fast_indirect_safe = batch_safe && fast.as_ref().is_some_and(|f| f.gfx_stages.iter().all(Stage::mesh_batch_safe));
+             return Some(HostPipeline {
+                 compute: false,
+                 mesh: true,
+@@ -1250,6 +1261,8 @@ impl HostPipeline {
+                 quad_stage: quad_stage.is_some(),
+                 card_name: std::sync::OnceLock::new(),
+                 mesh_emu: Some(EmulatedMeshPipeline {
++                    batch_safe,
++                    fast_indirect_safe,
+                     info: emu_meta,
+                     cs_pso,
+                     cs_root,
+diff --git a/crates/larp-shader/src/emit/mesh_emu.rs b/crates/larp-shader/src/emit/mesh_emu.rs
+index 1eeee84..bbc76be 100644
+--- a/crates/larp-shader/src/emit/mesh_emu.rs
++++ b/crates/larp-shader/src/emit/mesh_emu.rs
+@@ -191,6 +191,14 @@ pub fn unpack_vertex_shader_indexed(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Re
+     unpack_vertex_shader_mode(emu, ps_dxil, true)
+ }
+ 
++fn packed_invalid_mask(max_vertices: u32) -> Option<u32> {
++    if !max_vertices.is_power_of_two() || max_vertices > 512 {
++        return None;
++    }
++    let lane = 0x1ff & !(max_vertices - 1);
++    Some(0x8000_0000 | lane | (lane << 10) | (lane << 20))
++}
++
+ fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: bool) -> Result<Vec<u8>, ShaderError> {
+     if emu.max_vertices == 0 || emu.max_primitives == 0 {
+         return Err(ShaderError::Unsupported {
+@@ -285,7 +293,14 @@ fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: boo
+             )
+         };
+         let packed = s.m.extract(e, idx_load, 0);
+-        let mut culled = s.m.cmp(e, pred::SLT, packed, zero_i);
++        let invalid_mask = packed_invalid_mask(emu.max_vertices);
++        let mut culled = if let Some(bits) = invalid_mask {
++            let bits = s.m.i32(bits);
++            let invalid = s.m.bin(e, Bin::And, packed, bits);
++            s.m.cmp(e, pred::NE, invalid, zero_i)
++        } else {
++            s.m.cmp(e, pred::SLT, packed, zero_i)
++        };
+         let mask = s.m.i32(0x1ff);
+         let max_vertices = s.m.i32(emu.max_vertices);
+         let mut indices = Vec::with_capacity(3);
+@@ -293,8 +308,10 @@ fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: boo
+             let shift = s.m.i32(k * 10);
+             let bits = s.m.bin(e, Bin::LShr, packed, shift);
+             let idx = s.m.bin(e, Bin::And, bits, mask);
+-            let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
+-            culled = s.m.bin(e, Bin::Or, culled, past);
++            if invalid_mask.is_none() {
++                let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
++                culled = s.m.bin(e, Bin::Or, culled, past);
++            }
+             indices.push(idx);
+         }
+ 
+@@ -942,6 +959,30 @@ mod tests {
+         assert_eq!(malformed.position_guard_layout(), None);
+     }
+ 
++    #[test]
++    fn packed_power_of_two_index_mask_matches_all_three_range_checks() {
++        for vertices in [1u32, 2, 4, 8, 16, 32, 64, 128, 256, 512] {
++            let mask = packed_invalid_mask(vertices).unwrap();
++            let reference = |v: u32| v & 0x8000_0000 != 0
++                || (0..3).any(|k| (v >> (k*10)) & 0x1ff >= vertices);
++            for lane in 0..3 {
++                for val in 0..1024 {
++                    let packed = val << (lane*10);
++                    assert_eq!(packed & mask != 0, reference(packed));
++                    assert_eq!((packed | 0x8000_0000) & mask != 0, reference(packed | 0x8000_0000));
++                }
++            }
++            let mut rng = 1u32;
++            for _ in 0..65536 {
++                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
++                assert_eq!(rng & mask != 0, reference(rng));
++            }
++        }
++        for v in [0, 3, 48, 63, 65, 511, 513, 1024] {
++            assert!(packed_invalid_mask(v).is_none());
++        }
++    }
++
+     #[test]
+     fn unpack_vs_depth_only_builds_valid_dxil_container() {
+         let emu = sample_emu();

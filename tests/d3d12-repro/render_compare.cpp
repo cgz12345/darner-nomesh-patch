@@ -196,7 +196,7 @@ static int compact_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
 static int ambient_history_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     constexpr UINT cx = 64, cy = 36, hx = 320, hy = 180, tx = 80, ty = 45;
     constexpr UINT cs = cx * cy, snap = 2*cs+1+25*cs, hist = snap+6, sd = hist+6,
-                   hd = sd+hx*hy, traced = hd+hx*hy, count = traced+tx*ty+3, ready = 160*90*3;
+                   hd = sd+hx*hy, traced = hd+hx*hy, count = traced+tx*ty+4, ready = 160*90*3;
     constexpr UINT64 bytes = UINT64(count)*16, pbytes = UINT64(ready+1)*16;
     auto raw = read("ambient_source.hlsl");
     std::string body(raw.begin(), raw.end());
@@ -244,6 +244,14 @@ void trace_blend_test() {
     cells[TRACE + 12] = float4(stable_miss(float4(4,4,4,1),float4(.1,.1,.1,1),.75),1);
     cells[TRACE + 13] = float4(stable_miss(float4(1,1,100,1),float4(.1,.1,.1,1),.75),1);
     cells[TRACE + 14] = float4(stable_miss(float4(4,4,4,1),0,.75),1);
+    cells[TRACE + 15] = float4(turn_hold(0, .5, .1, .1, .98, .05, true),
+        turn_hold(0, .5, .1, .1, 1, .05, true),
+        turn_hold(.04, .1, .1, .25, .98, .05, true),
+        turn_hold(.04, .5, .1, .1, .98, 2, true));
+    cells[TRACE + 16] = float4(turn_hold(.04, .5, .1, .6, .98, .05, true),
+        turn_hold(.04, .5, .1, .1, .2, .05, true),
+        turn_hold(.04, .5, .1, .1, .98, .05, false),
+        turn_hold(0, .1, .5, .1, .98, .05, true));
 }
 #endif
 )";
@@ -254,7 +262,7 @@ void trace_blend_test() {
     auto input = make(dev,D3D12_HEAP_TYPE_UPLOAD,buffer(bytes+pbytes+16),D3D12_RESOURCE_STATE_GENERIC_READ);
     auto output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(2*bytes+2*pbytes),D3D12_RESOURCE_STATE_COPY_DEST);
     auto mean_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(4*32),D3D12_RESOURCE_STATE_COPY_DEST);
-    auto blend_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(240),D3D12_RESOURCE_STATE_COPY_DEST);
+    auto blend_output = make(dev,D3D12_HEAP_TYPE_READBACK,buffer(272),D3D12_RESOURCE_STATE_COPY_DEST);
     void* mapped = nullptr;
     check(input->Map(0,nullptr,&mapped),"ambient input");
     std::memset(mapped,0,size_t(bytes+pbytes));
@@ -378,7 +386,7 @@ void trace_blend_test() {
     mean_sample(3);
     dispatch(blend.Get(),1,1);
     transition(cells.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
-    list->CopyBufferRegion(blend_output.Get(),0,cells.Get(),UINT64(traced)*16,240);
+    list->CopyBufferRegion(blend_output.Get(),0,cells.Get(),UINT64(traced)*16,272);
     check(list->Close(),"ambient close");
     ID3D12CommandList* lists[]={list.Get()}; queue->ExecuteCommandLists(1,lists);
     ComPtr<ID3D12Fence> fence; check(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence)),"ambient fence");
@@ -454,6 +462,10 @@ void trace_blend_test() {
     for (UINT c=0;c<3;++c)
         if (std::abs(mixed[48+c]-.075f)>1e-5f || std::abs(mixed[52+c]-.075f)>1e-5f || mixed[56+c]!=0.f)
             throw std::runtime_error("stable reflection must reject earlier bright/blue room and missing history");
+    const float turn_expected[]={.04f,0.f,.03375f,0.f,0.f,0.f,0.f,0.f};
+    for (UINT i=0;i<8;++i)
+        if (!std::isfinite(mixed[60+i]) || std::abs(mixed[60+i]-turn_expected[i])>1e-5f)
+            throw std::runtime_error("ambient turning hold bounds");
     blend_output->Unmap(0,nullptr);
     check(light_readback->Map(0,nullptr,&mapped),"ambient light readback");
     for (UINT y=0;y<36;++y) for (UINT x=0;x<64;++x) {
@@ -614,6 +626,7 @@ static int irradiance_miss_test(ID3D12Device* dev, ID3D12InfoQueue* info) {
     std::puts("WARP irradiance: both probe encodings write an unoccluded 0.5; inactive entries unchanged");
     return 0;
 }
+#include "frame_pipeline.inc"
 int main(int argc, char** argv) {
     try {
         ComPtr<ID3D12Debug> debug;
@@ -622,11 +635,16 @@ int main(int argc, char** argv) {
         ComPtr<IDXGIFactory4> factory;
         check(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory)), "factory");
         ComPtr<IDXGIAdapter> warp;
-        check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "WARP adapter");
+        if (argc == 7 && std::strcmp(argv[1], "--frame") == 0 && std::strncmp(argv[6], "hardware:", 9) == 0) {
+            check(factory->EnumAdapters(std::stoul(argv[6]+9), warp.GetAddressOf()), "hardware adapter");
+            DXGI_ADAPTER_DESC adapter{}; check(warp->GetDesc(&adapter), "adapter description");
+            std::fprintf(stderr, "Adapter vendor=%04x device=%04x\n", adapter.VendorId, adapter.DeviceId);
+        } else check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "WARP adapter");
         ComPtr<ID3D12Device> dev;
         check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&dev)), "WARP device");
         ComPtr<ID3D12InfoQueue> info;
         check(dev.As(&info), "info queue");
+        if (argc == 7 && std::strcmp(argv[1], "--frame") == 0) return frame_pipeline_test(dev.Get(), info.Get(), argv[2], argv[3], std::stoul(argv[4]), std::stoul(argv[5]));
         if (argc == 2 && std::strcmp(argv[1], "--compact") == 0) return compact_test(dev.Get(), info.Get());
         if (argc == 2 && std::strcmp(argv[1], "--ambient") == 0) return ambient_history_test(dev.Get(), info.Get());
         if (argc == 2 && std::strcmp(argv[1], "--irradiance") == 0) return irradiance_miss_test(dev.Get(), info.Get());

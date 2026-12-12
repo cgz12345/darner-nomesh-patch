@@ -39,6 +39,7 @@ def frame_metrics(frame_us):
     return {
         "frames": len(frame_us),
         "fps": 1_000_000 * len(frame_us) / sum(frame_us),
+        "mean_ms": statistics.mean(frame_us) / 1000,
         "one_percent_low_fps": 1_000_000 / statistics.mean(slow),
         "median_ms": percentile(frame_us, .5) / 1000,
         "p95_ms": percentile(frame_us, .95) / 1000,
@@ -54,7 +55,9 @@ def rows(path):
     with Path(path).open(encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
         expected = {"elapsed_us", "window", "frame_us", "local_used_bytes", "local_budget_bytes", "shared_used_bytes", "fast_draws_total", "dropped_draws_total"}
-        if set(reader.fieldnames or []) != expected:
+        optional = {"mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total", "mesh_fused_draws_total", "native_present_ok_total", "generated_present_ok_total", "present_nonzero_total"}
+        fields = set(reader.fieldnames or [])
+        if not expected <= fields <= expected | optional:
             raise ValueError(f"{path}: wrong frame CSV schema")
         for row in reader:
             if None in row or any(v is None for v in row.values()):
@@ -91,11 +94,17 @@ def summarize_frames(path, start_s, duration_s, window=None):
         if delta is None or abs((b - a) - delta) > 2:
             raise ValueError(f"{path}: interrupted frame sequence or incomplete CSV")
     metrics = frame_metrics(intervals)
-    for key in ("fast_draws_total", "dropped_draws_total"):
+    for key in ("fast_draws_total", "dropped_draws_total", "mesh_scoped_barriers_total", "mesh_pruned_draws_total", "mesh_indexed_draws_total", "mesh_fused_draws_total", "native_present_ok_total", "generated_present_ok_total", "present_nonzero_total"):
+        if key not in samples[0]:
+            continue
         series = [r[key] for r in samples]
         if None in series or series != sorted(series):
             raise ValueError(f"{path}: nonmonotonic {key}")
         metrics[key.removesuffix("_total")] = series[-1] - series[0]
+    if "native_present_ok" in metrics and "generated_present_ok" in metrics:
+        seconds = (times[-1] - times[0]) / 1e6
+        metrics["application_present_ok_fps"] = (metrics["native_present_ok"] + metrics["generated_present_ok"]) / seconds
+        metrics["explicit_generated_present_ok_fps"] = metrics["generated_present_ok"] / seconds
     metrics["dropped_per_frame"] = metrics["dropped_draws"] / len(intervals)
     mem = [r for r in in_range if r["local_used_bytes"] is not None and r["local_budget_bytes"] is not None and r["shared_used_bytes"] is not None]
     if len(mem) < max(2, math.floor(duration_s / 3)):
@@ -156,7 +165,7 @@ def log_metrics(path):
         text = Path(path).read_text(encoding="utf-16", errors="replace")
     fast = [(float(a), float(b)) for a, b in re.findall(r"fast_direct=([\d.]+), fast_indirect=([\d.]+)", text)]
     phases = {}
-    for name, value in re.findall(r"(mesh (?:fast )?(?:direct |indirect )?(?:prepare|compute|raster|compaction))\s+([\d.]+)\s+\(", text):
+    for name, value in re.findall(r"(mesh (?:fast |emulation )?(?:direct |indirect )?(?:prepare|compute|raster|compact(?:ion)?))\s+([\d.]+)\s+\(", text):
         phases.setdefault(name, []).append(float(value))
     dropped = [int(x) for x in re.findall(r"dropped per frame:\s*(\d+) without a host pipeline", text)]
     failures = re.findall(r"DEVICE_HUNG|DEVICE_REMOVED|DXGI_ERROR_DEVICE_RESET|0xc0000005|benchmark capture failed|mesh E2E D3D12 debug error", text, re.I)
@@ -202,12 +211,23 @@ def quality_ok(result, criteria):
     return all(result[k] <= criteria["max_" + k] for k in ("mae_8bit", "pixels_over_8_fraction", "different_pixel_fraction")) and min(result["reference_nonblack_fraction"], result["candidate_nonblack_fraction"]) >= visible
 
 
+def render_environment(env):
+    exact = {"LARP_AMBIENT", "LARP_FRAME_GENERATION", "LARP_UPSCALER", "LARP_RT", "LARP_RT_MISS",
+             "LARP_MESH_EMULATION", "LARP_SKIP_SHADOW_MESH", "LARP_SHADER_OPT", "LARP_HOST_FLOAT",
+             "LARP_MESH_FAST", "LARP_MESH_SCOPED_BARRIERS", "LARP_MESH_PRUNE_OUTPUTS", "LARP_MESH_INDIRECT_SPLIT", "LARP_KEPT_BY_HEAP", "LARP_KEPT_MIPS_MB",
+             "LARP_NO_BARYCENTRICS", "LARP_NO_LIVE_QUADS", "LARP_HEAP_FIRST_LANE", "LARP_ONE_QUEUE",
+             "LARP_D3D12_DEBUG", "LARP_D3D12_GBV", "LARP_D3D12_DRED"}
+    return {key: env[key] for key in sorted(env) if key in exact or key.startswith(("LARP_AMBIENT_", "LARP_MESH_EMU_"))}
+
+
 def record(args):
     scenario = read_json(args.scenario)
     validate_scenario(scenario)
     command = args.command[1:] if args.command and args.command[0] == "--" else args.command
     if args.duration < 10:
         raise ValueError("measurement must last at least 10 seconds")
+    if args.profile_mesh_pipelines and not args.profile:
+        raise ValueError("mesh pipeline profiling requires --profile")
     if not command:
         raise ValueError("missing launch command after --")
     directory = Path(args.run).resolve()
@@ -221,12 +241,15 @@ def record(args):
                 raise ValueError(f"{name}: golden image hash mismatch")
             golden_folder.mkdir(exist_ok=True)
             shutil.copyfile(golden, golden_folder / (name + ".png"))
-    manifest = {"scenario": scenario, "build": args.build, "mode": args.mode, "fast": args.fast, "profile": args.profile, "duration_s": args.duration, "command": command}
-    write_json(directory / "manifest.json", manifest)
+    manifest = {"scenario": scenario, "build": args.build, "mode": args.mode, "fast": args.fast, "mesh_scoped": args.mesh_scoped, "mesh_prune": args.mesh_prune, "mesh_indexed": args.mesh_indexed, "shader_opt": args.shader_opt, "host_float": args.host_float, "profile": args.profile, "profile_mesh_pipelines": args.profile_mesh_pipelines, "duration_s": args.duration, "command": command}
     env = os.environ.copy()
-    env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0"})
+    env.update({"LARP_BENCH_CSV": str(directory / "frames.csv"), "LARP_MESH_FAST": str(args.fast), "LARP_MESH_SCOPED_BARRIERS": str(args.mesh_scoped), "LARP_MESH_PRUNE_OUTPUTS": str(args.mesh_prune), "LARP_MESH_EMU_INDEXED": str(args.mesh_indexed), "LARP_SHADER_OPT": str(args.shader_opt), "LARP_HOST_FLOAT": str(args.host_float), "LARP_SKIP_SHADOW_MESH": "0", "LARP_FRAME_GENERATION": "off", "LARP_CARD_TIMES": "1" if args.profile else "0", "LARP_CARD_MESH_PIPELINES": "1" if args.profile_mesh_pipelines else "0", "LARP_BENCH_CPU": "1" if args.profile else "0"})
     for key in ("LARP_CAPTURE", "LARP_CAPTURE_FRAMES", "LARP_CAPTURE_WORLD", "LARP_DUMP_TARGETS"):
         env.pop(key, None)
+    manifest["render_env"] = render_environment(env)
+    if not args.profile and any(env.get(k) == "1" for k in ("LARP_D3D12_DEBUG", "LARP_D3D12_GBV", "LARP_D3D12_DRED")):
+        raise ValueError("debug layer, GPU validation and DRED must be disabled for headline frame timing")
+    write_json(directory / "manifest.json", manifest)
     print(f"Recording {directory}. When in the warmed-up scene, run mark from another terminal. Exit the game normally after the measurement.", flush=True)
     with (directory / "game.log").open("wb") as log:
         result = subprocess.run(command, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -268,6 +291,16 @@ def session(path, expected_mode):
     return directory, manifest, frame, log
 
 
+def build_profile(manifest):
+    return {"build": manifest["build"], "fast": manifest["fast"],
+            "mesh_scoped": manifest.get("mesh_scoped", 0),
+            "mesh_prune": manifest.get("mesh_prune", 0),
+            "mesh_indexed": manifest.get("mesh_indexed", 0),
+            "shader_opt": manifest.get("shader_opt", 127),
+            "host_float": manifest.get("host_float", 0),
+            "render_env": manifest.get("render_env", {})}
+
+
 def compare(args):
     if len(args.baseline) != len(args.candidate) or len(args.baseline) < 2:
         raise ValueError("at least two paired runs per mode are required; use ABBA order")
@@ -280,7 +313,7 @@ def compare(args):
     if any(m["profile"] for m in manifest_list):
         raise ValueError("profiling runs cannot be used for headline FPS comparison")
     for group in (reference, candidate):
-        if len({(r[1]["build"], r[1]["fast"]) for r in group}) != 1:
+        if any(build_profile(r[1]) != build_profile(group[0][1]) for r in group):
             raise ValueError("build or switch changed within a mode")
     failures, image_results, paired = [], [], []
     for i, (a, b) in enumerate(zip(reference, candidate), 1):
@@ -291,11 +324,29 @@ def compare(args):
                 failures.append(f"pair {i}: {r[1]['mode']} fast path not observed in measurement window")
             if not r[1]["fast"] and r[2]["fast_draws"]:
                 failures.append(f"pair {i}: unexpected fast path in {r[1]['mode']}")
+            if r[1].get("mesh_scoped", 0) and not r[2].get("mesh_scoped_barriers", 0):
+                failures.append(f"pair {i}: {r[1]['mode']} scoped barriers not observed in measurement window")
+            if not r[1].get("mesh_scoped", 0) and r[2].get("mesh_scoped_barriers", 0):
+                failures.append(f"pair {i}: unexpected scoped barriers in {r[1]['mode']}")
+            for switch, counter in (("mesh_prune", "mesh_pruned_draws"), ("mesh_indexed", "mesh_indexed_draws")):
+                enabled, active = r[1].get(switch, 0), r[2].get(counter, 0)
+                if enabled and not active:
+                    failures.append(f"pair {i}: {r[1]['mode']} {switch} not observed in measurement window")
+                if not enabled and active:
+                    failures.append(f"pair {i}: unexpected {switch} in {r[1]['mode']}")
+            fused = r[2].get("mesh_fused_draws", 0)
+            if r[1].get("mesh_indexed", 0) == 2 and not fused:
+                failures.append(f"pair {i}: {r[1]['mode']} fused mesh indexing not observed in measurement window")
+            if r[1].get("mesh_indexed", 0) != 2 and fused:
+                failures.append(f"pair {i}: unexpected fused mesh indexing in {r[1]['mode']}")
         if b[2]["dropped_per_frame"] > a[2]["dropped_per_frame"] + args.max_dropped_regression:
             failures.append(f"pair {i}: more dropped draws")
         paired.append({
             "pair": i, "baseline": a[2], "candidate": b[2], "baseline_log": a[3], "candidate_log": b[3],
             "fps_change_pct": 100 * (b[2]["fps"] / a[2]["fps"] - 1),
+            "mean_frame_ms_saved": a[2]["mean_ms"] - b[2]["mean_ms"],
+            "median_frame_ms_saved": a[2]["median_ms"] - b[2]["median_ms"],
+            "p99_frame_ms_saved": a[2]["p99_ms"] - b[2]["p99_ms"],
             "one_percent_low_change_pct": 100 * (b[2]["one_percent_low_fps"] / a[2]["one_percent_low_fps"] - 1),
             "local_peak_delta_mib": b[2]["peak_local_mib"] - a[2]["peak_local_mib"],
             "shared_peak_delta_mib": b[2]["peak_shared_mib"] - a[2]["peak_shared_mib"],
@@ -321,16 +372,62 @@ def compare(args):
             image_results.append({"pair": i, "name": name, **result, "pass": quality_pass})
             if not quality_pass:
                 failures.append(f"pair {i}: screenshot quality exceeded threshold: {name}")
-    headline = {k: statistics.median(r[k] for r in paired) for k in ("fps_change_pct", "one_percent_low_change_pct", "local_peak_delta_mib", "shared_peak_delta_mib")}
+    headline = {k: statistics.median(r[k] for r in paired) for k in ("fps_change_pct", "mean_frame_ms_saved", "median_frame_ms_saved", "p99_frame_ms_saved", "one_percent_low_change_pct", "local_peak_delta_mib", "shared_peak_delta_mib")}
     if min(r["fps_change_pct"] for r in paired) < args.min_fps_improvement:
         failures.append("FPS improvement is not repeatable at the requested threshold")
     if min(r["one_percent_low_change_pct"] for r in paired) < -args.max_low_regression:
         failures.append("1% low regression")
     if max(max(r["local_peak_delta_mib"], r["shared_peak_delta_mib"]) for r in paired) > args.max_memory_regression:
         failures.append("sampled peak VRAM/shared memory regression")
-    report = {"scenario": scenario, "headline": headline, "paired_runs": paired, "quality": image_results, "failures": failures, "pass": not failures}
+    report = {"scenario": scenario, "baseline_profile": build_profile(reference[0][1]),
+              "candidate_profile": build_profile(candidate[0][1]), "headline": headline,
+              "paired_runs": paired, "quality": image_results, "failures": failures, "pass": not failures}
     write_json(args.out, report)
     print(json.dumps({"headline": headline, "failures": failures, "pass": not failures}, indent=2))
+    return 0 if not failures else 1
+
+
+def suite(args):
+    if len(args.report) < 2:
+        raise ValueError("at least two independent scene reports required")
+    reports = [read_json(path) for path in args.report]
+    baseline, candidate = reports[0]["baseline_profile"], reports[0]["candidate_profile"]
+    gpu, driver = reports[0]["scenario"]["gpu"], reports[0]["scenario"]["driver"]
+    seen, scenes, failures = set(), [], []
+    for path, report in zip(args.report, reports):
+        scenario = report["scenario"]
+        name = scenario["scene"]
+        if name in seen:
+            raise ValueError(f"duplicate scene: {name}")
+        seen.add(name)
+        if (report["baseline_profile"], report["candidate_profile"]) != (baseline, candidate):
+            raise ValueError("suite builds or switches differ between scenes")
+        if (scenario["gpu"], scenario["driver"]) != (gpu, driver):
+            raise ValueError("suite hardware or driver differs between scenes")
+        pairs = report["paired_runs"]
+        if len(pairs) < 2:
+            raise ValueError(f"{name}: insufficient paired runs")
+        saved = [p["mean_frame_ms_saved"] for p in pairs]
+        speed = [p["fps_change_pct"] for p in pairs]
+        if not all(math.isfinite(v) for v in saved + speed):
+            raise ValueError(f"{name}: invalid measurement")
+        scenes.append({"scene": name, "settings": scenario["settings"], "resolution": scenario["resolution"],
+                       "median_mean_frame_ms_saved": statistics.median(saved),
+                       "worst_pair_mean_frame_ms_saved": min(saved),
+                       "median_fps_change_pct": statistics.median(speed),
+                       "worst_pair_fps_change_pct": min(speed),
+                       "baseline_mean_ms": statistics.median(p["baseline"]["mean_ms"] for p in pairs),
+                       "candidate_mean_ms": statistics.median(p["candidate"]["mean_ms"] for p in pairs),
+                       "report": str(path), "pass": report["pass"] and min(saved) > 0})
+        if not scenes[-1]["pass"]:
+            failures.append(f"{name}: scene failed quality/performance gate or regressed in at least one paired run")
+    result = {"gpu": gpu, "driver": driver, "baseline_profile": baseline, "candidate_profile": candidate,
+              "scene_count": len(scenes), "scenes": scenes,
+              "median_scene_ms_saved": statistics.median(s["median_mean_frame_ms_saved"] for s in scenes),
+              "worst_scene_pair_ms_saved": min(s["worst_pair_mean_frame_ms_saved"] for s in scenes),
+              "failures": failures, "pass": not failures}
+    write_json(args.out, result)
+    print(json.dumps(result, indent=2))
     return 0 if not failures else 1
 
 
@@ -365,6 +462,32 @@ def summarize_phases(path, start_s, duration_s):
     return {"reported_frames": total, "report_intervals": samples, "ms_per_frame": {name: value / total for name, value in sorted(weighted.items())}}
 
 
+def summarize_cpu(path, start_s, duration_s):
+    start, end = start_s * 1e6, (start_s + duration_s) * 1e6
+    reports = {}
+    with Path(path).open(encoding="utf-8-sig", newline="") as file:
+        for row in csv.DictReader(file):
+            stamp, ns, calls = int(row["elapsed_us"]), int(row["total_ns"]), int(row["total_calls"])
+            group = reports.setdefault(stamp, {})
+            if min(stamp, ns, calls) < 0 or row["phase"] in group:
+                raise ValueError("invalid CPU phase sample")
+            group[row["phase"]] = (ns, calls)
+    chosen = [(t, g) for t, g in sorted(reports.items()) if start <= t <= end]
+    if len(chosen) < 3:
+        raise ValueError("at least three complete CPU samples inside measurement required")
+    first_t, first = chosen[0]
+    last_t, last = chosen[-1]
+    for (_, a), (_, b) in zip(chosen, chosen[1:]):
+        if a.keys() != b.keys() or any(b[k][i] < a[k][i] for k in a for i in (0, 1)):
+            raise ValueError("CPU counters reset or phase samples incomplete")
+    seconds = (last_t - first_t) / 1e6
+    return {"sample_seconds": seconds, "phases": {
+        k: {"inclusive_ms_per_second": (last[k][0] - first[k][0]) / 1e6 / seconds,
+            "calls_per_second": (last[k][1] - first[k][1]) / seconds,
+            "mean_ms_per_call": (last[k][0] - first[k][0]) / 1e6 / (last[k][1] - first[k][1]) if last[k][1] > first[k][1] else None}
+        for k in sorted(first)}}
+
+
 def profile(args):
     results = []
     for path in args.run:
@@ -372,6 +495,9 @@ def profile(args):
         if not manifest["profile"]:
             raise ValueError(f"{path}: run must be recorded with --profile")
         metric = summarize_phases(directory / "frames.phases.csv", manifest["start_s"], manifest["duration_s"])
+        metric["ranked_gpu_phases"] = [{"phase": name, "ms_per_frame": ms} for name, ms in sorted(metric["ms_per_frame"].items(), key=lambda item: -item[1])]
+        if (directory / "frames.cpu.csv").is_file():
+            metric["cpu"] = summarize_cpu(directory / "frames.cpu.csv", manifest["start_s"], manifest["duration_s"])
         if manifest["fast"] and not frame["fast_draws"]:
             raise ValueError(f"{path}: no fast-path execution in measured interval")
         if log["failure_markers"]:
@@ -393,8 +519,14 @@ def main():
     r.add_argument("--build", required=True)
     r.add_argument("--mode", choices=["baseline", "candidate"], required=True)
     r.add_argument("--fast", type=int, choices=[0, 1], required=True)
+    r.add_argument("--mesh-scoped", type=int, choices=[0, 1], default=0)
+    r.add_argument("--mesh-prune", type=int, choices=[0, 1, 2], default=0)
+    r.add_argument("--mesh-indexed", type=int, choices=[0, 1, 2], default=0)
+    r.add_argument("--shader-opt", type=int, choices=range(512), default=127)
+    r.add_argument("--host-float", type=int, choices=range(8), default=0)
     r.add_argument("--duration", type=int, default=60)
     r.add_argument("--profile", action="store_true")
+    r.add_argument("--profile-mesh-pipelines", action="store_true")
     r.add_argument("command", nargs=argparse.REMAINDER)
     m = commands.add_parser("mark")
     m.add_argument("--run", required=True)
@@ -408,12 +540,15 @@ def main():
     c.add_argument("--max-low-regression", type=float, default=3)
     c.add_argument("--max-memory-regression", type=float, default=128)
     c.add_argument("--max-dropped-regression", type=float, default=0)
+    q = commands.add_parser("suite")
+    q.add_argument("--report", nargs="+", required=True)
+    q.add_argument("--out", required=True)
     p = commands.add_parser("profile")
     p.add_argument("--run", nargs="+", required=True)
     p.add_argument("--out", required=True)
     args = parser.parse_args()
     try:
-        return {"record": record, "mark": mark, "compare": compare, "profile": profile}[args.action](args) or 0
+        return {"record": record, "mark": mark, "compare": compare, "suite": suite, "profile": profile}[args.action](args) or 0
     except (ValueError, OSError, KeyError, TypeError) as error:
         parser.exit(2, f"Benchmark invalid: {error}\n")
 

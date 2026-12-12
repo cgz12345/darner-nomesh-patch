@@ -191,6 +191,14 @@ pub fn unpack_vertex_shader_indexed(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Re
     unpack_vertex_shader_mode(emu, ps_dxil, true)
 }
 
+fn packed_invalid_mask(max_vertices: u32) -> Option<u32> {
+    if !max_vertices.is_power_of_two() || max_vertices > 512 {
+        return None;
+    }
+    let lane = 0x1ff & !(max_vertices - 1);
+    Some(0x8000_0000 | lane | (lane << 10) | (lane << 20))
+}
+
 fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: bool) -> Result<Vec<u8>, ShaderError> {
     if emu.max_vertices == 0 || emu.max_primitives == 0 {
         return Err(ShaderError::Unsupported {
@@ -285,7 +293,14 @@ fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: boo
             )
         };
         let packed = s.m.extract(e, idx_load, 0);
-        let mut culled = s.m.cmp(e, pred::SLT, packed, zero_i);
+        let invalid_mask = packed_invalid_mask(emu.max_vertices);
+        let mut culled = if let Some(bits) = invalid_mask {
+            let bits = s.m.i32(bits);
+            let invalid = s.m.bin(e, Bin::And, packed, bits);
+            s.m.cmp(e, pred::NE, invalid, zero_i)
+        } else {
+            s.m.cmp(e, pred::SLT, packed, zero_i)
+        };
         let mask = s.m.i32(0x1ff);
         let max_vertices = s.m.i32(emu.max_vertices);
         let mut indices = Vec::with_capacity(3);
@@ -293,8 +308,10 @@ fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: boo
             let shift = s.m.i32(k * 10);
             let bits = s.m.bin(e, Bin::LShr, packed, shift);
             let idx = s.m.bin(e, Bin::And, bits, mask);
-            let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
-            culled = s.m.bin(e, Bin::Or, culled, past);
+            if invalid_mask.is_none() {
+                let past = s.m.cmp(e, pred::IUGE, idx, max_vertices);
+                culled = s.m.bin(e, Bin::Or, culled, past);
+            }
             indices.push(idx);
         }
 
@@ -487,6 +504,65 @@ fn unpack_vertex_shader_mode(emu: &MeshEmu, ps_dxil: Option<&[u8]>, indexed: boo
 fn indexed_unpack_plan(plan: &[UnpackOutput]) -> bool {
     plan.iter().all(|o| matches!(o.sig.kind, 0 | 3)
         && matches!(o.src, OutputSource::Vertex { .. } | OutputSource::Zero))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct MeshOutputMask {
+    pub(super) vertex: Vec<bool>,
+    pub(super) primitive: Vec<bool>,
+}
+
+impl MeshOutputMask {
+    pub(super) fn retains(&self, primitive: bool, slot: u32) -> bool {
+        let slots = if primitive { &self.primitive } else { &self.vertex };
+        slots.get(slot as usize).copied().unwrap_or(true)
+    }
+}
+
+fn output_mask(emu: &MeshEmu, plan: &[UnpackOutput]) -> Result<MeshOutputMask, ShaderError> {
+    let mut mask = MeshOutputMask {
+        vertex: vec![false; emu.vertex_dwords as usize],
+        primitive: vec![false; emu.prim_dwords as usize],
+    };
+    for load in attribute_loads(plan).0 {
+        let slots = match load.base {
+            LoadBase::Vertex | LoadBase::Corner(_) => &mut mask.vertex,
+            LoadBase::Prim => &mut mask.primitive,
+        };
+        let start = load.offset as usize;
+        let end = start + usize::from(load.cols);
+        if let Some(used) = slots.get_mut(start..end) {
+            used.fill(true);
+        } else {
+            return Err(ShaderError::Unsupported { offset: 0, what: "mesh output mask exceeds the output record" });
+        }
+    }
+    if mesh_position_guard_enabled() {
+        let (stride, offset) = emu.position_guard_layout().ok_or(ShaderError::Unsupported { offset: 0, what: "mesh position guard without valid layout" })?;
+        let start = ((offset - emu.vertex_offset_bytes()) / 4) as usize;
+        if stride == 0 || start + 4 > mask.vertex.len() {
+            return Err(ShaderError::Unsupported { offset: 0, what: "mesh position guard outside output mask" });
+        }
+        mask.vertex[start..start + 4].fill(true);
+    }
+    Ok(mask)
+}
+
+pub(super) fn depth_packed_layout(emu: &MeshEmu) -> Option<MeshEmu> {
+    let mut positions = emu.vertex_outputs.iter().filter(|o| o.kind == 3);
+    let mut position = positions.next()?.clone();
+    if positions.next().is_some() || position.comp != 9 || position.cols != 4
+        || position.dword_offset.checked_add(4)? > emu.vertex_dwords
+        || emu.vertex_outputs.iter().any(|o| !matches!(o.kind, 0 | 3))
+        || emu.prim_outputs.iter().any(|o| o.kind != 0)
+        || (emu.vertex_dwords == 4 && emu.prim_dwords == 0)
+    { return None; }
+    position.dword_offset = 0;
+    Some(MeshEmu { vertex_dwords: 4, prim_dwords: 0, vertex_outputs: vec![position], prim_outputs: Vec::new(), ..emu.clone() })
+}
+
+pub(super) fn mesh_output_mask(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<MeshOutputMask, ShaderError> {
+    output_mask(emu, &build_output_plan(emu, ps_dxil)?)
 }
 
 pub(super) fn vertex_plan(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<UnpackOutput>, ShaderError> {
@@ -819,6 +895,11 @@ mod tests {
 
     fn fixture_fast_mesh<F>(lds_bytes: u32, body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
     where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
+        fixture_mesh_with_varying(lds_bytes, body, false, f)
+    }
+
+    fn fixture_mesh_with_varying<F>(lds_bytes: u32, body: &[u32], extra: bool, f: F) -> Result<super::super::HostShader, ShaderError>
+    where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
         use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
         let mut words = Vec::new();
         for (reg, value) in [0u32, 0, 0, 1.0f32.to_bits(), 0x0020_0400].into_iter().enumerate() {
@@ -831,10 +912,14 @@ mod tests {
             io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads: 32, max_vertices: 3, max_primitives: 1, topology: 2, lds_bytes }),
             code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
         };
-        let sig = super::super::container::signature(&[SigElement {
+        let mut outputs = vec![SigElement {
             name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4,
             row: Some(0), col: 0, cols: 4, usage: 15, half: false,
-        }], false);
+        }];
+        if extra {
+            outputs.insert(0, SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 4, usage: 15, half: false });
+        }
+        let sig = super::super::container::signature(&outputs, false);
         let c = crate::dxbc::Container { digest: [0;16], version: (0,0), size: 0, parts: vec![crate::dxbc::Part { fourcc: FourCC::OSG1, offset: 0, data: &sig }], raw: &[] };
         let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
         let st = crate::structure::structure(&p).expect("structure");
@@ -870,6 +955,24 @@ mod tests {
     }
 
     #[test]
+    fn fused_index_translation_keeps_vertex_layout_and_restores_scope() {
+        use super::super::{emit, lower};
+        let full = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true; 4], primitive: vec![] }, || fixture_fast_mesh(0, &[], emit)).unwrap();
+        let fused = lower::with_mesh_fused_index(|| fixture_fast_mesh(0, &[], emit)).unwrap();
+        assert_eq!(full.mesh_emu, fused.mesh_emu);
+        assert_ne!(full.dxil, fused.dxil);
+        #[cfg(windows)]
+        if let Ok(mut validator) = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()) {
+            let mut dxil = fused.dxil.clone();
+            validator.validate(&mut dxil).expect("fused index DXIL");
+        }
+        assert!(!lower::mesh_fast_translation());
+        let unwound = std::panic::catch_unwind(|| lower::with_mesh_fused_index(|| panic!("scope test")));
+        assert!(unwound.is_err());
+        assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
     fn fast_mesh_refuses_shared_memory_and_restores_translation_scope() {
         use super::super::{emit, lower};
         let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).unwrap();
@@ -880,6 +983,95 @@ mod tests {
         let unwound = std::panic::catch_unwind(|| lower::with_mesh_index_only(|| panic!("scope test")));
         assert!(unwound.is_err());
         assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
+    fn output_pruning_translation_preserves_layout_and_restores_scope() {
+        use super::super::{emit, lower};
+        let full = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true; 4], primitive: vec![] }, || fixture_fast_mesh(0, &[], emit)).unwrap();
+        let pruned = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true, true, true, false], primitive: vec![] }, || fixture_fast_mesh(0, &[], emit)).unwrap();
+        assert_eq!(full.mesh_emu, pruned.mesh_emu);
+        assert_ne!(full.dxil, pruned.dxil);
+        assert!(!lower::mesh_fast_translation());
+        let unwound = std::panic::catch_unwind(|| lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![], primitive: vec![] }, || panic!("scope test")));
+        assert!(unwound.is_err());
+        assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
+    fn depth_packing_translates_matching_compute_and_unpack_layouts() {
+        use super::super::{emit, lower};
+        let full = lower::with_mesh_output_mask(MeshOutputMask { vertex: vec![true; 8], primitive: vec![] }, || fixture_mesh_with_varying(0, &[], true, emit)).unwrap();
+        let packed = lower::with_mesh_depth_pack(|| fixture_mesh_with_varying(0, &[], true, emit)).unwrap();
+        let expected = depth_packed_layout(full.mesh_emu.as_ref().unwrap()).unwrap();
+        assert_eq!(packed.mesh_emu.as_ref(), Some(&expected));
+        assert_eq!(expected.vertex_offset_bytes(), 4);
+        assert_eq!(expected.group_bytes(), 52);
+        assert_ne!(packed.dxil, full.dxil);
+        let vs = unpack_vertex_shader(&expected, None).unwrap();
+        assert!(Container::parse(&vs).is_ok());
+        assert!(!lower::mesh_fast_translation());
+        let unwound = std::panic::catch_unwind(|| lower::with_mesh_depth_pack(|| panic!("scope test")));
+        assert!(unwound.is_err());
+        assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
+    fn depth_packing_only_retains_complete_raster_position() {
+        let mut emu = sample_emu();
+        let mut attr = emu.vertex_outputs[0].clone();
+        attr.kind = 0;
+        attr.name = "TEXCOORD".into();
+        emu.vertex_outputs[0].dword_offset = 4;
+        emu.vertex_outputs.insert(0, attr.clone());
+        emu.vertex_dwords = 8;
+        emu.prim_outputs.push(attr);
+        emu.prim_dwords = 4;
+        let packed = depth_packed_layout(&emu).unwrap();
+        assert_eq!(packed.position_guard_layout(), Some((16, 256)));
+        assert_eq!(packed.group_bytes(), 1280);
+        assert_eq!(emu.group_bytes(), 3328);
+        let original = vertex_plan(&emu, None).unwrap();
+        let reduced = vertex_plan(&packed, None).unwrap();
+        assert_eq!(original.len(), reduced.len());
+        assert_eq!(original[0].sig, reduced[0].sig);
+        assert!(matches!(reduced[0].src, OutputSource::Vertex { dword_offset: 0, avail_cols: 4 }));
+        assert!(unpack_vertex_shader(&packed, None).is_ok());
+        assert!(depth_packed_layout(&packed).is_none());
+        emu.prim_outputs[0].kind = 4;
+        assert!(depth_packed_layout(&emu).is_none());
+        let pos = SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(0), col: 0, cols: 4, usage: 15, half: false };
+        let unused = SigElement { name: "TEXCOORD".into(), kind: 0, ..pos.clone() };
+        assert_eq!(super::super::lower::depth_packed_offsets(&[unused.clone(), pos], false), (vec![u32::MAX, 0], 4));
+        assert_eq!(super::super::lower::depth_packed_offsets(&[unused], true), (vec![u32::MAX], 0));
+    }
+
+    #[test]
+    fn output_pruning_retains_system_and_corner_attributes() {
+        let mut emu = sample_emu();
+        emu.vertex_dwords = 12;
+        emu.prim_dwords = 4;
+        let plan = vec![
+            UnpackOutput {
+                sig: SigElement { name: "SV_Position".into(), index: 0, kind: 3, comp: 9, interp: 4, row: Some(0), col: 0, cols: 4, usage: 15, half: false },
+                src: OutputSource::Vertex { dword_offset: 0, avail_cols: 4 },
+            },
+            UnpackOutput {
+                sig: SigElement { name: "TEXCOORD".into(), index: 0, kind: 0, comp: 9, interp: 2, row: Some(1), col: 0, cols: 2, usage: 3, half: false },
+                src: OutputSource::Corner { k: 2, dword_offset: 6, avail_cols: 2 },
+            },
+            UnpackOutput {
+                sig: SigElement { name: "TEXCOORD".into(), index: 1, kind: 0, comp: 5, interp: 1, row: Some(2), col: 0, cols: 1, usage: 1, half: false },
+                src: OutputSource::Prim { dword_offset: 2, avail_cols: 1 },
+            },
+        ];
+        let mask = output_mask(&emu, &plan).unwrap();
+        assert_eq!(mask.vertex, vec![true,true,true,true,false,false,true,true,false,false,false,false]);
+        assert_eq!(mask.primitive, vec![false,false,true,false]);
+        let shadow = mesh_output_mask(&emu, None).unwrap();
+        assert_eq!(shadow.vertex.iter().filter(|&&v| v).count(), 4);
+        assert!(!shadow.primitive.iter().any(|&v| v));
+        assert!(mask.retains(false, 20));
     }
 
     #[test]
@@ -940,6 +1132,30 @@ mod tests {
         let mut malformed = emu.clone();
         malformed.vertex_outputs[0].dword_offset = 1;
         assert_eq!(malformed.position_guard_layout(), None);
+    }
+
+    #[test]
+    fn packed_power_of_two_index_mask_matches_all_three_range_checks() {
+        for vertices in [1u32, 2, 4, 8, 16, 32, 64, 128, 256, 512] {
+            let mask = packed_invalid_mask(vertices).unwrap();
+            let reference = |v: u32| v & 0x8000_0000 != 0
+                || (0..3).any(|k| (v >> (k*10)) & 0x1ff >= vertices);
+            for lane in 0..3 {
+                for val in 0..1024 {
+                    let packed = val << (lane*10);
+                    assert_eq!(packed & mask != 0, reference(packed));
+                    assert_eq!((packed | 0x8000_0000) & mask != 0, reference(packed | 0x8000_0000));
+                }
+            }
+            let mut rng = 1u32;
+            for _ in 0..65536 {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                assert_eq!(rng & mask != 0, reference(rng));
+            }
+        }
+        for v in [0, 3, 48, 63, 65, 511, 513, 1024] {
+            assert!(packed_invalid_mask(v).is_none());
+        }
     }
 
     #[test]

@@ -1,0 +1,266 @@
+diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
+index 8ce611a..27c2bb1 100644
+--- a/crates/larp-gpu/src/ambient.rs
++++ b/crates/larp-gpu/src/ambient.rs
+@@ -580,7 +580,10 @@ float3 blend_trace(float3 found, float4 traced, float scale) {
+     return found * (1.0 - 0.5 * confidence) + 0.5 * contribution;
+ }
+ 
+-#define WORLD_RGB_META (CLUSTER_LIGHT + CLUSTERS)
++#define PACKED_POS (CLUSTER_LIGHT + CLUSTERS)
++#define PACKED_LIGHT (PACKED_POS + CELLS)
++#define PACKED_COUNT (PACKED_LIGHT + CELLS)
++#define WORLD_RGB_META (PACKED_COUNT + 1)
+ #define WORLD_POS_META (WORLD_RGB_META + 6)
+ #define WORLD_RGB (WORLD_POS_META + 6)
+ #define WORLD_POS (WORLD_RGB + CELLS)
+@@ -984,15 +987,50 @@ void place(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+ }
+ #endif
+ 
++#ifdef COMPACT_CELLS
++groupshared uint offsets[64];
++[RootSignature(RS)]
++[numthreads(64,1,1)]
++void compact_cells(uint tid:SV_GroupIndex) {
++    uint count=0;
++    [unroll]
++    for(uint j=0;j<9;j++) count+=cells[CLUSTER_LIGHT+tid*9+j].w>0?1:4;
++    offsets[tid]=count;
++    GroupMemoryBarrierWithGroupSync();
++    [unroll]
++    for(uint stride=1;stride<64;stride*=2) {
++        uint extra=0;
++        if(tid>=stride)extra=offsets[tid-stride];
++        GroupMemoryBarrierWithGroupSync();
++        offsets[tid]+=extra;
++        GroupMemoryBarrierWithGroupSync();
++    }
++    uint out_index=offsets[tid]-count;
++    if(tid==63)cells[PACKED_COUNT]=float4(float(offsets[tid]),0,0,0);
++    [unroll]
++    for(uint j=0;j<9;j++) {
++        uint idx=tid*9+j;
++        float4 color=cells[CLUSTER_LIGHT+idx];
++        if(color.w>0) {
++            cells[PACKED_POS+out_index]=cells[CLUSTER_POS+idx];
++            cells[PACKED_LIGHT+out_index]=float4(color.rgb,0);
++            out_index++;
++        } else {
++            uint first=(idx/(CX/2))*2*CX+(idx%(CX/2))*2;
++            [unroll]
++            for(uint k=0;k<4;k++) {
++                uint cell=first+(k/2)*CX+k%2;
++                cells[PACKED_POS+out_index]=cells[CELLS+1+cell];
++                cells[PACKED_LIGHT+out_index]=cells[cell];
++                out_index++;
++            }
++        }
++    }
++}
++#endif
+ #ifdef GATHER
+-#ifdef COHERENT_GATHER
+-groupshared float4 sh_cpos[512];
+-groupshared float3 sh_clight[512];
+-groupshared uint sh_count[128];
+-#else
+ groupshared float4 sh_cpos[128];
+ groupshared float3 sh_clight[128];
+-#endif
+ [RootSignature(RS)]
+ [numthreads(16, 8, 1)]
+ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+@@ -1005,42 +1043,26 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+     float whole = 0;
+     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+ #ifdef COHERENT_GATHER
+-    for (uint tile = 0; tile < CLUSTERS; tile += 128) {
+-        uint idx = tile + tid;
+-        if (idx < CLUSTERS) {
+-            float4 group_light = cells[CLUSTER_LIGHT+idx];
+-            uint base = tid*4;
+-            sh_count[tid] = group_light.w > 0.0 ? 1 : 4;
+-            if (sh_count[tid] == 1) {
+-                sh_cpos[base] = cells[CLUSTER_POS+idx];
+-                sh_clight[base] = group_light.rgb;
+-            } else {
+-                uint start = (idx/(CX/2))*2*CX+(idx%(CX/2))*2;
+-                [unroll]
+-                for (uint j=0;j<4;j++) {
+-                    uint cell = start+(j/2)*CX+(j%2);
+-                    sh_cpos[base+j] = cells[CELLS+1+cell];
+-                    sh_clight[base+j] = cells[cell].rgb;
+-                }
+-            }
+-        } else sh_count[tid] = 0;
+-        GroupMemoryBarrierWithGroupSync();
+-        if (valid) {
+-            for (uint k=0;k<min(128u,CLUSTERS-tile);k++) {
+-                for (uint j=0;j<sh_count[k];j++) {
+-                    float4 c = sh_cpos[k*4+j];
+-                    float3 L = sh_clight[k*4+j];
++    uint count=clamp(uint(cells[PACKED_COUNT].x),1u,CELLS);
+ #else
+-    for (uint tile = 0; tile < CELLS; tile += 128) {
++    uint count=CELLS;
++#endif
++    for (uint tile = 0; tile < count; tile += 128) {
+         uint idx = tile + tid;
++#ifdef COHERENT_GATHER
++        if(idx<count) {
++            sh_cpos[tid]=cells[PACKED_POS+idx];
++            sh_clight[tid]=cells[PACKED_LIGHT+idx].rgb;
++        }
++#else
+         sh_cpos[tid] = cells[CELLS + 1 + idx];
+         sh_clight[tid] = cells[idx].rgb;
++#endif
+         GroupMemoryBarrierWithGroupSync();
+         if (valid) {
+-            for (uint k = 0; k < 128; k++) {
+-                float4 c = sh_cpos[k];
+-                float3 L = sh_clight[k];
+-#endif
++            for (uint k = 0; k < min(128u,count-tile); k++) {
++                float4 c=sh_cpos[k];
++                float3 L=sh_clight[k];
+                 float3 d = c.xyz - p;
+                 float dd = dot(d, d);
+                 float w = c.w * rcp(dd + r2);
+@@ -1052,9 +1074,6 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+                 red += L.r * moment;
+                 green += L.g * moment;
+                 blue += L.b * moment;
+-#ifdef COHERENT_GATHER
+-                }
+-#endif
+             }
+         }
+         GroupMemoryBarrierWithGroupSync();
+@@ -1185,7 +1204,7 @@ void bound_light(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
+ #ifdef WORLD_BOUND
+     uint2 q=min(uint2((float2(at.xy)+.5)*float2(TX,TY)/float2(w,h)),uint2(TX-1,TY-1));
+     float4 extra=cells[WORLD_RESULT+q.y*TX+q.x];
+-    if(extra.w>0) {
++    if(extra.w>0 && any(extra.rgb>0)) {
+         float z=camera_seen(int2((float2(at.xy)+.5)*float2(width,height)/float2(w,h))).z;
+         float compatible=1.0-smoothstep(.04,.12,abs(z-extra.w)/max(z,.01));
+         found+=extra.rgb*compatible*max(level,0.0);
+@@ -1379,7 +1398,7 @@ const LEAST: usize = 13;
+ 
+ /// Bytes of the cells' buffer and of the points'.
+ const CELLS: u64 = 64 * 36;
+-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 4 + 2 * (CELLS / 4) + 12 + 2 * CELLS + 3 + 8 + 80 * 45) * 16;
++const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45 + 4 + 2 * (CELLS / 4) + 2 * CELLS + 1 + 12 + 2 * CELLS + 3 + 8 + 80 * 45) * 16;
+ // Includes the readiness element at POINTS_READY in the shaders.
+ const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
+ 
+@@ -1437,6 +1456,7 @@ struct Pass {
+     mean: ID3D12PipelineState,
+     place: ID3D12PipelineState,
+     gather: ID3D12PipelineState,
++    compact: Option<ID3D12PipelineState>,
+     hybrid: Option<HybridPass>,
+     world: Option<WorldPass>,
+     raise: ID3D12PipelineState,
+@@ -1475,19 +1495,19 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
+     };
+     let keep = pipeline("KEEP", s!("keep"))?;
+     let mean = pipeline("KEEP", s!("mean"))?;
+-    let (place, gather, coherent) = if std::env::var_os("LARP_AMBIENT_COHERENT_GATHER").is_some_and(|v| v == "1") {
+-        match (pipeline("PLACE\n#define COHERENT_GATHER", s!("place")), pipeline("GATHER\n#define COHERENT_GATHER", s!("gather"))) {
+-            (Ok(place), Ok(gather)) => (place, gather, true),
+-            _ => (pipeline("PLACE", s!("place"))?, pipeline("GATHER", s!("gather"))?, false),
++    let (place, gather, compact) = if std::env::var_os("LARP_AMBIENT_COHERENT_GATHER").is_some_and(|v| v == "1") {
++        match (pipeline("PLACE\n#define COHERENT_GATHER", s!("place")), pipeline("GATHER\n#define COHERENT_GATHER", s!("gather")), pipeline("COMPACT_CELLS", s!("compact_cells"))) {
++            (Ok(place), Ok(gather), Ok(compact)) => (place, gather, Some(compact)),
++            _ => (pipeline("PLACE", s!("place"))?, pipeline("GATHER", s!("gather"))?, None),
+         }
+     } else {
+-        (pipeline("PLACE", s!("place"))?, pipeline("GATHER", s!("gather"))?, false)
++        (pipeline("PLACE", s!("place"))?, pipeline("GATHER", s!("gather"))?, None)
+     };
+     let world = if world_cache_asked() && !crate::rt::on() {
+         (|| -> windows::core::Result<WorldPass> {
+             Ok(WorldPass {
+                 keep: pipeline("KEEP\n#define WORLD_CACHE", s!("keep"))?,
+-                place: pipeline(if coherent { "PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER" } else { "PLACE\n#define WORLD_CACHE" }, s!("place"))?,
++                place: pipeline(if compact.is_some() { "PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER" } else { "PLACE\n#define WORLD_CACHE" }, s!("place"))?,
+                 update: pipeline("WORLD_UPDATE", s!("world_update"))?,
+                 reflect: pipeline("WORLD_REFLECT", s!("world_reflect"))?,
+                 bound: pipeline(if specular().is_some_and(|s| s.sky > 0.0) { "BOUND\n#define WORLD_BOUND\n#define BOUND_SKY" } else { "BOUND\n#define WORLD_BOUND" }, s!("bound_light"))?,
+@@ -1518,6 +1538,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
+         mean,
+         place,
+         gather,
++        compact,
+         hybrid,
+         world,
+         raise,
+@@ -1899,6 +1920,10 @@ pub(crate) fn reflection_fill(list: &HostList, views: &Views, world_depth: bool)
+         camera_words(&mut words, size, crate::frame::current(), crate::dlssfg::current_camera());
+     }
+     let world = pass.world.as_ref().filter(|_| world_depth && words[17] != 0 && words[38] != 0);
++    if world.is_some() {
++        static WORLD_SAID: std::sync::Once = std::sync::Once::new();
++        WORLD_SAID.call_once(|| tracing::info!("world lighting cache: validated opaque depth and camera; directional miss fill enabled"));
++    }
+     let l = &list.list;
+     // SAFETY: an open list with the heap of the view set; the title's
+     // program has just used the image through this view, so its texture is in the
+@@ -2074,6 +2099,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+                 if constant == 0.0 {
+                     run(pass.world.as_ref().map_or(&pass.place, |w| &w.place), 8, 9, 1);
+                     if let Some(w) = &pass.world { run(&w.update, 1, 1, 1); }
++                    if let Some(compact) = &pass.compact { run(compact, 1, 1, 1); }
+                     if words[38] != 0 { run(&pass.gather, 5, 6, 1); } else { run(&pass.gather, 10, 12, 1); }
+                     if let Some(h) = hybrid.filter(|_| words[17] != 0) {
+                         run(&h.trace, 10, 6, 1);
+@@ -2092,6 +2118,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+                 // The points afresh, from this frame's depth: the diffuse
+                 // stand-in makes them later in the frame.
+                 run(&pass.place, 8, 9, 1);
++                if let Some(compact) = &pass.compact { run(compact, 1, 1, 1); }
+                 if words[38] != 0 { run(&pass.gather, 5, 6, 1); } else { run(&pass.gather, 10, 12, 1); }
+                 run(pass.reflect.as_ref().unwrap(), views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+             }
+@@ -2115,6 +2142,7 @@ mod tests {
+             ("GATHER", s!("gather")),
+             ("PLACE\n#define COHERENT_GATHER", s!("place")),
+             ("GATHER\n#define COHERENT_GATHER", s!("gather")),
++            ("COMPACT_CELLS", s!("compact_cells")),
+             ("KEEP\n#define WORLD_CACHE", s!("keep")),
+             ("PLACE\n#define WORLD_CACHE\n#define COHERENT_GATHER", s!("place")),
+             ("WORLD_UPDATE", s!("world_update")),
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index bb55604..b16eb07 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -48,7 +48,7 @@ const RECORD: usize = 32;
+ 
+ /// Variables of these names change nothing a blob's name follows from:
+ /// runtime knobs, logging and this switch itself.
+-const RUNTIME_ONLY: [&str; 23] = [
++const RUNTIME_ONLY: [&str; 25] = [
+     "LARP_PRELOAD",
+     "LARP_KEEP_GRAPHICS_PIPELINES",
+     "LARP_KEEP_DRAWN_PIPELINES",
+@@ -72,6 +72,8 @@ const RUNTIME_ONLY: [&str; 23] = [
+     "LARP_TITLE_WATCHDOG",
+     "LARP_FOCUS_MASK_CLEAR",
+     "LARP_MESH_ROOT_DELTA",
++    "LARP_AMBIENT_COHERENT_GATHER",
++    "LARP_AMBIENT_WORLD_CACHE",
+ ];
+ /// Nor do those with these prefixes.
+ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+@@ -658,7 +660,7 @@ mod tests {
+     fn changing_tracy_settings_reuses_the_warm_manifest() {
+         let base = parts();
+         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1")] {
++        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1"), ("LARP_AMBIENT_COHERENT_GATHER", "1"), ("LARP_AMBIENT_WORLD_CACHE", "1")] {
+             let mut recording = base.clone();
+             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+             let entries = decode(&bytes, &recording.identity())

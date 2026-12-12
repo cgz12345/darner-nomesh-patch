@@ -1,0 +1,938 @@
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index c8f7c27..263a780 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -4027,8 +4027,20 @@ pub(crate) mod texture_check {
+ /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
+ /// view. Writes to it are dropped, reads give zeros.
+ pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
++    write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
++}
++
++/// The title object may already have been freed when its staging slot retires.
++/// Consult the host resource still owned by the slot if its view needs the dimension.
++pub(super) fn null_for_retired(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
++    write_null(view, at, |_| {
++        // SAFETY: the staging slot retains this host reference through the descriptor write.
++        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
++    });
++}
++
++fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) {
+     let Some(host) = host() else { return };
+-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+     // Unordered views: whether a buffer, and the title's view dimension.
+     let (buffer, dimension) = match view {
+         View::Unordered(r, _, desc) => (
+diff --git a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+index 89e54dd..84e58c3 100644
+--- a/crates/larp-gpu/src/descriptor/stage.rs
++++ b/crates/larp-gpu/src/descriptor/stage.rs
+@@ -473,8 +473,11 @@ impl Drop for Ended {
+         if let Some(heap) = heap()
+             && !slots.is_empty()
+         {
+-            for &slot in &slots {
+-                heap.framed[slot as usize].store(std::ptr::null_mut(), Relaxed);
++            for f in &framed {
++                // Per-frame views describe placed memory inline. Their title object is never needed.
++                super::host::null_for(&f.view, cpu(heap, f.slot));
++                super::host::write_shift(heap.shifts.as_deref(), f.index, 0);
++                heap.framed[f.slot as usize].store(std::ptr::null_mut(), Relaxed);
+             }
+             heap.free.lock().unwrap_or_else(|e| e.into_inner()).extend(slots);
+         }
+@@ -811,6 +814,19 @@ pub(crate) struct Kept {
+     used: AtomicU64,
+ }
+ 
++impl Drop for Kept {
++    fn drop(&mut self) {
++        if let Some(resource) = &self.staged.resource
++            && let Some(heap) = heap()
++        {
++            // Staged::drop publishes the slot to other threads and retires the resource.
++            // Replace the descriptor while we still own both.
++            super::host::null_for_retired(&self.view, cpu(heap, self.staged.slot), resource);
++            super::host::write_shift(heap.shifts.as_deref(), self.staged.index, 0);
++        }
++    }
++}
++
+ /// The kept views of table entries, by the entry's index, in pages made at
+ /// their first use.
+ #[derive(Default)]
+@@ -2646,6 +2662,63 @@ mod tests {
+         })
+     }
+ 
++    #[cfg(feature = "diagnostics")]
++    #[test]
++    #[ignore = "requires a D3D12 device and its own process for the staging heap"]
++    fn retired_slots_clear_the_descriptor_after_the_last_list() {
++        use windows::core::Interface;
++        let device = &crate::host::host().expect("D3D12 host").device;
++        let desc = D3D12_DESCRIPTOR_HEAP_DESC {
++            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++            NumDescriptors: 3,
++            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
++            ..Default::default()
++        };
++        // SAFETY: the heap has one reserved slot followed by our two staging slots.
++        let heap_obj: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.unwrap();
++        let base = unsafe { heap_obj.GetCPUDescriptorHandleForHeapStart() };
++        let step = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) };
++        use_region(&heap_obj, base.ptr, step, 1, 2, None);
++        let heap = heap().unwrap();
++        assert!(region_in(&heap_obj));
++        let buffer = crate::host::host().unwrap().upload_buffer(crate::hostmem::Pool::Bind, 256).unwrap().0;
++        let object = buffer.as_raw() as usize;
++        let raw = D3D12_SHADER_RESOURCE_VIEW_DESC {
++            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
++            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
++            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
++            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
++                Buffer: D3D12_BUFFER_SRV { NumElements: 64, Flags: D3D12_BUFFER_SRV_FLAG_RAW, ..Default::default() },
++            },
++        };
++        let mut live = Live::default();
++        live.begin();
++        for slot in 0..2 {
++            crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot));
++        }
++        let mut kept = fake_kept(0, None);
++        let k = Arc::get_mut(&mut kept).unwrap();
++        k.view = View::Shader(0, None);
++        k.staged.index = heap.base;
++        k.staged.resource = Some(buffer.clone());
++        retire(Ended::Kept(kept));
++
++        let mut placed = [0; 14];
++        placed[0] = BUFFER;
++        let set = FrameSet::new();
++        set.add(heap, Framed {
++            view: View::Placed(false, placed, [0; 16]), slot: 1, index: heap.base + 1,
++            range: (0, 256), stamp: 0, resolved: None, why: 0,
++        }, Some(buffer.clone()));
++        drop(set);
++        assert!(heap.free.lock().unwrap().is_empty());
++        let shown = || [0, 1].map(|slot| crate::shows::shown_object(cpu(heap, slot).ptr));
++        assert_eq!(shown(), [Some(object); 2]);
++        live.end();
++        assert_eq!(*heap.free.lock().unwrap(), [0, 1]);
++        assert_eq!(shown(), [None; 2], "free kept and per-frame slots still show a resource");
++    }
++
+     fn init_page(table: &Table, page_idx: usize) {
+         let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+     }
+diff --git a/crates/larp-gpu/src/shows.rs b/crates/larp-gpu/src/shows.rs
+index 9bded5f..13a8fb7 100644
+--- a/crates/larp-gpu/src/shows.rs
++++ b/crates/larp-gpu/src/shows.rs
+@@ -21,6 +21,9 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Re
+ #[cfg(feature = "diagnostics")]
+ pub(crate) use on::{WHAT, gone, heap, line, listed, stale_any};
+ 
++#[cfg(all(test, feature = "diagnostics"))]
++pub(crate) use on::shown_object;
++
+ /// The descriptor at `at` was written by `by`: a view of `object`, or one
+ /// of no host object (a null view, a constant view, a structure's).
+ #[inline]
+@@ -143,6 +146,11 @@ mod on {
+         format!("a descriptor of another heap at {at:#x}")
+     }
+ 
++    #[cfg(test)]
++    pub(crate) fn shown_object(at: usize) -> Option<usize> {
++        record().as_ref()?.shown.get(&at).map(|s| s.object)
++    }
++
+     pub(super) fn wrote(at: usize, object: Option<&ID3D12Resource>, by: &'static str) {
+         let frame = crate::frame::current();
+         let raw = object.map_or(0, |o| o.as_raw() as usize);
+diff --git a/crates/larp-shader/src/emit/bitcode/pairs.rs b/crates/larp-shader/src/emit/bitcode/pairs.rs
+index 0a108c5..493c769 100644
+--- a/crates/larp-shader/src/emit/bitcode/pairs.rs
++++ b/crates/larp-shader/src/emit/bitcode/pairs.rs
+@@ -623,10 +623,17 @@ impl Pairing<'_> {
+             let cx = copy[&x];
+             for i in self.m.blocks[cx].phis.iter().chain(&self.m.blocks[cx].body).copied().collect::<Vec<_>>() {
+                 let mut op = self.m.insts[i as usize].op.clone();
+-                map_operands(&mut op, |v| *v = second(self, *v));
+-                if let Op::Phi(inc) = &mut op {
+-                    for e in inc.iter_mut() {
+-                        e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
++                if let Op::Extract(V::Inst(agg), k) = op
++                    && let Some(&halves) = self.ballots.get(&agg)
++                    && let Some(&half) = halves.get(k as usize)
++                {
++                    op = Op::Extract(half, 0);
++                } else {
++                    map_operands(&mut op, |v| *v = second(self, *v));
++                    if let Op::Phi(inc) = &mut op {
++                        for e in inc.iter_mut() {
++                            e.1 = if e.1 == h { first_join } else { to_copy(e.1) };
++                        }
+                     }
+                 }
+                 self.m.insts[i as usize].op = op;
+@@ -643,7 +650,14 @@ impl Pairing<'_> {
+             let body: Vec<u32> = self.m.blocks[x].body.iter().copied().filter(|&i| !own(self.m, i)).collect();
+             for &i in self.m.blocks[x].phis.iter().chain(&body) {
+                 let mut op = self.m.insts[i as usize].op.clone();
+-                map_operands(&mut op, |v| *v = self.at(*v, 0));
++                if let Op::Extract(V::Inst(agg), k) = op
++                    && let Some(&halves) = self.ballots.get(&agg)
++                    && let Some(&half) = halves.get(k as usize)
++                {
++                    op = Op::Extract(half, 0);
++                } else {
++                    map_operands(&mut op, |v| *v = self.at(*v, 0));
++                }
+                 self.m.insts[i as usize].op = op;
+             }
+             self.m.blocks[x].body = body;
+@@ -760,12 +774,14 @@ impl Pairing<'_> {
+                     return Ok(());
+                 }
+                 let (i1t, i32t) = (self.m.int(1), self.m.int(32));
+-                let (k31, k32) = (self.m.i32(31), self.m.i32(32));
++                let (k0, k31, k32) = (self.m.i32(0), self.m.i32(31), self.m.i32(32));
+                 let mut read = |p: &mut Self, lane: V| {
+                     let within = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k31));
+                     let a = p.m.make(out, ty, Op::Call(f, vec![args[0], xa, within]));
+                     let b = p.m.make(out, ty, Op::Call(f, vec![args[0], xb, within]));
+-                    let low = p.m.make(out, i1t, Op::Cmp(pred::IULT, lane, k32));
++                    // RDNA2 v_readlane_b32 masks src1 to 6 bits, so bit 5 selects the half.
++                    let hi = p.m.make(out, i32t, Op::Bin(Bin::And, lane, k32));
++                    let low = p.m.make(out, i1t, Op::Cmp(pred::EQ, hi, k0));
+                     p.m.make(out, ty, Op::Select(low, a, b))
+                 };
+                 let (la, lb) = (self.at(lane, 0), self.at(lane, 1));
+@@ -827,3 +843,89 @@ impl Pairing<'_> {
+         Ok(())
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn region_rewrites_ballot_dword1_extract_and_read_at_masks_lane_bit5() {
++        let mut m = Module::default();
++        let i1t = m.int(1);
++        let i32t = m.int(32);
++        let u4t = m.named_struct("dx.types.fouri32", vec![i32t; 4]);
++        let f_lane = m.dx_func("waveGetLaneIndex", Attr::ReadNone, i32t, &[]);
++        let f_ballot = m.dx_func("waveActiveBallot", Attr::NoUnwind, u4t, &[i1t]);
++        let f_read_at = m.dx_func("waveReadLaneAt.i32", Attr::NoUnwind, i32t, &[i32t, i32t]);
++
++        let entry = m.new_block();
++        let then_b = m.new_block();
++        let join_b = m.new_block();
++
++        let k_lane = m.i32(WAVE_LANE_INDEX as u32);
++        let k_ballot = m.i32(WAVE_BALLOT as u32);
++        let k_read = m.i32(WAVE_READ_AT as u32);
++        let k0 = m.i32(0);
++        let k32 = m.i32(32);
++        let k64 = m.i32(64);
++
++        let lane = m.call(entry, V::Func(f_lane), vec![k_lane]);
++        let is_hi = m.cmp(entry, pred::IUGE, lane, k32);
++        let ballot = m.call(entry, V::Func(f_ballot), vec![k_ballot, is_hi]);
++        let wrapped_lane = m.bin(entry, Bin::Add, lane, k64);
++        let _read = m.call(entry, V::Func(f_read_at), vec![k_read, lane, wrapped_lane]);
++        let cond = m.cmp(entry, pred::IULT, lane, k32);
++        m.terminate(entry, Term::CondBr(cond, then_b, join_b));
++
++        // Inside the per-lane region: extract dword 1 of the 64-lane ballot.
++        let hi_word = m.extract(then_b, ballot, 1);
++        m.terminate(then_b, Term::Br(join_b));
++
++        let phi = m.phi(join_b, i32t);
++        m.set_phi(phi, vec![(k0, entry), (hi_word, then_b)]);
++        m.terminate(join_b, Term::Ret);
++
++        m.pair_lanes(None).expect("pair_lanes must succeed");
++
++        // 1) Two distinct WAVE_BALLOT calls exist (first half and second half), and
++        //    both region copies of the dword-1 extract read index 0 from the second half.
++        let ballots: Vec<u32> = (0..m.insts.len() as u32)
++            .filter(|&i| m.dx_code(i) == Some(WAVE_BALLOT))
++            .collect();
++        assert_eq!(ballots.len(), 2, "expected two 32-lane ballots");
++        let second_ballot = ballots[1];
++        let mut second_extracts = 0usize;
++        for inst in &m.insts {
++            if let Op::Extract(V::Inst(agg), idx) = inst.op
++                && ballots.contains(&agg)
++            {
++                assert_eq!(idx, 0, "paired ballot extract must never remain at dword 1");
++                if agg == second_ballot {
++                    second_extracts += 1;
++                }
++            }
++        }
++        assert_eq!(
++            second_extracts, 2,
++            "both lane copies of the conditional region must extract dword 0 of the second ballot"
++        );
++
++        // 2) WAVE_READ_AT half selection uses `(lane & 32) == 0`, never `IULT(lane, 32)`.
++        let mut saw_bit5_mask = false;
++        let mut saw_eq_zero = false;
++        for inst in &m.insts {
++            if let Op::Bin(Bin::And, _, rhs) = inst.op
++                && m.int_value(rhs) == Some(32)
++            {
++                saw_bit5_mask = true;
++            }
++            if let Op::Cmp(pred::EQ, V::Inst(lhs), rhs) = inst.op
++                && m.int_value(rhs) == Some(0)
++                && matches!(m.insts[lhs as usize].op, Op::Bin(Bin::And, _, m32) if m.int_value(m32) == Some(32))
++            {
++                saw_eq_zero = true;
++            }
++        }
++        assert!(saw_bit5_mask && saw_eq_zero, "WAVE_READ_AT must select half via (lane & 32) == 0");
++    }
++}
+diff --git a/crates/larp-shader/src/emit/by_hash.rs b/crates/larp-shader/src/emit/by_hash.rs
+index b99667c..33b5a25 100644
+--- a/crates/larp-shader/src/emit/by_hash.rs
++++ b/crates/larp-shader/src/emit/by_hash.rs
+@@ -57,14 +57,21 @@ pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
+ const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
+ 
+ const S_NOP: u32 = 0xBF80_0000;
++const PHONE_LUX_FNV: u64 = 0x9d88_3fda_e7bb_eed0;
+ 
+ /// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
+ /// order: a program may have several, each a stretch of its own.
+ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
+     let (len, fnv) = (code.len(), code_key(code));
++    let clean_miss = fnv == PHONE_LUX_FNV && super::sites::missed();
++    code_rules_for_key(len, fnv, super::host_uses_wave32(), clean_miss)
++}
++
++fn code_rules_for_key(len: usize, fnv: u64, wave32: bool, clean_miss: bool) -> impl Iterator<Item = &'static Code> {
+     CODE.iter()
+-        .filter(|r| r.every_host || super::host_uses_wave32())
+         .filter(move |r| r.len == len && r.fnv == fnv)
++        .filter(move |r| r.every_host || wave32)
++        .filter(move |r| r.fnv != PHONE_LUX_FNV || clean_miss)
+ }
+ 
+ /// `code` (a program's GFX10 code as stored) with what [`CODE`] replaces in that program on
+@@ -488,12 +495,13 @@ fn scoped_counted_digest() -> &'static [u8; 32] {
+ }
+ 
+ pub(super) fn tag13_gate(program: &crate::native::NativeProgram, host_wave32: bool) -> bool {
+-    host_wave32
+-        && program.wave64
+-        && matches!(
+-            program.io,
+-            crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32
+-        )
++    program.stage == crate::native::HwStage::Ms
++        || (host_wave32
++            && program.wave64
++            && matches!(
++                program.io,
++                crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 32
++            ))
+ }
+ 
+ /// The rules by hash and optional subsystem sources that apply to `container`,
+@@ -781,6 +789,48 @@ impl Feed {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn phone_lux_only_on_clean_miss_path() {
++        for host in [false, true] {
++            assert_eq!(code_rules_for_key(7040, PHONE_LUX_FNV, host, false).count(), 0);
++            assert_eq!(code_rules_for_key(7040, PHONE_LUX_FNV, host, true).count(), 3);
++            assert_eq!(code_rules_for_key(7036, PHONE_LUX_FNV, host, true).count(), 0);
++        }
++        let rules: Vec<_> = code_rules_for_key(7040, PHONE_LUX_FNV, true, true).collect();
++        assert_eq!(rules.iter().map(|r| (r.from, r.to)).collect::<Vec<_>>(),
++                   [(0x1638, 0x166c), (0x172c, 0x1734), (0x176c, 0x1798)]);
++        for r in &rules {
++            assert_eq!((r.to - r.from) / 4, r.words.len());
++            let bytes: Vec<_> = r.words.iter().copied().chain([0xbf81_0000]).flat_map(u32::to_le_bytes).collect();
++            let decoded = crate::gfx10::decode(&bytes).unwrap();
++            assert_eq!(decoded.last().unwrap().offset, r.to - r.from);
++        }
++        let constant = rules[0].words[7];
++        assert_eq!(constant, rules[2].words[4]);
++        let factor = |l: f32| {
++            let b = l.to_bits();
++            f32::from_bits((b + (b >> 1)).saturating_sub(constant).max(l.recip().to_bits()))
++        };
++        for l in [1.0_f32, 2.0, 4.0, 8.0, 10.7, 12.0] {
++            assert_eq!(factor(l), l.recip());
++        }
++        assert_eq!(factor(256.0), 8.0);
++        for i in 13..=256 {
++            let l = i as f32;
++            let expected = l.recip().max(l.powf(1.5) / 512.0);
++            assert!((factor(l) / expected - 1.0).abs() < 0.082);
++        }
++    }
++
++    #[test]
++    fn tag13_includes_mesh_vertex_lowering() {
++        let mut p = cs_program(false, [32, 1, 1]);
++        p.stage = crate::native::HwStage::Ms;
++        p.io = crate::native::StageIo::None;
++        assert!(tag13_gate(&p, false));
++        assert!(tag13_gate(&p, true));
++    }
++
+     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
+     /// twice only the first entry would be read, and a list that names one twice holds a copy
+     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
+diff --git a/crates/larp-shader/src/emit/by_hash/code.rs b/crates/larp-shader/src/emit/by_hash/code.rs
+index 29c5ecc..42f68dd 100644
+--- a/crates/larp-shader/src/emit/by_hash/code.rs
++++ b/crates/larp-shader/src/emit/by_hash/code.rs
+@@ -750,5 +750,85 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
+             // 1d8 s_nop 0
+         ],
+     },
++    // CS_GenerateRayCoords (022eb4531da1421b) emits a 2x2 block of fog
++    // reconstruction tiles per group. The final group can extend one tile
++    // past the visible grid on either axis. Padding must never take a slot
++    // from either compacted list. Use the same dimensions as the list stride.
++    // A 16384x16384 D3D12 fog image has at most 2048x2048 8x8 tiles,
++    // so even two lists of width*height entries fit signed 32-bit indices.
++    // Keep the last instruction at its original offset: the code is followed
++    // by a PC-relative lookup table read during the preceding texture work.
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x708, to: 0x718,
++        words: &[
++            0xBF88_002A,              // s_cbranch_execz 0x7b4 (same exit, after the last barrier)
++            0xF424_0318, 0xFA00_0B90, // s_buffer_load_dwordx2 s[12:13], s[48:51], 0xb90
++            0xBF8C_C07F,              // s_waitcnt lgkmcnt(0)
++        ],
++    },
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x750, to: 0x75c,
++        words: include!("fog_tile_bounds.rs"),
++    },
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x76c, to: 0x780,
++        words: &[
++            0xD501_0002, 0x0011_0081, // v_cndmask_b32 v2, 1, 0, s4 (fold the list-select XOR)
++            0xD76F_0000, 0x0415_2100, // v_lshl_or_b32 v0, v0, 16, v5 (pack x:y)
++            0x7E02_0280,              // v_mov_b32 v1, 0 (unused output channel)
++        ],
++    },
++    Code { len: 2240, fnv: 0x344d95a200f626b7, every_host: true, from: 0x798, to: 0x79c,
++        words: &[0x9304_0D0C] }, // s_mul_i32 s4, s12, s13 (the list stride)
++    Code {
++        len: 7040,
++        fnv: 0x9d88_3fda_e7bb_eed0,
++        from: 0x1638,
++        to: 0x166c,
++        every_host: true,
++        words: &[
++            0xF424_019C,
++            0xFA00_0000,
++            0x7E38_0284,
++            0xBF8C_C07F,
++            0x9009_8106,
++            0x8006_0906,
++            0x8086_FF06,
++            0x2440_0000,
++            0x8506_0680,
++            0x8486_0706,
++            0x0E20_2606,
++            0x0E22_2806,
++            0x0E24_2C06,
++        ],
++    },
++    Code {
++        len: 7040,
++        fnv: 0x9d88_3fda_e7bb_eed0,
++        from: 0x172c,
++        to: 0x1734,
++        every_host: true,
++        words: &[
++            0xF424_019C,
++            0xFA00_0000,
++        ],
++    },
++    Code {
++        len: 7040,
++        fnv: 0x9d88_3fda_e7bb_eed0,
++        from: 0x176c,
++        to: 0x1798,
++        every_host: true,
++        words: &[
++            0xBF8C_C07F,
++            0x9009_8106,
++            0x8006_0906,
++            0x8086_FF06,
++            0x2440_0000,
++            0x8506_0680,
++            0x8486_0706,
++            0x0E26_2606,
++            0x0E28_2806,
++            0x0E2C_2C06,
++            0x0E40_3B1B,
++        ],
++    },
+ ]
+ }
+diff --git a/crates/larp-shader/src/emit/by_hash/fog_tile_bounds.rs b/crates/larp-shader/src/emit/by_hash/fog_tile_bounds.rs
+new file mode 100644
+index 0000000..1c5a430
+--- /dev/null
++++ b/crates/larp-shader/src/emit/by_hash/fog_tile_bounds.rs
+@@ -0,0 +1,7 @@
++// The entries of the fog tile-list bounds check in by_hash::CODE.
++// The active lanes hold an unpacked tile coordinate in v0 (x), v5 (y).
++&[
++    0x7DA8_000C, // v_cmpx_gt_u32 s12, v0 (x < width)
++    0x7DA8_0A0D, // v_cmpx_gt_u32 s13, v5 (y < height)
++    0xBF88_0016, // s_cbranch_execz 0x7b4 (exit before the atomic and store)
++]
+diff --git a/crates/larp-shader/src/emit/lower.rs b/crates/larp-shader/src/emit/lower.rs
+index 298c02f..d60d26b 100644
+--- a/crates/larp-shader/src/emit/lower.rs
++++ b/crates/larp-shader/src/emit/lower.rs
+@@ -1443,9 +1443,18 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
+                         && v.sdwa.is_none()
+                         && !name.starts_with("v_mbcnt")
+                         && !name.starts_with("v_cmpx")
++                        && !name.starts_with("v_div_fmas")
+                         && !name.contains("lane") =>
+                 {
+-                    v.src.clone()
++                    let reads_dst = matches!(
++                        name,
++                        "v_fmac_f32" | "v_mac_f32" | "v_fmac_f16" | "v_mac_f16" | "v_swap_b32" | "v_swap_b16"
++                    ) || name.starts_with("v_dot");
++                    let mut ops = v.src.clone();
++                    if reads_dst && let Some(dst) = v.dst {
++                        ops.push(dst);
++                    }
++                    ops
+                 }
+                 _ => continue,
+             };
+@@ -1453,18 +1462,26 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
+                 continue; // lanes outside EXEC keep another value
+             }
+             let alike = ops.iter().all(|op| match *op {
+-                Operand::Vector { reg, .. } => {
+-                    // every dword of the operand the instruction reads from that register on
+-                    let read: Vec<Value> =
+-                        inst.reads.iter().filter(|r| matches!(r.0, Reg::V(x) if x >= reg)).map(|r| r.1).collect();
+-                    !read.is_empty() && read.iter().all(|x| same.contains(x))
+-                }
+-                // a scalar is one value; a lane mask is not, unless a compare of such values made it
+-                Operand::Scalar { code, .. } if code != NULL => {
+-                    inst.read(Reg::S(code)).is_none_or(|x| !is_mask(x) || same.contains(&x))
+-                }
+-                _ => true,
+-            });
++                    Operand::Vector { reg, .. } => {
++                        // every dword of the operand the instruction reads from that register on
++                        let read: Vec<Value> = inst
++                            .reads
++                            .iter()
++                            .filter(|r| matches!(r.0, Reg::V(x) if x >= reg))
++                            .map(|r| r.1)
++                            .collect();
++                        !read.is_empty() && read.iter().all(|x| same.contains(x))
++                    }
++                    // a scalar is one value; a lane mask is not, unless a compare of such values made it
++                    Operand::Scalar { code, dwords } if code != NULL => {
++                        (code..code.saturating_add(dwords)).all(|c| {
++                            inst.read(Reg::S(c)).is_none_or(|x| !is_mask(x) || same.contains(&x))
++                        })
++                    }
++                    // VCCZ/EXECZ/SCC/LDS_DIRECT and interpolation attributes are not lane-uniform.
++                    Operand::Const(251..=254) | Operand::Attr { .. } => false,
++                    _ => true,
++                });
+             if alike {
+                 same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+             }
+@@ -11488,11 +11505,14 @@ impl<'a> Lower<'a> {
+             }
+         }
+         if let Some((rows, banks)) = masks {
+-            // Row (16 lanes) and bank (4 lanes of a row) write masks.
++            // Row (16 lanes, 0..3 across the 64-lane console wave) and bank
++            // (4 lanes of a row) write masks. Must use `console_lane()` so
++            // lanes 32..63 on wave32 test row_mask bits 2..3 instead of 0..1.
++            let clane = self.console_lane();
+             let (four, two, three) = (k(self, 4), k(self, 2), k(self, 3));
+-            let ri = self.s.m.bin(c, Bin::LShr, lane, four);
++            let ri = self.s.m.bin(c, Bin::LShr, clane, four);
+             let ri = self.s.m.bin(c, Bin::And, ri, three);
+-            let bi = self.s.m.bin(c, Bin::LShr, lane, two);
++            let bi = self.s.m.bin(c, Bin::LShr, clane, two);
+             let bi = self.s.m.bin(c, Bin::And, bi, three);
+             let (rm, bm) = (k(self, u32::from(rows)), k(self, u32::from(banks)));
+             let rb = self.s.m.bin(c, Bin::LShr, rm, ri);
+@@ -17822,6 +17842,33 @@ mod int_image_load_tests {
+         assert!(names.iter().any(|n| n == "dx.op.textureLoad.f32"), "{names:?}");
+         assert!(!names.iter().any(|n| n == "dx.op.textureLoad.i32"), "{names:?}");
+     }
++
++    #[test]
++    fn lane_uniform_rejects_v_fmac_with_per_lane_accumulator() {
++        // v_fmac_f32 v0, s0, v1 (VOP2 opcode 0x2b): v0 is an implicit VGPR read
++        // (initial per-lane thread ID). Even if src0/src1 were uniform, v0 is
++        // per-lane so the output of v_fmac_f32 must NOT be marked wave-uniform.
++        // Here: v_mov_b32 v1, 1.0 (uniform); v_fmac_f32 v0, 1.0, v1; s_endpgm
++        // VOP1 v_mov_b32 v1, 1.0 (inline const 0xf2 = 242):
++        let mov_uniform = vop1(0x001, 1, 242);
++        // VOP2 v_fmac_f32 v0, 1.0 (242), v1:
++        let fmac = vop2(0x2b, 0, 1, 242);
++        let bytes: Vec<u8> = [mov_uniform, fmac, S_ENDPGM]
++            .into_iter()
++            .flat_map(u32::to_le_bytes)
++            .collect();
++        let program = crate::ir::build(&bytes, true, 8).expect("ir");
++        let st = crate::structure::structure(&program).expect("structure");
++        let all = vec![true; program.blocks.len()];
++        let uniform = super::lane_uniform(&program, &st, &all);
++        let mov_val = program.blocks[0].insts[0].writes[0].1;
++        let fmac_val = program.blocks[0].insts[1].writes[0].1;
++        assert!(uniform.contains(&mov_val), "v_mov_b32 of constant should be uniform");
++        assert!(
++            !uniform.contains(&fmac_val),
++            "v_fmac_f32 reading per-lane accumulator v0 must not be marked uniform"
++        );
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/larp-shader/src/emit/validator.rs b/crates/larp-shader/src/emit/validator.rs
+index 6c220a3..986128b 100644
+--- a/crates/larp-shader/src/emit/validator.rs
++++ b/crates/larp-shader/src/emit/validator.rs
+@@ -8,19 +8,23 @@
+ use std::ffi::c_void;
+ use std::path::PathBuf;
+ 
++#[cfg(windows)]
+ use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+ 
+ type Hresult = i32;
+ 
++#[cfg(windows)]
+ #[repr(C)]
+ struct Guid(u32, u16, u16, [u8; 8]);
+ 
++#[cfg(windows)]
+ const CLSID_DXC_VALIDATOR: Guid = Guid(
+     0x8ca3_e215,
+     0xf728,
+     0x4cf3,
+     [0x8c, 0xdd, 0x88, 0xaf, 0x91, 0x75, 0x87, 0xa1],
+ );
++#[cfg(windows)]
+ const IID_IDXC_VALIDATOR: Guid = Guid(
+     0xa6e8_2bd2,
+     0x1fd7,
+@@ -30,6 +34,7 @@ const IID_IDXC_VALIDATOR: Guid = Guid(
+ /// `DxcValidatorFlags_InPlaceEdit`: sign the container we pass.
+ const IN_PLACE_EDIT: u32 = 1;
+ 
++#[cfg(windows)]
+ type CreateInstance =
+     unsafe extern "system" fn(*const Guid, *const Guid, *mut *mut c_void) -> Hresult;
+ 
+@@ -133,7 +138,16 @@ impl Validator {
+         versions.pop()
+     }
+ 
++    /// Off Windows there is no `dxil.dll` to load. The Win32 loader is not
++    /// named here, so a test that asks for the validator on such a host
++    /// still links and goes on without it.
++    #[cfg(not(windows))]
++    pub fn load(_path: Option<&std::path::Path>) -> Result<Self, String> {
++        Err("dxil.dll loads on Windows only".to_owned())
++    }
++
+     /// Loads `path`'s validator (or `dxil.dll` from the DLL search path).
++    #[cfg(windows)]
+     pub fn load(path: Option<&std::path::Path>) -> Result<Self, String> {
+         let name: Vec<u16> = path
+             .map_or_else(|| "dxil.dll".into(), |p| p.as_os_str().to_owned())
+@@ -219,3 +233,15 @@ impl Drop for Validator {
+         unsafe { release(self.object) };
+     }
+ }
++
++#[cfg(all(test, not(windows)))]
++mod tests {
++    use super::Validator;
++
++    /// Off Windows the validator does not load, and asking for it names no
++    /// Win32 loader symbol: with one named, this test binary does not link.
++    #[test]
++    fn load_is_an_error_off_windows() {
++        assert!(Validator::load(None).is_err());
++    }
++}
+diff --git a/crates/larp-shader/src/gfx10/fields.rs b/crates/larp-shader/src/gfx10/fields.rs
+index 6fb70a9..6212d41 100644
+--- a/crates/larp-shader/src/gfx10/fields.rs
++++ b/crates/larp-shader/src/gfx10/fields.rs
+@@ -589,7 +589,9 @@ impl Instruction {
+                     }
+                 }
+                 let vdst = w0 & 0xFF;
+-                v.dst = Some(if compare {
++                v.dst = Some(if name.starts_with("v_cmpx") {
++                    scalar(EXEC, lanes)
++                } else if compare {
+                     scalar(vdst as u8, lanes)
+                 } else {
+                     valu_dst(name, vdst, dst_n)
+diff --git a/crates/larp-shader/src/gfx10/mod.rs b/crates/larp-shader/src/gfx10/mod.rs
+index 39e35f2..260b4ec 100644
+--- a/crates/larp-shader/src/gfx10/mod.rs
++++ b/crates/larp-shader/src/gfx10/mod.rs
+@@ -272,7 +272,12 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
+         // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
+         let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
+         match w >> 25 {
+-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
++            0x3F => {
++                let opcode = (w >> 9) & 0xFF;
++                // v_nop, v_pipeflush and v_clrexcp ignore SRC0.
++                let len = if matches!(opcode, 0x00 | 0x1b | 0x41) { 1 } else { 1 + extra };
++                (Encoding::Vop1, opcode, len)
++            }
+             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
+             op => {
+                 let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
+@@ -429,6 +434,32 @@ fn isa(offset: usize, reason: &'static str) -> ShaderError {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn operandless_vop1_keeps_the_next_instruction() {
++        for opcode in [0, 0x1b, 0x41] {
++            for src in 0..512 {
++                let words = [0x7e00_0000u32 | (opcode << 9) | src, 0xbf81_0000];
++                let code = words.map(u32::to_le_bytes).concat();
++                let decoded = decode(&code).expect("two instructions");
++                assert_eq!(decoded.len(), 2);
++                assert_eq!((decoded[1].offset, decoded[1].name()), (4, Some("s_endpgm")));
++            }
++        }
++        let code = [0x7e00_02ffu32, 123, 0xbf81_0000].map(u32::to_le_bytes).concat();
++        assert_eq!(decode(&code).unwrap()[1].offset, 8);
++    }
++
++    #[test]
++    fn vop3_cmpx_writes_exec_in_either_wave_size() {
++        let code = [0xd411_0005u32, 0x0001_e501, 0xbf81_0000].map(u32::to_le_bytes).concat();
++        let decoded = decode(&code).unwrap();
++        assert_eq!(decoded[0].name(), Some("v_cmpx_lt_f32"));
++        for (wave64, dwords) in [(false, 1), (true, 2)] {
++            let Fields::Valu(v) = decoded[0].fields(wave64) else { panic!("expected a VALU instruction") };
++            assert_eq!(v.dst, Some(Operand::Scalar { code: 126, dwords }));
++        }
++    }
++
+     #[test]
+     fn opcode_lut_matches_binary_search_for_all_encodings() {
+         use opcodes as t;
+diff --git a/crates/larp-shader/tests/fog_tile_bounds.rs b/crates/larp-shader/tests/fog_tile_bounds.rs
+new file mode 100644
+index 0000000..0eb24d0
+--- /dev/null
++++ b/crates/larp-shader/tests/fog_tile_bounds.rs
+@@ -0,0 +1,168 @@
++// Exercise the replacement's decoded bounds guard on a synthetic fog dispatch.
++use larp_shader::gfx10::{self, Fields, Operand};
++
++const GUARD: &[u32] = include!("../src/emit/by_hash/fog_tile_bounds.rs");
++
++fn bounds_compares() -> [(usize, usize); 2] {
++    // Stand in for the append and early-exit paths with distinct s_endpgms.
++    let end = 0x7b4 - 0x750;
++    let mut code = vec![0xbf81_0000_u32; end / 4 + 1];
++    code[..GUARD.len()].copy_from_slice(GUARD);
++    let bytes: Vec<_> = code.into_iter().flat_map(u32::to_le_bytes).collect();
++    let ins = gfx10::decode(&bytes).unwrap();
++    assert_eq!(ins.len(), 5);
++    assert_eq!(ins[2].name(), Some("s_cbranch_execz"));
++    assert_eq!(ins[3].offset, GUARD.len() * 4);
++    assert_eq!(ins[4].offset, end);
++
++    std::array::from_fn(|i| {
++        assert_eq!(ins[i].name(), Some("v_cmpx_gt_u32"));
++        let Fields::Valu(operands) = ins[i].fields(false) else {
++            panic!("expected a vector compare");
++        };
++        let [Operand::Scalar { code, .. }, Operand::Vector { reg, .. }] = operands.src[..] else {
++            panic!("expected a scalar dimension and a vector coordinate");
++        };
++        let dimension = match code {
++            12 => 0, // width
++            13 => 1, // height
++            _ => panic!("unexpected dimension register s{code}"),
++        };
++        let coordinate = match reg {
++            0 => 0, // x
++            5 => 1, // y
++            _ => panic!("unexpected coordinate register v{reg}"),
++        };
++        (dimension, coordinate)
++    })
++}
++
++// An empty EXEC branches around the append. Partial groups fall through
++// with the surviving lanes still active.
++fn append_lanes(
++    compares: [(usize, usize); 2],
++    size: [u32; 2],
++    tiles: [[u32; 2]; 4],
++) -> Option<[bool; 4]> {
++    let mut exec = [true; 4];
++    for (dimension, coordinate) in compares {
++        for (active, tile) in exec.iter_mut().zip(tiles) {
++            *active &= size[dimension] > tile[coordinate];
++        }
++    }
++    exec.contains(&true).then_some(exec)
++}
++
++#[test]
++fn partial_fog_groups_only_reserve_visible_tiles() {
++    const SIZES: [u32; 5] = [1, 2, 159, 160, 161];
++    let compares = bounds_compares();
++    for width in SIZES {
++        for height in SIZES {
++            let size = [width, height];
++            // Move a synthetic straight class boundary past each edge of the grid.
++            for axis in 0..2 {
++                let n = size[axis];
++                for split in [0, 1, 2, n.saturating_sub(1), n, n + 1] {
++                    let mut lists = [Vec::new(), Vec::new()];
++                    // Include one wholly padded group on each axis to hit the early exit.
++                    for y in (0..height + 2).step_by(2) {
++                        for x in (0..width + 2).step_by(2) {
++                            let tiles = [[x, y], [x + 1, y], [x, y + 1], [x + 1, y + 1]];
++                            let Some(exec) = append_lanes(compares, size, tiles) else {
++                                continue;
++                            };
++                            for (active, tile) in exec.into_iter().zip(tiles) {
++                                if active {
++                                    let class = usize::from(tile[axis] < split);
++                                    lists[class].push(tile);
++                                }
++                            }
++                        }
++                    }
++                    assert_eq!(lists[1].len(), (split.min(n) * size[1 - axis]) as usize);
++                    let mut seen = vec![false; (width * height) as usize];
++                    for [x, y] in lists.into_iter().flatten() {
++                        assert!(
++                            x < width && y < height,
++                            "tile ({x},{y}) outside {width}x{height}"
++                        );
++                        let slot = &mut seen[(y * width + x) as usize];
++                        assert!(!*slot, "duplicate tile ({x},{y}) in {width}x{height}");
++                        *slot = true;
++                    }
++                    assert!(
++                        seen.iter().all(|&present| present),
++                        "missing tile in {width}x{height}"
++                    );
++                }
++            }
++        }
++    }
++}
++
++#[test]
++fn fog_guard_checks_unsigned_coordinates_before_append() {
++    let compares = bounds_compares();
++    for axis in 0..2 {
++        // -1 and INT_MIN as register bits. A high coordinate on one axis
++        // must not alias a visible tile via packing or slot arithmetic.
++        let tiles_at = |values: [u32; 4]| {
++            values.map(|value| {
++                let mut tile = [0, 0];
++                tile[axis] = value;
++                tile
++            })
++        };
++        assert_eq!(
++            append_lanes(
++                compares,
++                [160, 160],
++                tiles_at([159, 160, u32::MAX, 1 << 31])
++            ),
++            Some([true, false, false, false])
++        );
++
++        // Predicate-only limits, independent of supported texture extents.
++        // Exercise both sides of the unsigned sign bit and the largest
++        // representable bound without allocating a grid or adding one to MAX.
++        for (bound, coords, expected) in [
++            (0, [0, 1, 1 << 31, u32::MAX], None),
++            (
++                1 << 31,
++                [i32::MAX as u32, 1 << 31, u32::MAX - 1, u32::MAX],
++                Some([true, false, false, false]),
++            ),
++            (
++                u32::MAX,
++                [i32::MAX as u32, 1 << 31, u32::MAX - 1, u32::MAX],
++                Some([true, true, true, false]),
++            ),
++        ] {
++            let mut size = [1, 1];
++            size[axis] = bound;
++            assert_eq!(append_lanes(compares, size, tiles_at(coords)), expected);
++        }
++    }
++}
++
++#[test]
++fn largest_fog_grid_keeps_both_lists_addressable() {
++    // D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION, in texels. The reconstruction
++    // dispatch processes 8x8 texels per tile.
++    const D3D12_TEXTURE_AXIS: u32 = 16_384;
++    let axis = D3D12_TEXTURE_AXIS.div_ceil(8);
++    let last = axis - 1;
++    let tiles = [[last, last], [axis, last], [last, axis], [u32::MAX, last]];
++    assert_eq!(
++        append_lanes(bounds_compares(), [axis, axis], tiles),
++        Some([true, false, false, false])
++    );
++
++    // The shader has a signed 32-bit stride and adds the list-local index
++    // to either zero or that stride. Check the last possible entry.
++    let axis = i32::try_from(axis).unwrap();
++    let stride = axis.checked_mul(axis).unwrap();
++    assert_eq!(stride, 4_194_304);
++    assert_eq!(stride.checked_add(stride - 1), Some(8_388_607));
++}
+diff --git a/crates/larp-shader/tests/sources.rs b/crates/larp-shader/tests/sources.rs
+index d22d2b6..51fb9aa 100644
+--- a/crates/larp-shader/tests/sources.rs
++++ b/crates/larp-shader/tests/sources.rs
+@@ -191,6 +191,7 @@ fn core_reaches_scoped_only_at_known_sites() {
+         ("emit/lower.rs", "alike = super::alike::find(p, x.st, &x.res.waterfall.reads);"),
+         ("emit/lower.rs", "let own_bits: super::own_bits::OwnBits = match &exchange {"),
+         ("emit/lower.rs", "super::own_bits::find(p, x.st)"),
++        ("emit/lower.rs", "None if vs_all.is_some() => super::own_bits::find(p, x.st),"),
+         ("emit/lower.rs", "&& counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();"),
+         ("emit/lower.rs", "self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;"),
+         ("emit/lower.rs", "self.spanned(inst, live, |l| l.bvh(inst, b, i)).map_err(|why| unsupported(offset, why))?;"),
