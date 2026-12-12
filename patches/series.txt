@@ -75,3 +75,4 @@ larp-nomesh-v071-stream-budget.patch
 larp-nomesh-v071-elastic-stream-budget.patch
 larp-nomesh-v071-taken-window.patch
 larp-nomesh-v071-issue48-49.patch
+larp-nomesh-v071-fg-inputs.patch

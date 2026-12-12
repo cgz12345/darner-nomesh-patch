@@ -45,7 +45,7 @@ const SRVS: u32 = 6;
 const TABLES: u32 = 96;
 
 /// The constants' 32-bit values (`Constants` in the shader).
-const CONSTANTS: u32 = 20;
+const CONSTANTS: u32 = 24;
 
 /// The passes, by the shader's PASS number.
 const CLEAR: usize = 0;
@@ -106,6 +106,8 @@ struct Constants {
     pad: u32,
     vsz: [u32; 2],
     vsz_a: [u32; 2],
+    jitter_cancel: [f32; 2],
+    jitter_cancel_a: [f32; 2],
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
@@ -124,6 +126,8 @@ pub(crate) struct Frame<'a> {
     pub render: [u32; 2],
     pub vectors_size: [u32; 2],
     pub vectors_scale: [f32; 2],
+    pub jitter: [f32; 2],
+    pub vectors_jittered: bool,
     /// The two plane distances, in the title's order.
     pub planes: [f32; 2],
     pub depth_inverted: bool,
@@ -260,6 +264,9 @@ struct History {
     vectors_size: [u32; 2],
     depth_inverted: bool,
     vectors_scale: [f32; 2],
+    jitter: [f32; 2],
+    jitter_cancel: [f32; 2],
+    vectors_jittered: bool,
     valid: bool,
 }
 
@@ -349,6 +356,18 @@ fn render_motion_scale(scale: [f32; 2], render: [u32; 2], vectors: [u32; 2]) -> 
     })
 }
 
+fn motion_jitter_cancel(previous: [f32; 2], current: [f32; 2], render: [u32; 2], vectors: [u32; 2], jittered: bool) -> [f32; 2] {
+    if !jittered { return [0.0; 2]; }
+    [0, 1].map(|i| (previous[i] - current[i]) * render[i] as f32 / vectors[i].max(1) as f32)
+}
+
+#[test]
+fn jitter_cancellation_uses_previous_minus_current_in_depth_pixels() {
+    assert_eq!(motion_jitter_cancel([0.25, -0.25], [-0.25, 0.25], [960, 540], [960, 540], true), [0.5, -0.5]);
+    assert_eq!(motion_jitter_cancel([0.25, -0.25], [-0.25, 0.25], [960, 540], [1920, 1080], true), [0.25, -0.25]);
+    assert_eq!(motion_jitter_cancel([0.25, -0.25], [-0.25, 0.25], [960, 540], [960, 540], false), [0.0; 2]);
+}
+
 #[test]
 fn motion_scale_is_in_depth_grid_pixels() {
     assert_eq!(render_motion_scale([1920.0, -1080.0], [960, 540], [1920, 1080]), [960.0, -540.0]);
@@ -406,6 +425,9 @@ impl Context {
                 vectors_size: [0, 0],
                 depth_inverted: false,
                 vectors_scale: [0.0, 0.0],
+                jitter: [0.0; 2],
+                jitter_cancel: [0.0; 2],
+                vectors_jittered: false,
                 valid: false,
             }),
             memory,
@@ -456,7 +478,8 @@ impl Context {
             return Err("no copies of the frame before".to_owned());
         };
         let show_b = !history.valid || f.reset || history.render != f.render
-            || history.vectors_size != f.vectors_size || history.depth_inverted != f.depth_inverted;
+            || history.vectors_size != f.vectors_size || history.depth_inverted != f.depth_inverted
+            || history.vectors_jittered != f.vectors_jittered;
         let mut flags = switches();
         if f.depth_inverted {
             flags |= F_DEPTH_INVERTED;
@@ -471,6 +494,8 @@ impl Context {
         let a_vectors_size = if show_b { f.vectors_size } else { history.vectors_size };
         let b_scale = render_motion_scale(f.vectors_scale, f.render, f.vectors_size);
         let a_scale = if show_b { b_scale } else { history.vectors_scale };
+        let jitter_cancel = motion_jitter_cancel(if show_b { f.jitter } else { history.jitter }, f.jitter, f.render, f.vectors_size, f.vectors_jittered);
+        let jitter_cancel_a = if show_b { jitter_cancel } else { history.jitter_cancel };
         let base = Constants {
             rsz: [f.render[0].max(1), f.render[1].max(1)],
             rsz_a: [a_render[0].max(1), a_render[1].max(1)],
@@ -485,6 +510,8 @@ impl Context {
             pad: 0,
             vsz: f.vectors_size,
             vsz_a: a_vectors_size,
+            jitter_cancel,
+            jitter_cancel_a,
         };
 
         // The tables: one per generated frame, alike but for the output.
@@ -609,6 +636,9 @@ impl Context {
         history.vectors_size = f.vectors_size;
         history.depth_inverted = f.depth_inverted;
         history.vectors_scale = b_scale;
+        history.jitter = f.jitter;
+        history.jitter_cancel = jitter_cancel;
+        history.vectors_jittered = f.vectors_jittered;
         history.valid = true;
         Ok(())
     }

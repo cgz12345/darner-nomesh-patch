@@ -26,6 +26,8 @@ cbuffer Constants : register(b0)
     uint pad0;
     uint2 vsz;
     uint2 vszA;
+    float2 jitterCancel;
+    float2 jitterCancelA;
 };
 
 // flags
@@ -52,7 +54,7 @@ RWTexture2D<float4> lvl[7] : register(u2);
 RWTexture2D<float4> outImg : register(u9);
 SamplerState linearClamp : register(s0);
 
-float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
+float rz_of(float d) { return isfinite(d) ? saturate((flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d) : 0.0; }
 float meters(float rz)
 {
     const float n = min(nearp, farp), f = max(nearp, farp);
@@ -60,9 +62,10 @@ float meters(float rz)
     const float finite = n * f / (n + max(rz, 0.0) * (f - n));
     return rz <= 0.0 ? 1e5 : ((f > 1e6 || f <= n) ? far_inf : finite);
 }
-float2 mv_of(Texture2D<float4> tex, int2 q, float2 s)
+float2 mv_of(Texture2D<float4> tex, int2 q, float2 s, float2 cancel)
 {
-    const float2 m = tex.Load(int3(q, 0)).xy * s;
+    const float2 m = tex.Load(int3(q, 0)).xy * s - cancel;
+    if (!all(isfinite(m))) return float2(0.0, 0.0);
     return (flags & F_MVFLIP) != 0u ? -m : m;
 }
 float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
@@ -74,8 +77,8 @@ int2 motion_coord(int2 q, uint2 r, uint2 v)
         return p;
     return clamp(int2((float2(p) + 0.5) * float2(v) / float2(r)), int2(0, 0), int2(v) - 1);
 }
-float2 mB(int2 q) { return mv_of(mvB, motion_coord(q, rsz, vsz), vscale); }
-float2 mA(int2 q) { return mv_of(mvA, motion_coord(q, rszA, vszA), vscaleA); }
+float2 mB(int2 q) { return mv_of(mvB, motion_coord(q, rsz, vsz), vscale, jitterCancel); }
+float2 mA(int2 q) { return mv_of(mvA, motion_coord(q, rszA, vszA), vscaleA, jitterCancelA); }
 
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)

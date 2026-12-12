@@ -115,7 +115,7 @@ parts.append(extract("barriers/scope.rs", "LAYOUT_UNDEFINED", "const"))
 for name in ["LAYOUT_GENERIC_READ", "LAYOUT_SHADER_RESOURCE", "LAYOUT_DIRECT_GENERIC_READ", "LAYOUT_RENDER_TARGET", "ALL_SUBRESOURCES", "WHOLE"]:
     parts.append(extract("barriers.rs", name, "const"))
 parts.extend(extract("barriers.rs", name) for name in ["focus_mask_candidate", "focus_mask_clear_is_narrow"])
-parts.extend(extract("mvfg.rs", name) for name in ["render_motion_scale", "motion_scale_is_in_depth_grid_pixels"])
+parts.extend(extract("mvfg.rs", name) for name in ["render_motion_scale", "motion_scale_is_in_depth_grid_pixels", "motion_jitter_cancel", "jitter_cancellation_uses_previous_minus_current_in_depth_pixels"])
 parts.append(extract("shadow.rs", "DIFF_CHUNK", "const"))
 parts.extend(extract("shadow.rs", name) for name in ["first_difference_scalar", "last_difference_scalar", "first_difference_avx2", "last_difference_avx2", "first_difference", "last_difference", "difference_bounds_match_scalar"])
 for file, names in files.items():

@@ -921,7 +921,7 @@ fn valid_frame_inputs(sizes: [[u32; 2]; 2], shapes: [InputShape; 2], jitter: [f3
         !size.contains(&0) && u64::from(size[0]) <= shape.width && size[1] <= shape.height
             && shape.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D.0
             && shape.array_or_depth == 1 && shape.samples == 1 && shape.mips != 0
-    }) && jitter.into_iter().chain(scale).all(f32::is_finite)
+    }) && jitter.into_iter().all(f32::is_finite) && scale.into_iter().all(|v| v.is_finite() && v != 0.0)
 }
 
 #[test]
@@ -946,6 +946,7 @@ fn frame_inputs_reject_out_of_bounds_and_nonfinite_values() {
     assert!(!valid_frame_inputs(sizes, [shape, InputShape { samples: 4, ..shape }], [0.0; 2], [1.0; 2]));
     assert!(!valid_frame_inputs(sizes, [shape; 2], [f32::NAN, 0.0], [1.0; 2]));
     assert!(!valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [1.0, f32::INFINITY]));
+    assert!(!valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [1.0, 0.0]));
 }
 
 
@@ -1030,6 +1031,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         missing(title_list);
         return;
     };
+    let vector_size = if d.vectors_at_output { d.upscale } else { d.render };
+    if !valid_frame_inputs([d.render, vector_size], [describe(depth).1, describe(vectors).1], d.jitter, d.vectors_scale) {
+        missing(title_list);
+        return;
+    }
     let Some(copies) = input_copies(depth, vectors) else {
         missing(title_list);
         return;
@@ -2682,6 +2688,8 @@ pub(crate) fn present(
                             render: inputs.render,
                             vectors_size: inputs.vectors_size,
                             vectors_scale: inputs.vectors_scale,
+                            jitter: inputs.jitter,
+                            vectors_jittered: inputs.vectors_jittered,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
