@@ -49,7 +49,7 @@ jobs:
         run: |
           python tools/package-dittosr.py --destination dist/package/dittosr
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Fetch and provision pinned XeSS SR runtime
+      - name: Fetch and provision pinned XeSS SR and FG runtime
         shell: pwsh
         run: |
           python tools/package-xess.py --destination dist/package/xess
@@ -86,7 +86,7 @@ jobs:
           New-Item -ItemType Directory -Path "$stage/tools" -Force | Out-Null
           Copy-Item tools/nomesh-bench.py, tools/test-nomesh-bench.py, tools/test-nomesh-mvfg.py, tools/bench-nomesh-diff.py, tools/temporal-light-report.py, tools/frame-pipeline-report.py, tools/run-frame-pipeline.py "$stage/tools"
           $env:LARP_COMMIT | Set-Content -Encoding ascii "$stage/BUILD-COMMIT.txt"
-          $required = @('larp.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','D3D12/d3d12SDKLayers.dll','fidelityfx/amd_fidelityfx_loader_dx12.dll','fidelityfx/amd_fidelityfx_upscaler_dx12.dll','fidelityfx/amd_fidelityfx_framegeneration_dx12.dll','fidelityfx/amd-fidelityfx-license.md','shader-replace/no-ray','shader-replace/heap-2097152','dittosr/amd_fidelityfx_dx12.dll','dittosr/dittosr.ini','dittosr/LICENSE','dittosr/THIRD-PARTY-NOTICES.md','dittosr/SOURCE.json','xess/libxess.dll','xess/LICENSE.txt','xess/third-party-programs.txt','xess/SOURCE.json','dlss/nvngx_dlss.dll','dlss/nvngx_dlssg.dll','dlss/LICENSE.txt','dlss/streamline-license.txt','dlss/streamline-third-party-licenses.md','dlss/nvngx_dlss.license.txt','dlss/SOURCE.json','dittosr/licenses/LICENSE-snapdragon-gsr.txt','dittosr/licenses/LICENSE-cortao.txt','dittosr/licenses/ffx_api/LICENSE.txt','dittosr/licenses/optiscaler/LICENSE.txt','patches/series.txt','patches/larp-nomesh-legacy-barriers.patch','patches/larp-nomesh-release-0.6.1-guards.patch','BUILD-COMMIT.txt','tools/nomesh-bench.py')
+          $required = @('larp.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','D3D12/d3d12SDKLayers.dll','fidelityfx/amd_fidelityfx_loader_dx12.dll','fidelityfx/amd_fidelityfx_upscaler_dx12.dll','fidelityfx/amd_fidelityfx_framegeneration_dx12.dll','fidelityfx/amd-fidelityfx-license.md','shader-replace/no-ray','shader-replace/heap-2097152','dittosr/amd_fidelityfx_dx12.dll','dittosr/dittosr.ini','dittosr/LICENSE','dittosr/THIRD-PARTY-NOTICES.md','dittosr/SOURCE.json','xess/libxess.dll','xess/libxess_fg.dll','xess/libxell.dll','xess/LICENSE.txt','xess/third-party-programs.txt','xess/SOURCE.json','dlss/nvngx_dlss.dll','dlss/nvngx_dlssg.dll','dlss/LICENSE.txt','dlss/streamline-license.txt','dlss/streamline-third-party-licenses.md','dlss/nvngx_dlss.license.txt','dlss/SOURCE.json','dittosr/licenses/LICENSE-snapdragon-gsr.txt','dittosr/licenses/LICENSE-cortao.txt','dittosr/licenses/ffx_api/LICENSE.txt','dittosr/licenses/optiscaler/LICENSE.txt','patches/series.txt','patches/larp-nomesh-legacy-barriers.patch','patches/larp-nomesh-release-0.6.1-guards.patch','BUILD-COMMIT.txt','tools/nomesh-bench.py')
           foreach ($path in $required) {
             if (-not (Test-Path "$stage/$path")) { throw "Missing package item: $path" }
           }

@@ -18048,6 +18048,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            if crate::xefg::presents() { crate::xefg::pause(); }
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
             SHOWN_IN.store(0, Ordering::Release);
@@ -18068,6 +18069,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            if crate::xefg::presents() { crate::xefg::pause(); }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -18102,8 +18104,9 @@ impl Host {
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
-        let streamline = crate::slfg::live();
-        if !streamline
+        let xefg = crate::xefg::presents();
+        let streamline = !xefg && crate::slfg::live();
+        if !streamline && !xefg
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
             p.meter.frame(p.hwnd);
@@ -18150,6 +18153,15 @@ impl Host {
             crate::barriers::record_textures(list, &read);
             // The picture: the first plane, then the others over it. With
             // planes drawn, a saved frame is read from the picture.
+            if xefg {
+                if whole && !read_now {
+                    if let Some(copies) = crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]) {
+                        copy.hold(Box::new(copies));
+                    }
+                } else {
+                    crate::xefg::pause();
+                }
+            }
             let drawn = !whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -18227,7 +18239,9 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
+                if xefg { crate::xefg::before_present(); }
                 let result = p.swap_chain.Present(0, present_flags());
+                if xefg { crate::xefg::after_present(); }
                 crate::benchmark::present_result(false, result.0);
                 presented(result);
                 if streamline {
@@ -18333,10 +18347,11 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+            let intel = crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc);
+            let proxied = (!crate::xefg::on()).then(|| crate::slfg::swap_chain_factory(&factory)).flatten().map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
             });
-            let swap_chain = match proxied {
+            let swap_chain = if let Some(intel) = intel { intel } else { match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
@@ -18350,7 +18365,7 @@ impl Host {
                 None => factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
-            };
+            } };
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until

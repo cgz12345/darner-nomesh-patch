@@ -63,6 +63,7 @@ mod fgcar;
 mod fsrfg;
 mod fgcadence;
 mod mvfg;
+pub mod xefg;
 pub mod capture;
 pub mod console;
 pub mod copyback;
