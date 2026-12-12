@@ -1,0 +1,139 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -1006,6 +1006,11 @@
+ #[cfg(feature = "diagnostics")]
+ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+ 
++type ListContext<'a> = (
++    &'a crate::descriptor::Heap, &'a crate::descriptor::host::HostHeap,
++    usize, bool, u64, u64,
++);
++
+ impl Drop for State {
+     fn drop(&mut self) {
+         for &(heap, first, n) in &self.dynamic {
+@@ -4040,6 +4045,23 @@
+         self.bind_inner(list, p, &p.pso, &p.root, &p.stages, compute, compute)
+     }
+ 
++    // Resolve once per draw. All stages must see the same heap and live serial,
++    // including stages recorded for deferred mesh replay.
++    fn list_context<'a>(&mut self, list: &'a HostList, needed: bool) -> Option<ListContext<'a>> {
++        if !needed || self.heaps[0] == 0 {
++            return None;
++        }
++        let heap = crate::descriptor::heap(self.heaps[0] as This);
++        let host = heap.host()?;
++        let heap_key = std::ptr::from_ref(heap) as usize;
++        if self.last_staged_heap.0 != heap_key {
++            self.last_staged_heap = (heap_key, crate::descriptor::stage::region_in(&host.heap));
++        }
++        let live = self.live.begin();
++        self.seen.begin(list, live);
++        Some((heap, host, heap_key, self.last_staged_heap.1, list.id(), self.live.serial()))
++    }
++
+     #[allow(clippy::too_many_arguments)]
+     fn bind_inner(
+         &mut self,
+@@ -4144,29 +4166,7 @@
+         }
+         // Hoist per-draw invariant view-heap and live-serial setup once across
+         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
+-        let list_ctx = if stages.iter().any(|s| s.plan.lists) {
+-            match self.heaps[0] {
+-                0 => None,
+-                h => {
+-                    let heap = crate::descriptor::heap(h as This);
+-                    heap.host().map(|host| {
+-                        let heap_key = std::ptr::from_ref(heap) as usize;
+-                        let staged_here = if self.last_staged_heap.0 == heap_key {
+-                            self.last_staged_heap.1
+-                        } else {
+-                            let here = crate::descriptor::stage::region_in(&host.heap);
+-                            self.last_staged_heap = (heap_key, here);
+-                            here
+-                        };
+-                        let live = self.live.begin();
+-                        self.seen.begin(list, live);
+-                        (heap, host, heap_key, staged_here, list.id(), self.live.serial())
+-                    })
+-                }
+-            }
+-        } else {
+-            None
+-        };
++        let list_ctx = self.list_context(list, stages.iter().any(|s| s.plan.lists));
+         for stage in stages {
+             let t = stage.translated();
+             let plan = &stage.plan;
+@@ -6152,6 +6152,7 @@
+         &mut self,
+         list: &HostList,
+         stage: &crate::pipeline::host::Stage,
++        list_ctx: Option<ListContext<'_>>,
+     ) -> Option<crate::mesh_emu::ResolvedStage> {
+         let t = stage.translated();
+         let plan = &stage.plan;
+@@ -6168,7 +6169,7 @@
+         let mut made = std::mem::take(&mut self.scratch.made);
+         made.clear();
+         let list_view = if plan.lists {
+-            match self.table_lists(list, t, plan, false, None, &mut made) {
++            match self.table_lists(list, t, plan, false, list_ctx, &mut made) {
+                 Some(view) => Some(view),
+                 None => {
+                     made.clear();
+@@ -6333,12 +6334,14 @@
+ 
+         if can_batch {
+             self.ensure_mesh_emu_heaps(list);
+-            let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage) else {
++            let needs_lists = emu.cs_stage.plan.lists || p.stages.iter().any(|s| s.plan.lists);
++            let list_ctx = self.list_context(list, needs_lists);
++            let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage, list_ctx) else {
+                 return false;
+             };
+             let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
+             for stage in &p.stages {
+-                let Some(resolved) = self.resolve_stage_for_batch(list, stage) else {
++                let Some(resolved) = self.resolve_stage_for_batch(list, stage, list_ctx) else {
+                     return false;
+                 };
+                 gfx_bindings.push(resolved);
+@@ -6808,12 +6811,14 @@
+ 
+         if can_batch {
+             self.ensure_mesh_emu_heaps(list);
+-            let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage) else {
++            let needs_lists = emu.cs_stage.plan.lists || p.stages.iter().any(|s| s.plan.lists);
++            let list_ctx = self.list_context(list, needs_lists);
++            let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage, list_ctx) else {
+                 return false;
+             };
+             let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
+             for stage in &p.stages {
+-                let Some(resolved) = self.resolve_stage_for_batch(list, stage) else {
++                let Some(resolved) = self.resolve_stage_for_batch(list, stage, list_ctx) else {
+                     return false;
+                 };
+                 gfx_bindings.push(resolved);
+@@ -7294,7 +7299,7 @@
+         t: &crate::pipeline::Translated,
+         plan: &crate::pipeline::host::Plan,
+         compute: bool,
+-        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
++        list_ctx: Option<ListContext<'_>>,
+         made: &mut Vec<(u8, u32)>,
+     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+         #[cfg(feature = "diagnostics")]
+@@ -7338,7 +7343,7 @@
+         t: &crate::pipeline::Translated,
+         plan: &crate::pipeline::host::Plan,
+         compute: bool,
+-        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
++        list_ctx: Option<ListContext<'_>>,
+         made: &mut Vec<(u8, u32)>,
+         scratch: &mut TableScratch,
+     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
