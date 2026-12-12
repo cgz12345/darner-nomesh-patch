@@ -372,6 +372,8 @@ Measured across the first **40,000** square depth-only shadow mesh draws in-worl
 
 GPL-3.0-or-later (matching upstream LARP / Darner).
 
+**Community code contributors:** [itszzshotz](https://github.com/itszzshotz) and [cicicitroen](https://github.com/cicicitroen). See the [original patch material and contribution provenance](docs/contributions.md) for the exact contributions and historical author attribution.
+
 - **[@itszzshotz](https://github.com/itszzshotz)**: GTX/Pascal compatibility patches, shader optimizer and hot-path ideas, and same-GPU gameplay comparisons ([integration notes](docs/contributor-gtx-audit.md), [#25](https://github.com/cgz12345/larp-nomesh-patch/issues/25)).
 - **Upstream**: [LARP](https://git.gtahub.st/gamingwithhomie69/larp) / Darner contributors.
 - **Windows AMD pixel-shader fixes (`LARP_HEAP_FIRST_LANE`, `LARP_NO_LIVE_QUADS`)**: ported from upstream `v1.3.0-amd-rc.2` (with RX 5600 XT root-cause isolation by `@1titcharito-ops` in [#6](https://github.com/cgz12345/larp-nomesh-patch/issues/6)).
