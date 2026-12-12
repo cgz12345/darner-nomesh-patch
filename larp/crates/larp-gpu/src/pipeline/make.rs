@@ -2005,7 +2005,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
-        if priority == REQUESTED || !background_allowed(2) {
+        if priority == REQUESTED || !holding_input() || !background_allowed(2) {
             AVAILABLE.notify_all();
         } else {
             AVAILABLE.notify_one();
@@ -2048,19 +2048,68 @@ fn background_allowed(worker: usize) -> bool {
     !pressure
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn in_world_caps(logical: usize, asked: Option<usize>) -> (usize, usize) {
+    let background = asked.unwrap_or((logical / 6).clamp(1, 3)).clamp(1, 32);
+    let requested = (logical / 3).clamp(2, 3).max(background);
+    (background, requested)
+}
+
+fn in_world_caps_current() -> (usize, usize) {
+    static CAPS: OnceLock<(usize, usize)> = OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let asked = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
+            .ok().and_then(|n| n.trim().parse().ok());
+        let (background, requested) = in_world_caps(logical, asked);
+        tracing::info!(background, requested, logical, "host pipeline workers: in-world concurrency caps");
+        (background, requested)
+    })
+}
+
+fn worker_lanes(worker: usize, bulk: bool, memory_ok: bool, caps: (usize, usize)) -> (bool, bool) {
+    let background = (bulk || worker < caps.0) && memory_ok;
+    let requested = bulk || worker < caps.1;
+    (background, requested)
+}
+
+#[test]
+fn in_world_pipeline_lanes_preserve_requested_jobs_under_pressure() {
+    assert_eq!(in_world_caps(8, None), (1, 2));
+    assert_eq!(in_world_caps(12, None), (2, 3));
+    assert_eq!(in_world_caps(32, None), (3, 3));
+    assert_eq!(in_world_caps(8, Some(4)), (4, 4));
+    assert_eq!(in_world_caps(8, Some(0)), (1, 2));
+    let caps = in_world_caps(8, None);
+    assert_eq!(worker_lanes(0, false, true, caps), (true, true));
+    assert_eq!(worker_lanes(1, false, true, caps), (false, true));
+    assert_eq!(worker_lanes(1, false, false, caps), (false, true));
+    assert_eq!(worker_lanes(2, false, true, caps), (false, false));
+    assert_eq!(worker_lanes(7, true, true, caps), (true, true));
+    assert_eq!(worker_lanes(7, true, false, caps), (false, true));
+}
+
+fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let caps = in_world_caps_current();
     loop {
-        let background = background_allowed(worker);
-        let p = if background { queue.pop(worker) } else { queue.pop_with_policy(worker, false) };
-        if let Some(p) = p {
-            return p;
+        if leaves(worker, steady, holding_input()) {
+            queue.done(worker);
+            return None;
         }
-        if background && worker >= 2 {
-            queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
+        let bulk = holding_input() || AT_PHASES.load(Ordering::Relaxed);
+        let (background, requested) = worker_lanes(worker, bulk, background_allowed(worker), caps);
+        let p = if background {
+            queue.pop(worker)
+        } else if requested {
+            queue.pop_with_policy(worker, false)
         } else {
-            queue = AVAILABLE.wait_timeout(queue, MEMORY_SAMPLE_PERIOD).unwrap_or_else(|e| e.into_inner()).0;
+            queue.done(worker);
+            None
+        };
+        if let Some(p) = p {
+            return Some(p);
         }
+        queue = AVAILABLE.wait_timeout(queue, MEMORY_SAMPLE_PERIOD).unwrap_or_else(|e| e.into_inner()).0;
     }
 }
 
@@ -2222,7 +2271,10 @@ fn workers() -> bool {
                             return;
                         }
                         let asked = Instant::now();
-                        let p = next(i);
+                        let Some(p) = next(i, steady) else {
+                            WORKERS.fetch_sub(1, Ordering::Relaxed);
+                            return;
+                        };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then

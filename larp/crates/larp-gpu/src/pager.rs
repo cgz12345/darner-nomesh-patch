@@ -380,7 +380,9 @@ fn lower_budget() {
         );
         return;
     }
-    let scale = std::env::var("LARP_STREAM_CATEGORIES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("scale"));
+    let category_mode = std::env::var("LARP_STREAM_CATEGORIES").unwrap_or_default();
+    let scale = category_mode.trim().eq_ignore_ascii_case("scale");
+    let category_only = category_mode.trim().eq_ignore_ascii_case("only");
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -394,6 +396,11 @@ fn lower_budget() {
                 at.write_volatile(c[1]);
             }
         }
+    }
+    if category_only {
+        tracing::info!(native_mb = own >> 20, category_mb = asked >> 20,
+            "streamed memory: native total pool retained; category-only target");
+        return;
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };

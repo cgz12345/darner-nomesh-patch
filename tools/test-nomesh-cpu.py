@@ -37,6 +37,7 @@ def extract(file, name, kind="fn"):
 parts = ["#![allow(dead_code)]", "use std::{collections::{BTreeMap, HashMap}, sync::Arc, time::Duration};"]
 for name in ["RING", "MAX_GROUP_CAP", "COMPACT_IB_OFFSET"]:
     parts.append(extract("mesh_emu.rs", name, "const"))
+parts.extend(extract("pipeline/make.rs", name) for name in ["in_world_caps", "worker_lanes", "in_world_pipeline_lanes_preserve_requested_jobs_under_pressure"])
 parts.extend([extract("pager.rs", "REFUSALS_EVERY", "const"), extract("pager.rs", "Refused", "struct")])
 parts.extend([extract("pager.rs", "ELASTIC_STEP", "const"), extract("pager.rs", "ELASTIC_CALM", "const"), extract("pager.rs", "elastic_next"), extract("pager.rs", "the_elastic_budget_rises_for_a_scene_while_the_card_has_room_and_never_drops_under_the_use")]);
 parts.extend([extract("pager.rs", "LOAN_STEP", "const"), "const MIB: u64 = 1 << 20;"])
