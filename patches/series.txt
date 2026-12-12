@@ -79,3 +79,4 @@ larp-nomesh-v071-fg-inputs.patch
 larp-nomesh-v071-xess-fg.patch
 larp-nomesh-v071-cache-xess-startup.patch
 larp-nomesh-v071-xess-fg-sdk302.patch
+larp-nomesh-v071-client-size.patch
