@@ -1,0 +1,53 @@
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -921,7 +921,7 @@
+             translation(s, quad, fallback)?;
+         }
+         let dxils: Vec<Option<Arc<[u8]>>> = stages.iter().map(|&(s, _, quad)| s.dxil_bytes(quad, fallback)).collect();
+-        if dxils.iter().any(Option::is_none) {
++        if dxils.iter().any(|bytes| bytes.as_deref().is_none_or(|code| code.is_empty())) {
+             tracing::warn!(?shaders, "host pipeline: shader DXIL unavailable");
+             return None;
+         }
+@@ -1137,8 +1137,10 @@
+                     return None;
+                 }
+             };
+-            let ps_translated = stages.get(1).and_then(|&(s, _, sq)| translation(s, sq, fallback));
+-            let ps_dxil = ps_translated.map(|t| t.host.dxil.as_slice());
++            // Translated::store_dxil moves the code out of host.dxil. Keep the
++            // selected stage bytes alive through PSO creation, even after shedding.
++            let ms_dxil = dxils.first()?.as_deref()?;
++            let ps_dxil = dxils.get(1).and_then(Option::as_deref);
+             let create_cs = |dxil: &[u8]| {
+                 let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                     pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
+@@ -1169,7 +1171,7 @@
+                 Some(pso)
+             })();
+             let pruned_outputs = pruned.is_some();
+-            let cs_pso = match pruned.map(Ok).unwrap_or_else(|| create_cs(&ms_translated.host.dxil)) {
++            let cs_pso = match pruned.map(Ok).unwrap_or_else(|| create_cs(ms_dxil)) {
+                 Ok(pso) => pso,
+                 Err(e) => {
+                     if e.code() != windows::Win32::Foundation::E_ABORT {
+@@ -1968,15 +1970,15 @@
+             tracing::debug!(?shaders, "host pipeline: zero-GS TOPO(19) rectangle expansion active");
+         }
+         let mut bary_gs = None;
+-        if let Some(ps) = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad, fallback))
+-            && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
++        if let Some(ps) = dxils.get(1).and_then(Option::as_deref)
++            && larp_shader::emit::reads_emulated_barycentrics(ps)
+         {
+             if rect_gs.is_some() || !(g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || g.topology.0 == QUADS) {
+                 tracing::warn!(?shaders, "emulated barycentrics require a triangle pipeline");
+                 return None;
+             }
+-            let vs = &stages[0].0.translated()?.host.dxil;
+-            match larp_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
++            let vs = dxils[0].as_deref()?;
++            match larp_shader::emit::barycentric_gs(vs, ps) {
+                 Ok(gs) => bary_gs = Some(gs),
+                 Err(e) => {
+                     tracing::warn!(error = %e, ?shaders, "barycentric geometry stage refused");
