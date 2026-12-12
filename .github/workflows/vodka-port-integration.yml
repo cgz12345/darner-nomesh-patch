@@ -140,9 +140,11 @@ jobs:
           New-Item -ItemType Directory -Path "$stage/tools" -Force | Out-Null
           Copy-Item tools/nomesh-bench.py, tools/temporal-light-report.py "$stage/tools"
           & vodka-integration/scripts/get-runtimes.ps1 -Destination $stage
+          python tools/package-dittosr.py --destination "$stage/dittosr"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:GITHUB_SHA | Set-Content -Encoding ascii "$stage/BUILD-COMMIT.txt"
           '0.7.1-vodka-0.6.1-test' | Set-Content -Encoding ascii "$stage/VERSION.txt"
-          $required = @('vodka.exe','vodka-launcher.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','shader-replace','fsr/amd_fidelityfx_loader_dx12.dll','fsr/amd_fidelityfx_upscaler_dx12.dll','fsr/amd_fidelityfx_framegeneration_dx12.dll','dlss/nvngx_dlss.dll','streamline/sl.interposer.dll','streamline/sl.dlss_g.dll','streamline/nvngx_dlssg.dll','mfg/MFGUnlocker.dll','xess/libxess.dll','xess/libxess_fg.dll','xess/libxell.dll','BUILD-COMMIT.txt')
+          $required = @('vodka.exe','vodka-launcher.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','shader-replace','fsr/amd_fidelityfx_loader_dx12.dll','fsr/amd_fidelityfx_upscaler_dx12.dll','fsr/amd_fidelityfx_framegeneration_dx12.dll','dlss/nvngx_dlss.dll','streamline/sl.interposer.dll','streamline/sl.dlss_g.dll','streamline/nvngx_dlssg.dll','mfg/MFGUnlocker.dll','xess/libxess.dll','xess/libxess_fg.dll','xess/libxell.dll','dittosr/amd_fidelityfx_dx12.dll','dittosr/dittosr.ini','dittosr/LICENSE','dittosr/SOURCE.json','BUILD-COMMIT.txt')
           foreach ($path in $required) {
             if (-not (Test-Path "$stage/$path")) { throw "Missing package item: $path" }
           }
