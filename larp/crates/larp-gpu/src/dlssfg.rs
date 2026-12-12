@@ -303,7 +303,7 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
 
 pub fn status() -> String {
     if crate::xefg::presents() {
-        return crate::xefg::status().map_or_else(|| "XeSS FG: waiting for valid frame inputs (restart to change generator)".to_owned(),
+        return crate::xefg::status().map_or_else(crate::xefg::waiting_status,
             |(version, count)| format!("XeSS FG {version}: {count}x"));
     }
     if asked_xess_multiplier() > 0 {
@@ -1041,15 +1041,19 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
         missing(title_list);
+        crate::xefg::capture_stage(2);
         return;
     };
+    crate::xefg::observe_upscaler(d.depth_inverted, d.vectors_jittered);
     let vector_size = if d.vectors_at_output { d.upscale } else { d.render };
     if !valid_frame_inputs([d.render, vector_size], [describe(depth).1, describe(vectors).1], d.jitter, d.vectors_scale) {
         missing(title_list);
+        crate::xefg::capture_stage(3);
         return;
     }
     let Some(copies) = input_copies(depth, vectors) else {
         missing(title_list);
+        crate::xefg::capture_stage(4);
         return;
     };
     const COPY_SOURCE: u32 = 0x800;
@@ -1089,12 +1093,14 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
+    crate::xefg::capture_stage(5);
     record_inputs(title_list, Some(inputs));
 }
 
 pub(crate) fn missing(title_list: This) {
     if generated_each() != 0 || (crate::slfg::live() && asked() != 0) || crate::xefg::presents() {
         record_inputs(title_list, None);
+        crate::xefg::capture_stage(1);
     }
 }
 
@@ -1145,6 +1151,7 @@ pub(crate) fn submitted(lists: &[This]) {
             if let Some(new) = inputs.as_mut() {
                 new.reset |= submitted.as_ref().is_some_and(|earlier| earlier.epoch == new.epoch && earlier.reset);
             }
+            if inputs.is_some() { crate::xefg::capture_stage(6); }
             *submitted = inputs;
         }
     }
@@ -1173,7 +1180,6 @@ pub(crate) struct XefgInputs {
     pub(crate) reset: bool,
     pub(crate) depth_inverted: bool,
     pub(crate) vectors_jittered: bool,
-    pub(crate) vectors_at_output: bool,
     pub(crate) camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
 }
 
@@ -1188,7 +1194,7 @@ pub(crate) fn skip_xefg() {
 pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     let mut last = held(&XEFG_LAST);
     let Some(i) = take_current_inputs() else { *last = None; return None };
-    let Some(view) = i.camera.as_ref().and_then(|c| View::of(c, &i)) else { *last = None; return None };
+    let Some(view) = i.camera.as_ref().and_then(|c| View::of(c, &i)) else { crate::xefg::capture_stage(7); *last = None; return None };
     let sig = i.signature();
     let reset = i.reset || last.as_ref().is_none_or(|(epoch, earlier, camera)| *epoch != i.epoch || *earlier != sig || view.discontinuity_from(camera));
     *last = Some((i.epoch, sig, view));
@@ -1199,7 +1205,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
         vectors_extent: [i.copies.made_for[1].width, u64::from(i.copies.made_for[1].height)],
         depth_size: i.render, vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale, jitter: i.jitter, reset,
-        depth_inverted: i.depth_inverted, vectors_jittered: i.vectors_jittered, vectors_at_output: i.vectors_at_output,
+        depth_inverted: i.depth_inverted, vectors_jittered: i.vectors_jittered,
         camera: Some((single(&view.from_world), single(&view.to_clip))),
         copies: i.copies,
     })

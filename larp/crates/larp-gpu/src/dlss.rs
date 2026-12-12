@@ -1298,6 +1298,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
         fsr,
         xess,
     };
+    crate::xefg::observe_upscaler(ctx.flags & FFX_DEPTH_INVERTED != 0, ctx.flags & FFX_MV_JITTERED != 0);
     tracing::info!(
         upscaler = name(upscaler),
         flags = format_args!("{:#x}", ctx.flags),
