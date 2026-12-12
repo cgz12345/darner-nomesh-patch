@@ -12,7 +12,7 @@ ARCHIVE = "https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/s
 ARCHIVE_SHA = "32041e51db0cab709a271b72a352281b690c2abbd669a827809401a5dd23956b"
 DIRECT = {
     "nvngx_dlss.dll": ("lib/Windows_x86_64/rel/nvngx_dlss.dll", "d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e"),
-    "LICENSE.txt": ("LICENSE.txt", "d4216e39ebef5f9b50a6712ebb36b7eeb5379862a67733a9999c651f21592aaf0"),
+    "LICENSE.txt": ("LICENSE.txt", "d4216e39ebef5f9b50a6712ebb37beeb5379862a67733a9999c651f21592aaf0"),
 }
 MEMBERS = {
     "nvngx_dlssg.dll": ("bin/x64/nvngx_dlssg.dll", "8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7"),
