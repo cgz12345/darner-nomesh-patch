@@ -1,0 +1,404 @@
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index 711b4e2..4133ffe 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -118,11 +118,12 @@ fn dxc() -> PathBuf {
+ 
+ /// One file compiled; written beside the output and renamed, so a reader
+ /// never sees half a file, and on failure the old output stays.
+-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
++fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, no_ray: bool, od: bool) -> Result<(), String> {
+     let part = to.with_extension("dxil.part");
+-    let run = Command::new(dxc)
+-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+-        .arg(from)
++    let mut command = Command::new(dxc);
++    command.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", if od { "-Od" } else { "-O3" }, "-Qstrip_reflect"]);
++    if no_ray { command.arg("-DLARP_NO_RAY_TRACING=1"); }
++    let run = command.arg(from)
+         .arg("-Fo")
+         .arg(&part)
+         .output()
+@@ -185,9 +186,39 @@ fn replacements() {
+         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
+             continue;
+         }
+-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
++        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, false, false) {
+             failed.push(e);
+         }
+     }
++    for (variant, no_ray) in [("heap-2097152", false), ("no-ray", true), ("no-ray/heap-2097152", true)] {
++        let input = shaders.join("nomesh-variants").join(variant);
++        let output = out.join(variant);
++        std::fs::create_dir_all(&output).expect("create replacement variant directory");
++        let entries = std::fs::read_dir(&input).expect("generated NoMesh variant sources missing");
++        let mut jobs = Vec::new();
++        for entry in entries.flatten() {
++            let path = entry.path();
++            if path.extension().and_then(|s| s.to_str()) != Some("hlsl") { continue; }
++            let name = path.file_stem().and_then(|s| s.to_str()).unwrap();
++            let profile = profile(name).expect("variant shader name");
++            let to = output.join(format!("{name}.dxil"));
++            if modified(&to).is_none_or(|made| Some(made) < modified(&path) || Some(made) < include) {
++                jobs.push((path, to, profile));
++            }
++        }
++        let compiler = compiler.get_or_insert_with(dxc);
++        for (path, to, profile) in jobs {
++            if let Err(e) = compile(compiler, &path, &to, profile, no_ray, false) { failed.push(e); }
++        }
++    }
++    for (source, target) in [(sources.clone(), out.join("nvidia-od")), (shaders.join("nomesh-variants/heap-2097152"), out.join("nvidia-od/heap-2097152"))] {
++        let name = "191ecaed66eea3b1.compute";
++        std::fs::create_dir_all(&target).expect("create NVIDIA shader variant");
++        let path = source.join(format!("{name}.hlsl"));
++        let to = target.join(format!("{name}.dxil"));
++        if modified(&to).is_none_or(|made| Some(made) < modified(&path) || Some(made) < include) {
++            if let Err(e) = compile(compiler.get_or_insert_with(dxc), &path, &to, "cs_6_6", false, true) { failed.push(e); }
++        }
++    }
+     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+ }
+diff --git a/crates/larp-gpu/src/shader_replace.rs b/crates/larp-gpu/src/shader_replace.rs
+index 3f917d8..cee23c0 100644
+--- a/crates/larp-gpu/src/shader_replace.rs
++++ b/crates/larp-gpu/src/shader_replace.rs
+@@ -169,6 +169,9 @@ struct File {
+     heap: bool,
+     /// Its `.interface` file, for a program that does not translate.
+     interface: Option<Interface>,
++    requires_ray: bool,
++    wide: Option<Box<File>>,
++    no_ray: Option<Box<File>>,
+ }
+ 
+ /// The usable files of the folder, or why the folder was not read.
+@@ -213,7 +216,13 @@ fn compatible_wave(file: &File) -> bool {
+ 
+ fn file(hash: &str, stage: &str) -> Option<&'static File> {
+     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
+-    files().get(&(ReplacementHash::parse(hash)?, stage))
++    let base = files().get(&(ReplacementHash::parse(hash)?, stage))?;
++    let miss = larp_shader::emit::sites::missed();
++    let file = if miss && (base.requires_ray || !base.views.is_empty() || base.heap) {
++        base.no_ray.as_deref()?
++    } else { base };
++    let file = if larp_shader::emit::view_heap_limit() == 2_097_151 { file.wide.as_deref()? } else { file };
++    compatible_wave(file).then_some(file)
+ }
+ 
+ /// Reads the folder, once. Called at the start of `larp run` and
+@@ -248,6 +257,14 @@ pub(crate) fn identity() -> [u8; 32] {
+             hash.update(key.1.as_bytes());
+             hash.update(&(file.bytes.len() as u64).to_le_bytes());
+             hash.update(&file.bytes);
++            for variant in [file.wide.as_deref(), file.no_ray.as_deref(), file.no_ray.as_deref().and_then(|v| v.wide.as_deref())] {
++                if let Some(variant) = variant {
++                    hash.update(&(variant.bytes.len() as u64).to_le_bytes());
++                    hash.update(&variant.bytes);
++                } else {
++                    hash.update(&0u64.to_le_bytes());
++                }
++            }
+             hash.update(&[u8::from(file.heap)]);
+             hash.update(&(file.views.len() as u64).to_le_bytes());
+             for v in &file.views {
+@@ -412,10 +429,20 @@ fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
+             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
+         }
+     }
++    for file in files.values_mut() {
++        let name = file.path.file_name().unwrap().to_owned();
++        file.wide = load_variant(&dir.join("heap-2097152").join(&name), file, false, &mut refused).map(Box::new);
++        if let Some(mut no_ray) = load_variant(&dir.join("no-ray").join(&name), file, true, &mut refused) {
++            no_ray.wide = load_variant(&dir.join("no-ray/heap-2097152").join(&name), file, true, &mut refused).map(Box::new);
++            file.no_ray = Some(Box::new(no_ray));
++        }
++    }
+     REFUSED.fetch_add(refused, Relaxed);
+     tracing::info!(
+         folder = %dir.display(),
+         usable = files.len(),
++        wide = files.values().filter(|f| f.wide.is_some()).count(),
++        no_ray = files.values().filter(|f| f.no_ray.is_some()).count(),
+         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
+         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+         refused,
+@@ -532,6 +559,30 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
+ 
+ /// A file of the folder: its key (hash, stage) and contents, or why it is
+ /// refused.
++fn load_variant(path: &Path, base: &File, no_ray: bool, refused: &mut u64) -> Option<File> {
++    if !path.is_file() { return None; }
++    match load(path) {
++        Ok((_, mut variant)) if !no_ray || (!variant.requires_ray && Container::parse(&variant.bytes).ok().and_then(|c| c.part(FourCC::SFI0).map(|p| p.data.len() == 8)).unwrap_or(false)) => {
++            variant.interface.clone_from(&base.interface);
++            if !no_ray {
++                variant.views.clone_from(&base.views);
++                variant.heap = base.heap;
++            }
++            Some(variant)
++        }
++        Ok(_) => {
++            *refused += 1;
++            tracing::warn!(file = %path.display(), "no-ray replacement still uses ray queries");
++            None
++        }
++        Err(why) => {
++            *refused += 1;
++            tracing::warn!(file = %path.display(), "shader variant refused: {why}");
++            None
++        }
++    }
++}
++
+ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
+     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+     let Some((hash, stage, kind)) = key(name, ".dxil") else {
+@@ -553,6 +604,8 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
+         return Err("it has a root signature of its own (RTS0); the host's is made from the translation".to_owned());
+     }
+     let bindings = bindings(&c)?;
++    let requires_ray = bindings.iter().any(|b| b.structure)
++        || c.part(FourCC::SFI0).and_then(|p| <[u8; 8]>::try_from(p.data).ok()).is_some_and(|b| u64::from_le_bytes(b) & 0x10_0000 != 0);
+     let fixed_wave = c.part(FourCC::PSV0).and_then(|part| fixed_wave_requirement(part.data));
+     let digest = larp_shader::emit::container_digest(&bytes);
+     let digest_set = bytes[4..20] != digest;
+@@ -568,6 +621,9 @@ fn load(path: &Path) -> Result<(ReplacementKey, File), String> {
+         views: Vec::new(),
+         heap: false,
+         interface: None,
++        requires_ray,
++        wide: None,
++        no_ray: None,
+     };
+     Ok(((hash, stage), file))
+ }
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index aca6861..1a8587e 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -185,8 +185,12 @@ fn offered_by(generator: Generator) -> Result<u32, String> {
+     if let Some(why) = GAVE_UP[generator.index()].get() {
+         return Err(format!("given up for the rest of the run: {why}"));
+     }
+-    OFFERED[generator.index()]
+-        .get()
++    let answer = if generator == Generator::Ditto && crate::host::host().is_some() && CAMERA_SOURCE.get().is_some() {
++        Some(OFFERED[generator.index()].get_or_init(available_ditto))
++    } else {
++        OFFERED[generator.index()].get()
++    };
++    answer
+         .cloned()
+         .unwrap_or_else(|| Err(NO_UPSCALER.to_owned()))
+         .map(|most| most_now(generator, most))
+@@ -302,6 +306,7 @@ pub fn status() -> String {
+             None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
+         };
+     }
++    if asked_xess_multiplier() > 0 { return crate::xefg::unavailable_status(); }
+     let asked = asked();
+     if asked == 0 {
+         return String::new();
+@@ -349,8 +354,9 @@ fn asked() -> u32 {
+ fn wanted() -> (Generator, u32) {
+     let generator = chosen();
+     if ASKED_GENERATOR.load(Relaxed) == 3 || crate::xefg::presents() { return (generator, 0); }
+-    match OFFERED[generator.index()].get() {
+-        Some(Ok(most)) if can(generator) => (generator, asked().min(most_now(generator, *most))),
++    if asked() == 0 { return (generator, 0); }
++    match offered_by(generator) {
++        Ok(most) if can(generator) => (generator, asked().min(most)),
+         _ => (generator, 0),
+     }
+ }
+@@ -413,17 +419,22 @@ pub fn set_camera_source(source: fn() -> Option<Camera>) {
+ /// [`offered`]: Streamline, set up when the host device was made, and AMD's
+ /// runtime, once [`crate::ffx::prepare`] loaded it. The lines to print:
+ /// each generator's answer, and what frame generation starts with.
++fn available_ditto() -> Result<u32, String> {
++    crate::ffx::prepare_for(crate::ffx::Library::Ditto)
++        .and_then(|_| crate::ffx::ditto_frame_generation_configured())
++        .and_then(|_| if CAMERA_SOURCE.get().is_some() { Ok(1) } else { Err(NO_CAMERA_HOOK.to_owned()) })
++}
++
+ pub fn prepare() -> Vec<String> {
+     let mut lines = Vec::new();
+     for generator in Generator::BOTH {
++        if generator == Generator::Ditto && (ASKED_GENERATOR.load(Relaxed) != 5 || asked() == 0) { continue; }
+         let found = OFFERED[generator.index()]
+             .get_or_init(|| match generator {
+                 Generator::Dlss => available_dlss(),
+                 Generator::Fsr => available_fsr(),
+                 Generator::Mvfg => if CAMERA_SOURCE.get().is_some() { Ok(crate::mvfg::MOST.min(MOST_GENERATED)) } else { Err(NO_CAMERA_HOOK.to_owned()) },
+-                Generator::Ditto => crate::ffx::prepare_for(crate::ffx::Library::Ditto)
+-                    .and_then(|_| crate::ffx::ditto_frame_generation_configured())
+-                    .and_then(|_| if CAMERA_SOURCE.get().is_some() { Ok(1) } else { Err(NO_CAMERA_HOOK.to_owned()) }),
++                Generator::Ditto => available_ditto(),
+             })
+             .clone();
+         let name = generator.name();
+diff --git a/crates/larp-gpu/src/dlss.rs b/crates/larp-gpu/src/dlss.rs
+index 5e9b18a..3ec934d 100644
+--- a/crates/larp-gpu/src/dlss.rs
++++ b/crates/larp-gpu/src/dlss.rs
+@@ -108,7 +108,7 @@ fn ready(upscaler: u32) -> bool {
+     match upscaler {
+         DLSS => NGX.get().is_some(),
+         FSR => crate::fsr::ready(),
+-        DITTO => crate::fsr::ready_for(crate::ffx::Library::Ditto),
++        DITTO => crate::host::host().is_some() && crate::fsr::prepare_for(crate::ffx::Library::Ditto).is_ok(),
+         XESS => crate::xess::ready(),
+         _ => true,
+     }
+@@ -134,7 +134,7 @@ fn upscaler_of(taken: u64) -> u32 {
+ /// not ready leaves the title's own ([`status`] says why).
+ fn asked_upscaler() -> u32 {
+     match ASKED_UPSCALER.load(Relaxed) {
+-        DEFAULT => [DLSS, FSR, XESS, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
++        DEFAULT => [DLSS, FSR, XESS].into_iter().find(|&u| ready(u)).unwrap_or(OWN),
+         u if ready(u) => u,
+         _ => OWN,
+     }
+@@ -1023,7 +1023,7 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
+         return FFX_UNKNOWN_DESCTYPE;
+     }
+     let upscaler = match upscaler_of(taken()) {
+-        OWN => [DLSS, FSR, XESS, DITTO].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
++        OWN => [DLSS, FSR, XESS].into_iter().find(|&u| ready(u)).unwrap_or(DLSS),
+         u => u,
+     };
+     let (fsr, xess, code) = match upscaler {
+diff --git a/crates/larp-gpu/src/xefg.rs b/crates/larp-gpu/src/xefg.rs
+index f2f766a..1c67daa 100644
+--- a/crates/larp-gpu/src/xefg.rs
++++ b/crates/larp-gpu/src/xefg.rs
+@@ -144,8 +144,7 @@ static VERSION: OnceLock<String> = OnceLock::new();
+ /// The multiplier asked for (`LARP_XESS_FG` or `settings.ini` `frame_generator = xess`:
+ /// 2 to 4; anything else: off).
+ fn asked() -> u32 {
+-    static ASKED: OnceLock<u32> = OnceLock::new();
+-    *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
++    match std::env::var("LARP_XESS_FG") {
+         Ok(v) if !v.trim().is_empty() => v
+             .trim()
+             .trim_end_matches(['x', 'X'])
+@@ -154,12 +153,30 @@ fn asked() -> u32 {
+             .filter(|n| (2..=4).contains(n))
+             .unwrap_or(0),
+         _ => crate::dlssfg::asked_xess_multiplier(),
+-    })
++    }
++}
++
++static STARTUP_REQUEST: OnceLock<u32> = OnceLock::new();
++static STARTUP_FAILURE: OnceLock<String> = OnceLock::new();
++
++fn startup_failure(reason: String) {
++    tracing::warn!(%reason, "XeSS frame generation: initialization failed");
++    let _ = STARTUP_FAILURE.set(reason);
++}
++
++pub(crate) fn unavailable_status() -> String {
++    if let Some(reason) = STARTUP_FAILURE.get() {
++        format!("XeSS FG: {reason}")
++    } else if STARTUP_REQUEST.get() == Some(&0) {
++        "XeSS FG: enabled for next launch; restart required".to_owned()
++    } else {
++        "XeSS FG: waiting for swap chain initialization".to_owned()
++    }
+ }
+ 
+ /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
+ pub(crate) fn on() -> bool {
+-    asked() > 0
++    STARTUP_REQUEST.get().copied().unwrap_or_else(asked) > 0
+ }
+ 
+ /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
+@@ -382,13 +399,17 @@ pub(crate) fn swap_chain(
+     hwnd: HWND,
+     desc: &DXGI_SWAP_CHAIN_DESC1,
+ ) -> Option<IDXGISwapChain3> {
+-    if !on() {
++    let requested = *STARTUP_REQUEST.get_or_init(asked);
++    if requested == 0 { return None; }
++    let Some(api) = api() else {
++        startup_failure(API.get().and_then(|r| r.as_ref().err()).cloned().unwrap_or_else(|| "SDK unavailable".to_owned()));
+         return None;
+-    }
+-    let api = api()?;
++    };
+     let mut xell = null_mut();
+     // SAFETY: the host device and room for the handle.
+-    if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
++    let code = unsafe { (api.xell_create)(device.as_raw(), &mut xell) };
++    if code != SUCCESS || xell.is_null() {
++        startup_failure(format!("XeLL context creation failed (code {code})"));
+         tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
+         return None;
+     }
+@@ -398,7 +419,9 @@ pub(crate) fn swap_chain(
+     unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
+     let mut fg = null_mut();
+     // SAFETY: as above.
+-    if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
++    let code = unsafe { (api.create)(device.as_raw(), &mut fg) };
++    if code != SUCCESS || fg.is_null() {
++        startup_failure(format!("FG context creation failed (code {code})"));
+         tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
+         return None;
+     }
+@@ -427,13 +450,14 @@ pub(crate) fn swap_chain(
+         if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
+     };
+     if code != SUCCESS || chain.is_null() {
++        startup_failure(format!("swap chain initialization failed (code {code})"));
+         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
+         return None;
+     }
+     let mut props = Properties::default();
+     // SAFETY: a made context and room for the answer.
+     unsafe { (api.properties)(fg, &mut props) };
+-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
++    let interpolated = (requested - 1).min(props.max_supported_interpolations.max(1));
+     let most = props.max_supported_interpolations.saturating_add(1);
+     let actual = interpolated.saturating_add(1);
+     if asked() > most {
+@@ -455,6 +479,7 @@ pub(crate) fn swap_chain(
+     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
+         Ok(sc) => sc,
+         Err(e) => {
++            startup_failure(format!("swap chain interface unavailable: {e}"));
+             tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
+             return None;
+         }
+@@ -633,7 +658,13 @@ fn sleep(api: &Api, r: &mut Running) {
+ fn set_enabled(api: &Api, r: &mut Running, on: bool) {
+     if r.enabled != on {
+         // SAFETY: a live context.
+-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
++        let code = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
++        if code != SUCCESS {
++            static SAID: AtomicBool = AtomicBool::new(false);
++            if !SAID.swap(true, Relaxed) { tracing::warn!(code, on, "XeSS FG enable/disable failed"); }
++            SHOWN_EACH.store(0, Relaxed);
++            return;
++        }
+         r.enabled = on;
+         if !on {
+             r.meter.pauses += 1;
+diff --git a/apps/larp/src/run.rs b/apps/larp/src/run.rs
+index 239f7db..d4f2cf8 100644
+--- a/apps/larp/src/run.rs
++++ b/apps/larp/src/run.rs
+@@ -394,7 +394,6 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<bool> {
+         (dlss::DLSS, "DLSS", dlss::prepare()),
+         (dlss::FSR, "FSR", larp_hle::fsr::prepare()),
+         (dlss::XESS, "XeSS", larp_hle::xess::prepare()),
+-        (dlss::DITTO, "DittoSR", larp_hle::fsr::prepare_for(larp_hle::ffx::Library::Ditto)),
+     ] {
+         match prepared {
+             Ok(line) => {

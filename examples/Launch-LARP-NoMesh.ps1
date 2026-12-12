@@ -163,8 +163,8 @@ if (-not $resolvedGame) {
 $gameDir = Split-Path -Parent $resolvedGame
 
 # Ensure persistent home / save data / shader cache / logs directories beside vodka.exe
-$dataDir  = Join-Path $larpDir 'data'
-$cacheDir = Join-Path $larpDir 'cache'
+$dataDir  = if ([string]::IsNullOrWhiteSpace($env:LARP_DATA_DIR)) { Join-Path $larpDir 'data' } else { $env:LARP_DATA_DIR }
+$cacheDir = if ([string]::IsNullOrWhiteSpace($env:LARP_CACHE_DIR)) { Join-Path $larpDir 'cache' } else { $env:LARP_CACHE_DIR }
 $logsDir  = Join-Path $larpDir 'logs'
 New-Item -ItemType Directory -Force -Path $dataDir, $cacheDir, $logsDir | Out-Null
 

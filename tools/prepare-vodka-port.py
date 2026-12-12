@@ -6,6 +6,7 @@ import subprocess
 import tempfile
 from collections import Counter
 from pathlib import Path
+from prepare_vodka_shaders import prepare as prepare_shader_variants
 
 VODKA = "8c65543e1b02bdb7c3c84e28a6f285f5685c7121"
 VODKA_TARGET = "a3afc7a9efc494d1eb05b530003071f0ca55211d"
@@ -111,12 +112,14 @@ def materialize(vodka, destination, ledger, omit_manual=False):
     if not omit_manual:
         git(destination, "init", "-q")
         try:
-            for patch in (*MANUAL, *(str(p.relative_to(REPO)) for p in sorted((REPO / "vodka-port").glob("upstream-061-*.patch"))), "vodka-port/issue48-49-source.patch", "vodka-port/fg-inputs-source.patch", "vodka-port/all-fg-source.patch", "vodka-port/ditto-sr-source.patch"):
+            for patch in (*MANUAL, *(str(p.relative_to(REPO)) for p in sorted((REPO / "vodka-port").glob("upstream-061-*.patch"))), "vodka-port/issue48-49-source.patch", "vodka-port/fg-inputs-source.patch", "vodka-port/all-fg-source.patch", "vodka-port/ditto-sr-source.patch", "vodka-port/crash-shader-guard-source.patch"):
                 git(destination, "apply", "--check", str(REPO / patch))
                 git(destination, "apply", str(REPO / patch))
                 git(destination, "apply", "--reverse", "--check", str(REPO / patch))
         finally:
             shutil.rmtree(destination / ".git")
+    if not omit_manual:
+        prepare_shader_variants(destination, REPO / "larp" / "shaders" / "replace")
     counts = Counter(x["status"] for x in report.values())
     result = {"vodka_commit": VODKA_TARGET if not omit_manual else VODKA, "replay_scaffold_commit": VODKA, "nomesh_commit": git(REPO, "rev-parse", "HEAD", capture_output=True, text=True).stdout.strip(),
               "production_ready": False, "counts": dict(counts), "unresolved_hunks": sum(x.get("hunks", 0) for x in report.values()),

@@ -5,6 +5,7 @@ on:
     paths:
       - 'vodka-port/**'
       - 'tools/prepare-vodka-port.py'
+      - 'tools/prepare_vodka_shaders.py'
       - 'tools/test-vodka-crash.py'
       - 'tools/test-dsp-portable.py'
       - 'larp/**'
@@ -144,9 +145,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $env:GITHUB_SHA | Set-Content -Encoding ascii "$stage/BUILD-COMMIT.txt"
           '0.7.1-vodka-0.6.1-test' | Set-Content -Encoding ascii "$stage/VERSION.txt"
-          $required = @('vodka.exe','vodka-launcher.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','shader-replace','fsr/amd_fidelityfx_loader_dx12.dll','fsr/amd_fidelityfx_upscaler_dx12.dll','fsr/amd_fidelityfx_framegeneration_dx12.dll','dlss/nvngx_dlss.dll','streamline/sl.interposer.dll','streamline/sl.dlss_g.dll','streamline/nvngx_dlssg.dll','mfg/MFGUnlocker.dll','xess/libxess.dll','xess/libxess_fg.dll','xess/libxell.dll','dittosr/amd_fidelityfx_dx12.dll','dittosr/dittosr.ini','dittosr/LICENSE','dittosr/SOURCE.json','BUILD-COMMIT.txt')
+          $required = @('vodka.exe','vodka-launcher.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','shader-replace','shader-replace/heap-2097152','shader-replace/no-ray','shader-replace/no-ray/heap-2097152','shader-replace/nvidia-od','shader-replace/nvidia-od/heap-2097152','shader-replace/no-ray/0e64f14fae060d04.compute.dxil','shader-replace/no-ray/07c93bfb77fecebb.compute.dxil','fsr/amd_fidelityfx_loader_dx12.dll','fsr/amd_fidelityfx_upscaler_dx12.dll','fsr/amd_fidelityfx_framegeneration_dx12.dll','dlss/nvngx_dlss.dll','streamline/sl.interposer.dll','streamline/sl.dlss_g.dll','streamline/nvngx_dlssg.dll','mfg/MFGUnlocker.dll','xess/libxess.dll','xess/libxess_fg.dll','xess/libxell.dll','dittosr/amd_fidelityfx_dx12.dll','dittosr/dittosr.ini','dittosr/LICENSE','dittosr/SOURCE.json','BUILD-COMMIT.txt')
           foreach ($path in $required) {
             if (-not (Test-Path "$stage/$path")) { throw "Missing package item: $path" }
+          }
+          foreach ($variant in @('no-ray','no-ray/heap-2097152')) {
+            if (@(Get-ChildItem "$stage/shader-replace/$variant" -Filter '*.dxil' -File).Count -ne 8) { throw "Incomplete no-ray shaders: $variant" }
           }
           $zip = 'dist/vodka-nomesh-v0.7.1-test-win64.zip'
           Compress-Archive -Path "$stage/*" -DestinationPath $zip -CompressionLevel Optimal
@@ -164,6 +168,11 @@ jobs:
             dist/vodka-nomesh-v0.7.1-test-win64.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vodka-crash-symbols
+          path: vodka-integration/target/release/vodka.pdb
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
         if: always()
         with:
