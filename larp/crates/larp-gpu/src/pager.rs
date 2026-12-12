@@ -312,7 +312,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     }
     let available = if process_budget == 0 { physical } else { process_budget.min(physical) };
     let base = available / 3;
-    let budget = if ((6 << 30)..(8 << 30)).contains(&physical) && process_budget >= (4 << 30) {
+    let budget = if ((5500 << 20)..(8 << 30)).contains(&physical) && process_budget >= (4 << 30) {
         base.max(2400 << 20)
     } else {
         base
@@ -1804,6 +1804,10 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 6 << 30, 8 << 30), 2 << 30);
         assert_eq!(auto_stream_budget(0, 0, 6 << 30), 2 << 30);
         assert_eq!(auto_stream_budget(0, 5335 * MIB, 6 << 30), 2400 * MIB);
+        assert_eq!(auto_stream_budget(0, 5335 * MIB, 6103 * MIB), 2400 * MIB);
+        assert_eq!(auto_stream_budget(0, 4500 * MIB, 5980 * MIB), 2400 * MIB);
+        assert_eq!(auto_stream_budget(0, 4500 * MIB, 5120 * MIB), 1500 * MIB);
+        assert_eq!(auto_stream_budget(0, 3 << 30, 6103 * MIB), 1 << 30);
         assert_eq!(auto_stream_budget(0, 4 << 30, 6 << 30), 2400 * MIB);
         assert_eq!(auto_stream_budget(0, 3 << 30, 6 << 30), 1 << 30);
         assert_eq!(auto_stream_budget(1778 * MIB, 5335 * MIB, 6 << 30), 1778 * MIB);
