@@ -49,7 +49,7 @@ files = {
         "for_each_changed_run", "changed_runs", "merge_piece",
         "changed_runs_matches_scalar_across_edge_cases_and_fuzz",
         "changed_runs_exhaustive_masks_crossing_vector_boundary",
-        "merge_preserves_concurrent_title_bytes_outside_changed_runs",
+        "merge_preserves_concurrent_title_bytes_outside_changed_runs", "clip_window_to_gap", "clip_window_to_gap_keeps_the_ask_covered_or_refuses_it",
     ],
     "host.rs": ["join_ranges", "join_copy_ranges", "joining_ranges_compacts_in_place_without_changing_coverage", "automatic_shader_modes", "automatic_shader_modes_respect_hardware_and_explicit_forcing"],
     "mesh_emu.rs": [

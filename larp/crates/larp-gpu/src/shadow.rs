@@ -3206,14 +3206,43 @@ impl Shadow {
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy —
+    /// never the sub-ranges a taken buffer holds (issue #266): the title no
+    /// longer keeps the GPU's bytes there, so copying them would put stale
+    /// bytes over the copy (and `card_changed` would then send them up).
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
+        // Fast path: no taken buffer in the way (lock-free in the common case).
+        if !crate::regions::touches_taken(from, to - from) {
+            return self.copy_range(from, to);
+        }
+        let mut bytes = 0;
+        let mut piece = from;
+        for (taken_from, taken_to) in crate::regions::taken_ranges(from, to - from) {
+            if piece < taken_from {
+                bytes += self.copy_range(piece, taken_from.min(to));
+            }
+            piece = piece.max(taken_to);
+            if piece >= to {
+                break;
+            }
+        }
+        if piece < to {
+            bytes += self.copy_range(piece, to);
+        }
+        bytes
+    }
+
+    /// Copies title memory `[from, to)` into the copy: the caller cut it to
+    /// the buffer and away from taken buffers.
+    fn copy_range(&self, from: usize, to: usize) -> usize {
+        let start = self.start as usize;
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
@@ -3770,6 +3799,24 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         };
         for _ in 0..windows {
             crate::regions::refused(crate::regions::Refused::WindowBefore, start as usize, len as usize);
+        }
+        // Loose title mirrors over the new taken buffer would keep serving
+        // (and refreshing) stale title bytes: retire the map's non-owned
+        // windows over it so later asks make clipped windows instead
+        // (issue #266). Held copies age out through `let_go_idle`.
+        let gone: Vec<Arc<Shadow>> = {
+            let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            let over: Vec<(u64, u64)> = loose
+                .range((start.saturating_sub(WINDOW), 0)..(end, 0))
+                .filter(|(k, s)| k.0 + k.1 > start && s.window && !s.owned)
+                .map(|(k, _)| *k)
+                .collect();
+            over.into_iter().filter_map(|key| loose.remove(&key)).collect()
+        };
+        for shadow in gone {
+            let (wstart, wlen) = shadow.span();
+            crate::descriptor::stage::changed(wstart, wstart + wlen);
+            crate::host::retire(shadow);
         }
     }
 }
@@ -4910,6 +4957,24 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
     (start, end.next_multiple_of(grid) - start)
 }
 
+/// The mirror window `[start, start + len)` clipped to the taken-free
+/// `[gap_lo, gap_hi)` around an ask of `[address, ask_end)`: `None` when no
+/// faithful window covers the ask (issue #266: the title no longer keeps
+/// the GPU's bytes in taken buffers, so mirroring them shows stale bytes).
+fn clip_window_to_gap(
+    start: u64,
+    len: u64,
+    address: u64,
+    ask_end: u64,
+    gap_lo: u64,
+    gap_hi: u64,
+) -> Option<(u64, u64)> {
+    let clipped_start = start.max(gap_lo);
+    let clipped_end = (start + len).min(gap_hi);
+    (clipped_end > clipped_start && address >= clipped_start && ask_end <= clipped_end)
+        .then(|| (clipped_start, clipped_end - clipped_start))
+}
+
 /// For the memory line: the bytes of title memory the windows alive lie
 /// over (each byte once), beside the windows' own bytes in
 /// [`memory`]: the difference is memory that is in more than one window,
@@ -4968,6 +5033,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         NULL_ASKS.fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    // Memory the GPU owns: never mirror its bytes (issue #266). Clip the
+    // window to the taken-free gap around the ask; an ask touching a taken
+    // buffer gets no copy (callers leave the view null or the range unbound).
+    let (start, len) = if crate::regions::touches_taken(start as usize, len as usize) {
+        let gap = crate::regions::taken_gap(address as usize, (end - address) as usize);
+        let gap = gap.and_then(|(lo, hi)| {
+            clip_window_to_gap(start, len, address, end, lo as u64, hi as u64)
+        });
+        let Some((start, len)) = gap else {
+            crate::regions::refused(
+                crate::regions::Refused::WindowPart,
+                address as usize,
+                (end - address) as usize,
+            );
+            return None;
+        };
+        (start, len)
+    } else {
+        (start, len)
+    };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         crate::host::note_used(&shadow.used);
@@ -5411,3 +5496,32 @@ mod grid_start_tests {
         assert_eq!(grid_start(100, 0, LEAD), None);
     }
 }
+
+#[test]
+fn clip_window_to_gap_keeps_the_ask_covered_or_refuses_it() {
+        // A 4 MiB window with the gap around it: unchanged.
+        assert_eq!(
+            clip_window_to_gap(0x1000_0000, 4 << 20, 0x1000_1000, 0x1000_2000, 0x1000_0000, 0x1040_0000),
+            Some((0x1000_0000, 4 << 20))
+        );
+        // A taken buffer cutting the window's top: clipped, ask still covered.
+        assert_eq!(
+            clip_window_to_gap(0x1000_0000, 4 << 20, 0x1000_1000, 0x1000_2000, 0x1000_0000, 0x1020_0000),
+            Some((0x1000_0000, 0x20_0000))
+        );
+        // A taken buffer raising the window's start: clipped, ask still covered.
+        assert_eq!(
+            clip_window_to_gap(0x1000_0000, 4 << 20, 0x1030_1000, 0x1030_2000, 0x1020_0000, 0x1040_0000),
+            Some((0x1020_0000, 0x20_0000))
+        );
+        // The ask itself past the gap (a take raced the gap query): refused.
+        assert_eq!(
+            clip_window_to_gap(0x1000_0000, 4 << 20, 0x1000_1000, 0x1000_2000, 0x1020_0000, 0x1040_0000),
+            None
+        );
+        // An empty clip: refused.
+        assert_eq!(
+            clip_window_to_gap(0x1000_0000, 4 << 20, 0x1000_1000, 0x1000_2000, 0x1040_0000, 0x1040_0000),
+            None
+        );
+    }
