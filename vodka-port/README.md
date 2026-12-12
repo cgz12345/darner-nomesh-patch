@@ -1,8 +1,8 @@
 # Vodka-based NoMesh integration (work in progress)
 
-This is a source migration checkpoint, not a runnable release or a claim of higher gameplay FPS. The old LARP-based development branch is retained separately. The target is a complete Vodka 0.5.5-based runtime with NoMesh compatibility, rather than transplanting isolated Vodka optimizations into the old runtime.
+This is a source migration checkpoint, not a runnable release or a claim of higher gameplay FPS. The old LARP-based development branch is retained separately. The target is a complete Vodka 0.6.1-based runtime with NoMesh compatibility, rather than transplanting isolated Vodka optimizations into the old runtime.
 
-The pinned base is skuza-oss/vodka commit `8c65543e1b02bdb7c3c84e28a6f285f5685c7121` (GPL-3.0-or-later). The materializer checks the pinned revision, reverses the NoMesh patch series to reconstruct the common base, applies clean source merges and retains Vodka in unresolved overlapping hunks. It writes a file-by-file ledger. `adapt-source.patch` then adapts the backing-list bridge, native Close lifecycle, shader registration, direct and indirect Mesh emulation dispatch, alternate PSO/root bindings, and frame-generation fence protection. The ledger intentionally remains unresolved for files with only partial manual fixes.
+The deterministic replay scaffold is skuza-oss/vodka commit `8c65543e1b02bdb7c3c84e28a6f285f5685c7121` (GPL-3.0-or-later). The materializer checks the pinned revision, reverses the NoMesh patch series to reconstruct the common base, applies clean source merges and retains Vodka in unresolved overlapping hunks. It writes a file-by-file ledger. `adapt-source.patch` then adapts the backing-list bridge, native Close lifecycle, shader registration, direct and indirect Mesh emulation dispatch, alternate PSO/root bindings, and frame-generation fence protection. The ledger intentionally remains unresolved for files with only partial manual fixes.
 
 ```powershell
 git clone https://github.com/skuza-oss/vodka.git vodka-base
@@ -78,3 +78,7 @@ Source reference: https://github.com/skuza-oss/vodka/tree/8c65543e1b02bdb7c3c84e
 ## Audit follow-up comparison candidate
 
 See [the follow-up](../docs/vodka-audit-followup.md). The extra manual patch restores compatibility initialization, central legacy barriers, shared-resource fencing, the upstream command-list work policy and old AVX2 copyback, and imports the original branch's independent recovery improvements. Native Windows CI now builds and packages a separate test artifact rather than only checking Rust source. The original LARP 0.7.1 branch remains separate.
+
+## Vodka 0.6.1 upgrade
+
+The final materialized source incorporates the official Vodka v0.6.1 change set at `a3afc7a9efc494d1eb05b530003071f0ca55211d`. The `upstream-061-*.patch` overlays replay the upstream delta over the existing pinned 0.5.5 scaffold and resolve overlaps with NoMesh. Native compaction replaces the prior heap grouping heuristic; legacy barriers retain placed resources and synchronous residency. GPU timestamps and frame-generation presentation counters remain independent. The new upstream frame-warp feature is off by default. The automatic stream target recognizes reserved VRAM on 6 GiB adapters; elastic growth is bounded by card and system commit headroom. No gameplay validation or FPS claim is implied.

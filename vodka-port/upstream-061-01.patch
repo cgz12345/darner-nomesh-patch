@@ -1,0 +1,1409 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 987bdec..ed4f283 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,5 +1,34 @@
+ # Changelog
+ 
++## 0.6.1 - Nightclub lighting and aiming stutter
++
++- Fixed bright blocks in nightclub fog by restoring the original lighting shader. Updates also ignore the affected file left by 0.6.0 ([#663](https://github.com/skuza-oss/vodka/issues/663), [#675](https://github.com/skuza-oss/vodka/issues/675)).
++- Reduced texture loading stalls that can cause frame drops when aiming or during gunfights ([#680](https://github.com/skuza-oss/vodka/issues/680)). Thanks to [iPixzl](https://github.com/iPixzl/larp/tree/ba78cbcbebeb9a236ac6ce1632a5e6ca3cdfb484) for the texture streaming work adapted for VODKA.
++- Keep your shader cache. Only pipelines that used the affected shader need to rebuild.
++
++## 0.6.0 - Frame pacing, streaming and cutscene transitions
++
++### Rendering and memory
++- VODKA keeps DLSS Super Resolution available while Ray Reconstruction runs. When the first upscale uses Ray Reconstruction and the GPU has enough spare memory, VODKA prepares the fallback early. This reduces the risk of a pause when a cutscene needs Super Resolution. The renderer still checks that lighting and surface data are current.
++- Fixed a startup race that could discard previously used graphics pipelines. Lazy Pipeline Compilation now prepares compute pipelines and previously drawn graphics during loading to reduce the risk of the opening cutscene dropping into an unfinished world during a long stall.
++- Previously drawn pipelines and shadow casters load ahead of gameplay while memory permits. The runtime checks free RAM and Windows commit headroom before retaining more. Some startup work may take longer in exchange for fewer pipeline builds during play.
++- Added GPU texture detiling, sparse texture allocation on supported hardware and compaction under VRAM pressure. Released unused shader data after warmup and reduced redundant graphics barriers.
++- Reduced heap creation during busy transitions by allocating textures in larger blocks when VRAM permits. Limited GPU detiling scratch space to 16 MiB. Bursts can fall back to CPU detiling. Optional texture compaction now checks memory pressure before inspecting heaps and skips busy streaming queues.
++- Fixed copy-queue and texture mapping races, shoreline color fringes and invalid ray-tracing geometry. Updated the volumetric lighting shader.
++
++### Scheduling and diagnostics
++- Fixed a delay where waiting on a CPU fence could start graphics-device initialization before there was any GPU work to finish.
++- Adjusted command-list translation priority and CPU power policy. On supported hybrid CPUs, background decompression and in-game pipeline workers can use a separate set of efficiency cores. Worker counts now account for the processors available to the frame threads.
++- Added timing details for long frames and reasons for DLSS Frame Generation pauses. The timing fields can overlap across threads. See the README for tuning and troubleshooting.
++- These changes target stalls. Results depend on scene, driver, available memory and cache state.
++
++### Installation and cache
++- Use **VODKA-Setup.exe** for a per-user Windows install or **vodka-win64.zip** for a portable install. Verify either download with **SHA256SUMS.txt**. Existing portable installations can continue using the launcher updater.
++- **Keep your existing cache.** The shader translator is unchanged from 0.5.5. The new executable refreshes the warm pipeline manifest and changed shaders can rebuild affected pipelines. The first launch can take longer.
++
++### Credits
++Thanks to the upstream larp and LarpCity contributors, OceanDrive, DarlingLucia, rison1337 for the shoreline fix (#443), and Xmarc / [recompdev](https://github.com/recompdev/tequila) for Tequila's scheduling, pipeline retention and hitch diagnostics work. VODKA adapts those changes with its own memory limits and camera-data checks.
++
+ ## 0.5.5 — Warm Pipeline Manifest, Red Smoke Compiler Fix, Ray Reconstruction Moiré Fix, 16:10, Languages & Launcher Polish
+ 
+ > **First launch after upgrading (~5–7 min one-time, >92% cache preserved):** Fixing the `narrow_guarded_selects` shader compiler bug triggers a one-time CPU DXIL re-translation and recompiles only the ~5% of pipelines (`~5,520` of `107,356`) whose DXIL actually changed — **over 92% of your existing D3D12 pipeline blobs remain cached on disk**. Every launch after that uses the new **Warm Pipeline Manifest** (`warm-manifest-v1.bin`) and completes startup in **~10 seconds**.
+@@ -30,14 +59,14 @@
+ 
+ ### Languages, Controls & Launcher Quality-of-Life
+ - **In-game Language selector + 12-language Launcher UI (#231, building on PR #137 by @megumiss):**
+-  - Added **Game Language** in **Settings → Game & Paths** (`LARP_GAME_LANGUAGE`, supporting all 13 GTA VI locales via `GetUserDefaultLocaleName` and `XPackageGetUserLocale`).
++  - Added **Game Language** in **Settings → Game & Paths** (`LARP_GAME_LANGUAGE`, supporting all 13 title locales via `GetUserDefaultLocaleName` and `XPackageGetUserLocale`).
+   - Added **Launcher Language** selector supporting 12 languages: English, Simplified Chinese, Traditional Chinese, Spanish, Portuguese (Brazil), French, German, Russian, Italian, Polish, Turkish, and Korean.
+ - **Auto-minimize launcher while playing:**
+   - Automatically minimizes `vodka-launcher.exe` when the game starts and restores it on exit (default on; helps prevent WebView2 from interfering with NVIDIA Instant Replay / ShadowPlay).
+ - **Configurable Texture Retention Cache Budget in Launcher (#263):**
+   - Exposed **Texture Retention Cache Budget (MiB)** (`LARP_KEPT_MIPS_MB`) under **Settings → Advanced** so 16–32 GB GPUs can keep more streamed texture mips resident in VRAM.
+ - **Right-stick minigame KBM prompts & control-enabled detection:**
+-  - Replaced `(R)` right-stick prompt glyphs in KBM mode with `Mouse` / directional mouse labels (`crates/larp-game/src/prompts.rs`) and upgraded `native_actions.rs` to check GTA VI's per-control resolved enabled bit (`[control + 0x158] & 2`).
++  - Replaced `(R)` right-stick prompt glyphs in KBM mode with `Mouse` / directional mouse labels (`crates/larp-game/src/prompts.rs`) and upgraded `native_actions.rs` to check the title's per-control resolved enabled bit (`[control + 0x158] & 2`).
+ 
+ ## 0.5.4 — 8 GB VRAM DLSS Frame Gen Hotfix, 32 GB Compile RAM Guard & PC Setup Pagefile Fix (No Shader Recompile)
+ 
+@@ -266,7 +295,7 @@ Drop-in update over `v0.4.4` with **0% DXIL shader-cache and 0% PSO-cache invali
+   - Handles two-plane HDR10 presentation (Series S HUD plane over HDR10 scene) with sRGB→BT.2020→PQ UI conversion at configurable paper white (`LARP_HDR_PAPER_WHITE`, default 150 nits), PQ-encodes the in-game `F9`/`F10` overlays, and wires `TRANSFER_PQ` into FSR Frame Generation.
+   - Selectable via **VODKA Launcher** (**Settings → Graphics → HDR10**), the in-game **F10 → Picture** menu, `settings.ini` (`hdr = on | off`), or `LARP_HDR=1`.
+ - **Moved Ray Tracing Off to Advanced (`launcher`):**
+-  - Removed **Ray tracing** from the **Play** screen Quick Settings and moved it to **Settings → Advanced** with a clear warning, since GTA VI relies on hardware RTGI/reflections and turning RT Off causes broken indoor lighting and blown-out bloom.
++  - Removed **Ray tracing** from the **Play** screen Quick Settings and moved it to **Settings → Advanced** with a clear warning, since the title relies on hardware RTGI/reflections and turning RT Off causes broken indoor lighting and blown-out bloom.
+ - **Friendly Missing `shader-replace` Pre-Launch Check (`launcher`):**
+   - Validates that the `shader-replace` folder exists beside `vodka.exe` before launching and shows a clear message telling users to extract the full `vodka-win64.zip` archive instead of failing with exit code 1.
+ 
+diff --git a/Cargo.toml b/Cargo.toml
+index ee8b1aa..61d133a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -71,9 +71,8 @@ opt-level = 2
+ 
+ [profile.release]
+ debug = "line-tables-only"
+-# Across crates: every title call enters `larp-hle` and crosses into
+-# `larp-gpu`, and without this nothing is inlined over that line.
+-lto = "thin"
++# Whole-program Fat LTO across crates (`larp-hle` <-> `larp-gpu` hot path).
++lto = "fat"
+ 
+ # The development build: release code generation plus the `diagnostics`
+ # feature (`cargo build --profile diag -p larp --features diagnostics`),
+diff --git a/README.md b/README.md
+index ae529de..b4275d3 100644
+--- a/README.md
++++ b/README.md
+@@ -21,7 +21,9 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
+ 
+ ## Quick start
+ 
+-Download `vodka-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
++For a per-user Windows installation, download `VODKA-Setup.exe` and `SHA256SUMS.txt` from the same release. Compare the installer hash using `Get-FileHash -Algorithm SHA256 .\VODKA-Setup.exe` before running it. Choose a dedicated VODKA folder.
++
++For a portable installation, download `vodka-win64.zip` and `SHA256SUMS.txt` from the same release. Compare the listed hash with the output of `Get-FileHash -Algorithm SHA256 .\vodka-win64.zip`, then extract the ZIP to a writable folder outside your game directory.
+ 
+ ### GUI launcher
+ 
+@@ -78,7 +80,7 @@ Turn on **Ultrawide** in the launcher's Graphics page (or set `LARP_ULTRAWIDE=1`
+ 
+ VODKA ships with native 1:1 raw mouse aiming, context-aware per-seat driving/boat/aircraft controls, surgical native RAGE actions (`H` headlights, `G` quick throw/detonate, `X` swap camera shoulder, `Ctrl` underwater dive, `RMB` drive-by aim without braking, scroll-wheel weapon switching, 0 ms minigame right-stick detection), PC keyboard key-cap / PlayStation button prompts, and a live in-game **`F10 → Controls`** editor (ported from `CNF-Mouse-Keyboard`, `Night6767/NativeKeyboardandMouse`, `Darner`, and `larpcity/larp`, GPL-3.0-or-later).
+ 
+-> **In-game preset:** Set GTA VI's in-game controller scheme (**Pause → Settings → Controls**) to **`Classic`** (the game's stock default on fresh saves) so `Shift` = Sprint, `Ctrl` = Crouch, `Space` = Jump/Handbrake, `R` = Reload, `Q` = Cover, and PC key-cap prompts match out of the box.
++> **In-game preset:** Set the game's in-game controller scheme (**Pause → Settings → Controls**) to **`Classic`** (the game's stock default on fresh saves) so `Shift` = Sprint, `Ctrl` = Crouch, `Space` = Jump/Handbrake, `R` = Reload, `Q` = Cover, and PC key-cap prompts match out of the box.
+ 
+ - **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
+ 
+@@ -146,6 +148,28 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
+ .\vodka.exe prepare-shaders 'F:\Games\Xbox Series Title' --pipelines
+ ```
+ 
++## Diagnosing long frames
++
++Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
++
++The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval` and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
++
++Optional environment variables for troubleshooting are listed below. Restart the game after changing one.
++
++| Variable | Effect |
++| --- | --- |
++| `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
++| `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
++| `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
++| `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
++| `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
++| `LARP_PIPELINE_BANNER=startup` | Show compilation progress only during startup. The launcher's hide option still takes precedence. |
++| `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
++| `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
++| `LARP_DLSS_KEEP_SR=0` | Release Super Resolution while Ray Reconstruction is active to conserve VRAM. A transition can take longer. |
++
++Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
++
+ ## Build from source
+ 
+ Install Rust via rustup, Visual Studio Build Tools with the C++ x64 workload and Windows SDK, and an x64 DirectX Shader Compiler. This checkout specifies its Rust toolchain in `rust-toolchain.toml`. The packaging script looks for DXC in `DXC`, the Windows Kits, the Vulkan SDK under `C:\VulkanSDK`, and PATH, in that order. Set `DXC` explicitly if you need a specific compiler version.
+diff --git a/apps/larp/build.rs b/apps/larp/build.rs
+index 9540e95..711b4e2 100644
+--- a/apps/larp/build.rs
++++ b/apps/larp/build.rs
+@@ -147,6 +147,13 @@ fn replacements() {
+     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+     files.sort();
+     std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
++    // Debug, release and cross-target builds share this output, even with
++    // separate Cargo target directories. Serialize the freshness check and
++    // publication so another build cannot rename the same DXC staging file.
++    let guard = std::fs::File::options().create(true).truncate(false).read(true).write(true)
++        .open(repo.join("target").join("shader-replace.lock"))
++        .expect("open shader replacement build lock");
++    guard.lock().expect("lock shader replacement outputs");
+     let mut include = None;
+     newest_include(&shaders, &mut include);
+     let mut compiler: Option<PathBuf> = None;
+diff --git a/apps/larp/src/hooks.rs b/apps/larp/src/hooks.rs
+index b43d12b..6d41a91 100644
+--- a/apps/larp/src/hooks.rs
++++ b/apps/larp/src/hooks.rs
+@@ -2439,8 +2439,8 @@ pub fn view_pool_free(blake3_hex: &str, base: usize) {
+ 
+ /// In place of `tex_stream_band_from_thresholds(d2, thresholds, n, scale)`:
+ /// the title's band (`larp_game::hooks` `Hooks::stream_band` has its
+-/// rule), less the levels the texture detail asks for
+-/// (`larp_hle::cardmem::texture_drop`), at least 0.
++/// rule), less the levels the texture detail or the streaming pressure asks
++/// for (`larp_hle::cardmem::band_drop`), at least 0.
+ ///
+ /// The title asks for a texture's levels by band, one mip level a band, 3
+ /// the finest, from its distance against thresholds four times apart (two
+@@ -2465,6 +2465,8 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
+         thresholds.iter().position(|&t| t > x).unwrap_or(n as usize)
+     };
+     let band = 3u32.saturating_sub(i as u32);
++    // The player's texture detail, or the streaming pressure's thinning by
++    // distance where that asks for more (`larp_hle::cardmem::band_drop`).
+     band.saturating_sub(larp_hle::cardmem::band_drop(band))
+ }
+ 
+diff --git a/apps/larp/src/main.rs b/apps/larp/src/main.rs
+index d0ae356..d8a94aa 100644
+--- a/apps/larp/src/main.rs
++++ b/apps/larp/src/main.rs
+@@ -36,6 +36,39 @@ static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ #[global_allocator]
+ static HEAP: larp_gpu::Counting<mimalloc::MiMalloc> = larp_gpu::Counting(mimalloc::MiMalloc);
+ 
++/// mimalloc commit tuning, from DarlingLucia `03ad2d8` (on the MiniXS
++/// v2.1 base): purge freed pages after 200 ms instead of v3's 1000 ms and
++/// commit page memory on demand, part of the lower commit charge of
++/// DarlingLucia's v2.1.1 low-spec preset. Enum ids of `mi_option_e` in the mimalloc v3 the
++/// `mimalloc` 0.1.52 / `libmimalloc-sys` 0.1.49 crates build (their default;
++/// no `v2` feature here), checked against `c_src/mimalloc/v3/include/mimalloc.h`:
++/// `mi_option_purge_delay` = 15, `mi_option_page_commit_on_demand` = 40.
++/// Recheck both when bumping `libmimalloc-sys` (v2 has no
++/// `page_commit_on_demand`; its option list ends at 38).
++#[cfg(windows)]
++const MI_OPTION_PURGE_DELAY: i32 = 15;
++#[cfg(windows)]
++const MI_OPTION_PAGE_COMMIT_ON_DEMAND: i32 = 40;
++
++#[cfg(windows)]
++unsafe extern "C" {
++    // Exported by the mimalloc library the `mimalloc` crate links (without
++    // its `extended` feature the binding is not re-exported).
++    fn mi_option_set_default(option: i32, value: std::ffi::c_long);
++}
++
++/// Sets mimalloc's defaults (DarlingLucia / MiniXS tuning above). Defaults
++/// only: a `MIMALLOC_PURGE_DELAY` / `MIMALLOC_PAGE_COMMIT_ON_DEMAND`
++/// environment variable marks its option initialised and still wins.
++#[cfg(windows)]
++fn tune_allocator() {
++    // SAFETY: writes mimalloc's option table for valid v3 option ids only.
++    unsafe {
++        mi_option_set_default(MI_OPTION_PURGE_DELAY, 200);
++        mi_option_set_default(MI_OPTION_PAGE_COMMIT_ON_DEMAND, 1);
++    }
++}
++
+ /// The build's identity (`build.rs` `build_id`), kept in the executable as
+ /// `VODKA-BUILD-ID:<id>;` for the release script to check and logged at start.
+ #[used]
+@@ -178,6 +211,8 @@ enum Console {
+ }
+ 
+ fn main() -> Result<()> {
++    #[cfg(windows)]
++    tune_allocator();
+     larp_core::logging::init();
+     // Logs the whole marker so link-time optimisation cannot drop its text.
+     tracing::info!(build = std::hint::black_box(BUILD_ID), "vodka build");
+diff --git a/crates/larp-game/src/settings.rs b/crates/larp-game/src/settings.rs
+index 588b561..939b496 100644
+--- a/crates/larp-game/src/settings.rs
++++ b/crates/larp-game/src/settings.rs
+@@ -33,6 +33,9 @@ pub enum Target {
+     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
+     /// 2 on with boost.
+     Reflex,
++    /// Native experimental Frame Warp & Async Reprojection (`larp_gpu::framewarp`):
++    /// 0 off (default), 1 auto (NVIDIA Reflex 2 / Native), 2 nvidia, 3 native, 4 async.
++    FrameWarp,
+     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
+     /// title's own, 1 DLSS, 2 FSR.
+     Upscaler,
+@@ -91,6 +94,7 @@ impl Target {
+             Target::RayReconstruction => Some("off"),
+             Target::Sharpener => Some("rcas"),
+             Target::Reflex => Some("on"),
++            Target::FrameWarp => Some("off"),
+             Target::FrameGeneration => Some("off"),
+             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+             Target::TextureDetail => Some("full"),
+@@ -112,6 +116,7 @@ impl Target {
+             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
+             Target::UpscalerScale
+             | Target::Reflex
++            | Target::FrameWarp
+             | Target::Upscaler
+             | Target::Sharpening
+             | Target::Sharpener
+@@ -278,6 +283,12 @@ pub struct Setting {
+ }
+ 
+ impl Setting {
++    /// Parsed and preserved in settings.ini, never listed by either settings UI.
++    pub const fn ini_only(&self) -> bool {
++        matches!(self.target, Target::FrameWarp)
++    }
++
++
+     /// Whether the option is given at the launch alone, by its environment
+     /// variable: the output size, which the launcher passes through
+     /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
+@@ -583,6 +594,16 @@ pub const SETTINGS: &[Setting] = &[
+         when: When::Now,
+         env: Some("LARP_REFLEX"),
+     },
++    Setting {
++        key: "frame_warp",
++        page: Page::Picture,
++        label: "Reflex 2 Frame Warp (Experimental)",
++        about: "Experimental NVIDIA Reflex 2 Frame Warp (requires nvngx_latewarp.dll in dlss/ or streamline/). Warps each HUDless 3D frame to your latest camera aim right before display while keeping the HUD unwarped. Best in 1st-person at high FPS without Frame Gen. Off by default.",
++        target: Target::FrameWarp,
++        choices: &[c("off", 0.0), c("on", 1.0)],
++        when: When::Now,
++        env: None,
++    },
+     Setting {
+         key: "texture_detail",
+         page: Page::Picture,
+diff --git a/crates/larp-gpu/build.rs b/crates/larp-gpu/build.rs
+index 83dea83..21abb66 100644
+--- a/crates/larp-gpu/build.rs
++++ b/crates/larp-gpu/build.rs
+@@ -13,7 +13,8 @@ fn main() {
+         return;
+     }
+     passes();
+-    cc::Build::new()
++    let mut build = cc::Build::new();
++    build
+         .cpp(true)
+         .std("c++17")
+         // Avoid MSVC 17.10+ constexpr std::mutex ABI break (0xc0000005 in MSVCP140.dll!_Mtx_lock
+@@ -22,8 +23,15 @@ fn main() {
+         .include("d3d12ma")
+         .file("d3d12ma/D3D12MemAlloc.cpp")
+         .file("d3d12ma/shim.cpp")
+-        .warnings(false)
+-        .compile("larp_d3d12ma");
++        .warnings(false);
++    // The shim catches what its counts throw (`d3d12ma/shim.cpp`); without
++    // `/EHsc` MSVC catches it but runs no destructor on the way, so a lock
++    // taken by a guard stays taken. GCC and Clang unwind by default.
++    // (LarpCity PR #5691.)
++    if build.get_compiler().is_like_msvc() {
++        build.flag("/EHsc");
++    }
++    build.compile("larp_d3d12ma");
+ }
+ 
+ /// The same search as `apps/larp/build.rs`.
+diff --git a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+index d6a95eb..a87d82c 100644
+--- a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
++++ b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+@@ -21,6 +21,7 @@
+ //
+ 
+ #include "D3D12MemAlloc.h"
++#include <atomic>
+ 
+ #include <combaseapi.h>
+ #include <mutex>
+@@ -4842,6 +4843,10 @@ void BlockMetadata_TLSF::GetAllocationInfo(AllocHandle allocHandle, VIRTUAL_ALLO
+     outInfo.pPrivateData = block->PrivateData();
+ }
+ 
++// larp: the worst case of `CreateAllocationRequest` below searches only the lists that can hold
++// the allocation (`larp_d3d12ma_create`, LARP_TEXHEAP_FAST_SEARCH); false: every list, as released.
++std::atomic<bool> g_LarpTlsfNarrowSearch{true};
++
+ bool BlockMetadata_TLSF::CreateAllocationRequest(
+     UINT64 allocSize,
+     UINT64 allocAlignment,
+@@ -4985,7 +4990,22 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
+     }
+ 
+     // Worst case, full search has to be done
+-    while (++nextListIndex < m_ListsCount)
++    // larp: a list below allocSize's holds only blocks smaller than allocSize (a block's list grows
++    // with its size), and when FindFreeBlock finds no block from sizeForNextList's list on, those
++    // lists are all empty: neither can hold the allocation, so only the lists between are searched,
++    // with the same result. In a pool of many heaps with fragmented free space every heap that could
++    // not take a texture walked every free block it has, 15 ms a frame in a trace.
++    UINT32 searchEnd = m_ListsCount;
++    if (g_LarpTlsfNarrowSearch.load(std::memory_order_relaxed))
++    {
++        const UINT32 lowest = GetListIndex(allocSize);
++        if (nextListIndex + 1 < lowest)
++            nextListIndex = lowest - 1;
++        UINT32 upperIndex = 0;
++        if (FindFreeBlock(sizeForNextList, upperIndex) == NULL)
++            searchEnd = D3D12MA_MIN(m_ListsCount, GetListIndex(sizeForNextList));
++    }
++    while (++nextListIndex < searchEnd)
+     {
+         nextListBlock = m_FreeList[nextListIndex];
+         while (nextListBlock)
+diff --git a/crates/larp-gpu/d3d12ma/shim.cpp b/crates/larp-gpu/d3d12ma/shim.cpp
+index 6c10ea4..9bf6a47 100644
+--- a/crates/larp-gpu/d3d12ma/shim.cpp
++++ b/crates/larp-gpu/d3d12ma/shim.cpp
+@@ -20,68 +20,103 @@
+ // hundreds of megabytes free (a drive as a Series S: 12 heaps made so with 600 to 870 MB free).
+ //
+ // The piece is the texture's private data, so it goes back to the allocator when the host destroys
+-// the texture, whoever held it last.
++// the texture, whoever held it last. It is held through a `Piece` of this file's, which counts what
++// each heap of the pools holds: a heap goes back to the system only once it is empty, so the layer
++// moves the textures out of the heaps that hold little (`larp_d3d12ma_sparse`,
++// `larp_d3d12ma_relocate`, `crate::mips` `compact`), and those heaps empty. (LarpCity PR #5691.)
++//
++// No exception leaves this file: its functions are called from Rust, and an exception unwound
++// across that boundary ends the process. The counts of the heaps grow a map and a vector, which may
++// throw `std::bad_alloc` when the process is short of memory, as it is when the card is past its
++// budget; each exported function catches what is thrown, gives back what it took (the allocator's
++// allocation of a piece not yet held), and answers `E_OUTOFMEMORY` (`E_FAIL` for anything else),
++// or for those that answer nothing, the empty answer. (LarpCity PR #5691.)
+ #include "D3D12MemAlloc.h"
++
++#include <algorithm>
+ #include <atomic>
+ #include <mutex>
++#include <shared_mutex>
++#include <cstring>
+ #include <new>
+ #include <unordered_map>
++#include <vector>
++
++// For the tests (`texheap`): the next this many growths of the heaps' counts throw as an
++// allocation that fails would. Zero otherwise. (LarpCity PR #5691.)
++static std::atomic<int> fail_growths{0};
++
++extern "C" void larp_d3d12ma_fail_growths(int count) { fail_growths = count; }
++
++// Before each growth of the heaps' counts: throws where the tests asked it to.
++static void growth() {
++    int left = fail_growths.load();
++    while (left > 0) {
++        if (fail_growths.compare_exchange_weak(left, left - 1)) throw std::bad_alloc();
++    }
++}
++
++// What `body` answers, or what it threw, as an HRESULT.
++template <class Body>
++static HRESULT guarded(Body&& body) noexcept {
++    try {
++        return body();
++    } catch (const std::bad_alloc&) {
++        return E_OUTOFMEMORY;
++    } catch (...) {
++        return E_FAIL;
++    }
++}
+ 
+ // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
+ static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
+ 
+-static const GUID PIECE_SELF = { 0x7a1d2f60, 0x4c8b, 0x4e3a, { 0x9f, 0x5d, 0x6b, 0x8c, 0x1e, 0x0a, 0x2d, 0x73 } };
++namespace D3D12MA {
++// D3D12MemAlloc.cpp: the TLSF worst-case search narrowed to the lists that can hold the allocation.
++extern std::atomic<bool> g_LarpTlsfNarrowSearch;
++}
+ 
+-static std::atomic<int> g_track{0};
+-static std::mutex g_used_mutex;
+-static std::unordered_map<ID3D12Heap*, UINT64> g_used;
++// `larp_d3d12ma_create`'s flags.
++static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
++static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+ 
+-class Piece final : public IUnknown {
+-public:
+-    Piece(D3D12MA::Allocation* allocation, ID3D12Heap* heap, UINT64 bytes) : allocation_(allocation), heap_(heap), bytes_(bytes) {
+-        if (heap_) {
+-            std::lock_guard<std::mutex> lock(g_used_mutex);
+-            g_used[heap_] += bytes_;
+-        }
+-    }
+-    ~Piece() {
+-        if (heap_) {
+-            std::lock_guard<std::mutex> lock(g_used_mutex);
+-            auto it = g_used.find(heap_);
+-            if (it != g_used.end()) {
+-                if (it->second <= bytes_) g_used.erase(it);
+-                else it->second -= bytes_;
+-            }
+-        }
+-        allocation_->Release();
+-    }
+-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+-        if (!out) return E_POINTER;
+-        if (IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, PIECE_SELF)) {
+-            *out = static_cast<IUnknown*>(this);
+-            AddRef();
+-            return S_OK;
++// A description as a key: every field, no padding.
++struct InfoKey {
++    UINT64 words[6];
++    bool operator==(const InfoKey& other) const { return std::memcmp(words, other.words, sizeof words) == 0; }
++};
++
++struct InfoKeyHash {
++    size_t operator()(const InfoKey& key) const {
++        UINT64 h = 0xcbf29ce484222325ull;
++        for (UINT64 w : key.words) {
++            h ^= w;
++            h *= 0x100000001b3ull;
++            h ^= h >> 29;
+         }
+-        *out = nullptr;
+-        return E_NOINTERFACE;
+-    }
+-    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+-    ULONG STDMETHODCALLTYPE Release() override {
+-        ULONG refs = --refs_;
+-        if (!refs) delete this;
+-        return refs;
++        return static_cast<size_t>(h);
+     }
+-    ID3D12Heap* heap() const { return heap_; }
+-    UINT64 bytes() const { return bytes_; }
+-
+-private:
+-    std::atomic<ULONG> refs_{1};
+-    D3D12MA::Allocation* allocation_;
+-    ID3D12Heap* heap_;
+-    UINT64 bytes_;
+ };
+ 
++static InfoKey key_of(const D3D12_RESOURCE_DESC* d) {
++    InfoKey k;
++    k.words[0] = static_cast<UINT64>(d->Dimension) | static_cast<UINT64>(d->Layout) << 32;
++    k.words[1] = d->Alignment;
++    k.words[2] = d->Width;
++    k.words[3] = static_cast<UINT64>(d->Height) | static_cast<UINT64>(d->DepthOrArraySize) << 32 |
++                 static_cast<UINT64>(d->MipLevels) << 48;
++    k.words[4] = static_cast<UINT64>(d->Format) | static_cast<UINT64>(d->Flags) << 32;
++    k.words[5] = static_cast<UINT64>(d->SampleDesc.Count) | static_cast<UINT64>(d->SampleDesc.Quality) << 32;
++    return k;
++}
++
++// The most descriptions kept; past it the cache starts again.
++static const size_t INFO_KEPT = 16384;
++
+ struct Heaps {
++    bool cache = false;
++    std::shared_mutex infoLock;
++    std::unordered_map<InfoKey, D3D12_RESOURCE_ALLOCATION_INFO, InfoKeyHash> infos;
+     D3D12MA::Allocator* allocator;
+     // Size-segregated pools to bound external fragmentation:
+     // [0] medium non-RT (<= 1 MiB, 64 KiB aligned)       -> block / 2 (16 MiB on 8 GB, 32 MiB on 12+ GB)
+@@ -93,6 +128,16 @@ struct Heaps {
+     // With larger blocks, non-RT textures above 16 MiB use dedicated heaps.
+     D3D12MA::Pool* pools[5];
+     UINT64 block;
++    // Each pool's heap size, by pool.
++    UINT64 sizes[5];
++    // The bytes of pieces taken in each heap of the pools, by heap.
++    // (LarpCity PR #5691.)
++    std::mutex lock;
++    struct Held {
++        UINT64 taken;
++        int pool;
++    };
++    std::unordered_map<ID3D12Heap*, Held> taken;
+ };
+ 
+ static const UINT64 MEDIUM_MOST = 1ULL << 20;   // 1 MiB
+@@ -103,56 +148,187 @@ static D3D12_HEAP_FLAGS holds(int target) {
+     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+ }
+ 
++// The pool of a non-committed texture: targets apart, then by 4 KiB
++// alignment and size.
++static int pool_for(bool target, bool on_small, UINT64 size) {
++    if (target) return 1;
++    if (on_small) return 2;
++    if (size <= MEDIUM_MOST) return 0;
++    if (size <= LARGE_MOST) return 3;
++    return 4;
++}
++
++// A pool's heap size for pools of `block` bytes.
++static UINT64 block_for_pool(UINT64 block, int pool) {
++    const UINT64 tiny_block = block >= (16ULL << 20) ? (block / 4) : block;
++    const UINT64 med_block  = block >= (16ULL << 20) ? (block / 2) : block;
++    const UINT64 sizes[5] = { med_block, block, tiny_block, med_block, block };
++    return sizes[pool];
++}
++
++// A texture's piece, as its private data: the allocator's allocation, and for a piece of a pool's
++// heap its count in `Heaps::taken`, given back with the piece. (LarpCity PR #5691.)
++struct Piece final : IUnknown {
++    std::atomic<ULONG> refs{1};
++    Heaps* heaps;
++    D3D12MA::Allocation* allocation;
++    ID3D12Heap* heap;
++    UINT64 size;
++    // The pool it is of; -1: a heap of its own.
++    int pool;
++
++    Piece(Heaps* h, D3D12MA::Allocation* a, int p) : heaps(h), allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(p) {
++        if (pool >= 0) {
++            std::lock_guard<std::mutex> g(heaps->lock);
++            growth();
++            Heaps::Held& held = heaps->taken[heap];
++            held.taken += size;
++            held.pool = pool;
++        }
++    }
++    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
++        if (IsEqualIID(riid, IID_IUnknown)) {
++            *out = static_cast<IUnknown*>(this);
++            AddRef();
++            return S_OK;
++        }
++        *out = nullptr;
++        return E_NOINTERFACE;
++    }
++    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
++    ULONG STDMETHODCALLTYPE Release() override {
++        const ULONG left = --refs;
++        if (left == 0) {
++            if (pool >= 0) {
++                std::lock_guard<std::mutex> g(heaps->lock);
++                auto it = heaps->taken.find(heap);
++                if (it != heaps->taken.end()) {
++                    it->second.taken -= (std::min)(it->second.taken, size);
++                    if (it->second.taken == 0) heaps->taken.erase(it);
++                }
++            }
++            allocation->Release();
++            delete this;
++        }
++        return left;
++    }
++};
++
++// The piece holding `allocation`, of `pool`; none where it could not be made (its count in
++// `Heaps::taken`, or the piece itself, wanted memory there was not), and the allocation is then
++// given back, as nothing holds it. Throws nothing.
++static Piece* piece_for(Heaps* heaps, D3D12MA::Allocation* allocation, int pool) noexcept {
++    try {
++        return new Piece(heaps, allocation, pool);
++    } catch (...) {
++        // A constructor that throws leaves no count behind: the map's growth is the last step.
++        allocation->Release();
++        return nullptr;
++    }
++}
++
++// The piece `texture` holds, with a reference; none for a texture not placed here.
++static Piece* piece_of(ID3D12Resource* texture) {
++    IUnknown* held = nullptr;
++    UINT size = sizeof(held);
++    if (FAILED(texture->GetPrivateData(PIECE, &size, &held)) || size != sizeof(held) || !held) return nullptr;
++    return static_cast<Piece*>(held);
++}
++
+ // The allocator and its size-segregated pools of heaps.
+-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
+-    *heaps = nullptr;
++static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, UINT32 flags, Heaps** heaps) {
+     D3D12MA::ALLOCATOR_DESC desc = {};
+     desc.pDevice = device;
+     desc.pAdapter = adapter;
+     // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
+     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
+-    Heaps made = {};
+-    made.block = block;
+-    const UINT64 tiny_block = block >= (16ULL << 20) ? (block / 4) : block;
+-    const UINT64 med_block  = block >= (16ULL << 20) ? (block / 2) : block;
+-    const UINT64 block_sizes[5] = { med_block, block, tiny_block, med_block, block };
+-    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
++    Heaps* made = new Heaps();
++    made->allocator = nullptr;
++    for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
++    made->block = block;
++    made->cache = (flags & LARP_D3D12MA_INFO_CACHE) != 0;
++    D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
++    for (int i = 0; i < 5; ++i) made->sizes[i] = block_for_pool(block, i);
++    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
+     for (int i = 0; SUCCEEDED(hr) && i < 5; ++i) {
+         D3D12MA::POOL_DESC pool = {};
+         pool.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
+         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
+         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
+-        pool.BlockSize = block_sizes[i];
+-        hr = made.allocator->CreatePool(&pool, &made.pools[i]);
++        pool.BlockSize = made->sizes[i];
++        hr = made->allocator->CreatePool(&pool, &made->pools[i]);
+     }
+     if (FAILED(hr)) {
+-        for (D3D12MA::Pool* pool : made.pools)
++        for (D3D12MA::Pool* pool : made->pools)
+             if (pool) pool->Release();
+-        if (made.allocator) made.allocator->Release();
++        if (made->allocator) made->allocator->Release();
++        delete made;
+         return hr;
+     }
+-    *heaps = new Heaps(made);
++    *heaps = made;
+     return S_OK;
+ }
+ 
++extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, UINT32 flags, Heaps** heaps) {
++    *heaps = nullptr;
++    return guarded([&] { return create(device, adapter, block, flags, heaps); });
++}
++
+ // The most a texture takes at the default alignment for the small alignment to be asked for it.
+ // The host allows 4 KiB for a texture whose most detailed level is 64 KiB at most, and such a
+ // texture with all its levels takes under 128 KiB; the device says whether one asked is allowed.
+ static const UINT64 SMALL_MOST = 128 << 10;
+ 
++// DirectX-Headers exposes the COM return buffer explicitly on Windows GNU.
++static D3D12_RESOURCE_ALLOCATION_INFO ask_device(ID3D12Device* device, const D3D12_RESOURCE_DESC* desc) {
++#if defined(_MSC_VER) || !defined(_WIN32)
++    return device->GetResourceAllocationInfo(0, 1, desc);
++#else
++    D3D12_RESOURCE_ALLOCATION_INFO info;
++    return *device->GetResourceAllocationInfo(&info, 0, 1, desc);
++#endif
++}
++
++// What `desc` takes: kept by description with the cache (answers the device refused are not kept).
++static D3D12_RESOURCE_ALLOCATION_INFO allocation_info(Heaps* heaps, ID3D12Device* device,
++                                                      const D3D12_RESOURCE_DESC* desc) {
++    if (!heaps->cache) return ask_device(device, desc);
++    const InfoKey key = key_of(desc);
++    {
++        std::shared_lock<std::shared_mutex> read(heaps->infoLock);
++        auto found = heaps->infos.find(key);
++        if (found != heaps->infos.end()) return found->second;
++    }
++    const D3D12_RESOURCE_ALLOCATION_INFO info = ask_device(device, desc);
++    if (info.SizeInBytes == UINT64_MAX) return info;
++    try {
++        std::unique_lock<std::shared_mutex> write(heaps->infoLock);
++        if (heaps->infos.size() >= INFO_KEPT) heaps->infos.clear();
++        heaps->infos.emplace(key, info);
++    } catch (...) {
++        // Not kept: asked again next time.
++    }
++    return info;
++}
++
++// The cache's answer for `desc` against the device's: for the layer's tests.
++extern "C" int larp_d3d12ma_info_key_equal(const D3D12_RESOURCE_DESC* a, const D3D12_RESOURCE_DESC* b) {
++    return key_of(a) == key_of(b) ? 1 : 0;
++}
++
+ // What `desc` takes placed on 4 KiB, where that is allowed and is less than `whole` (what it takes
+ // at the default alignment): `desc` then names that alignment, as the placed texture's description
+ // must. Not for a target (the host allows those only the default) nor a texture of several samples.
+ // A host that cannot place on 4 KiB answers with the default alignment, with a size made larger so
+ // that it can align the texture itself (vkd3d-proton, where the driver wants more), or with no
+ // size: each leaves `desc` as it was.
+-static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
++static bool on_4k(Heaps* heaps, ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_ALLOCATION_INFO* whole) {
+     if (whole->SizeInBytes > SMALL_MOST || desc->Alignment != 0 || desc->SampleDesc.Count != 1 ||
+         desc->Layout != D3D12_TEXTURE_LAYOUT_UNKNOWN || desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
+         (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)))
+         return false;
+     desc->Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT;
+-    const D3D12_RESOURCE_ALLOCATION_INFO on = device->GetResourceAllocationInfo(0, 1, desc);
++    const D3D12_RESOURCE_ALLOCATION_INFO on = allocation_info(heaps, device, desc);
+     if (on.SizeInBytes != UINT64_MAX && on.Alignment == D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT &&
+         on.SizeInBytes < whole->SizeInBytes) {
+         *whole = on;
+@@ -162,6 +338,24 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
+     return false;
+ }
+ 
++// A texture of `desc` in `state` placed at `piece`, which it holds from then on; the piece is given
++// back where it cannot be made. (LarpCity PR #5691.)
++static HRESULT made_at(Heaps* heaps, ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_DESC* desc,
++                       D3D12_RESOURCE_STATES state, ID3D12Resource** texture) {
++    (void)heaps;
++    *texture = nullptr;
++    HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
++                                              IID_PPV_ARGS(texture));
++    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
++    // The texture holds the piece now; where it does not, this gives the piece back.
++    piece->Release();
++    if (FAILED(hr) && *texture) {
++        (*texture)->Release();
++        *texture = nullptr;
++    }
++    return hr;
++}
++
+ // A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
+ // answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
+ // `larp_d3d12ma_texture`'s, without the 4.
+@@ -170,64 +364,36 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
+                      ID3D12Resource** texture, UINT32* how) {
+     *texture = nullptr;
+     *how = 0;
+-    const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+-    D3D12MA::Allocation* piece = nullptr;
++    const bool target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
++    D3D12MA::Allocation* allocation = nullptr;
+     HRESULT hr;
+     const UINT64 compact_block = 32ULL << 20;
+     const UINT64 committed_over = target || heaps->block <= compact_block ? heaps->block : XLARGE_MOST;
++    int pool = -1;
+     if (info->SizeInBytes > committed_over || desc->SampleDesc.Count > 1) {
+         D3D12MA::ALLOCATION_DESC own = {};
+         own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
+         own.ExtraHeapFlags = holds(target);
+         own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
+-        hr = heaps->allocator->AllocateMemory(&own, info, &piece);
++        hr = heaps->allocator->AllocateMemory(&own, info, &allocation);
+         *how = 2;
+     } else {
+-        int pool_idx;
+-        if (target) {
+-            pool_idx = 1;
+-        } else if (on_small) {
+-            pool_idx = 2;
+-        } else if (info->SizeInBytes <= MEDIUM_MOST) {
+-            pool_idx = 0;
+-        } else if (info->SizeInBytes <= LARGE_MOST) {
+-            pool_idx = 3;
+-        } else {
+-            pool_idx = 4;
+-        }
++        pool = pool_for(target, on_small, info->SizeInBytes);
+         D3D12MA::ALLOCATION_DESC in = {};
+-        in.CustomPool = heaps->pools[pool_idx];
++        in.CustomPool = heaps->pools[pool];
+         in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY |
+                    (grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE);
+-        hr = heaps->allocator->AllocateMemory(&in, info, &piece);
++        hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+         if (FAILED(hr) && !grow) {
+             in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY;
+-            hr = heaps->allocator->AllocateMemory(&in, info, &piece);
++            hr = heaps->allocator->AllocateMemory(&in, info, &allocation);
+             *how = 1;
+         }
+     }
+     if (FAILED(hr)) return hr;
+-    hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+-    if (SUCCEEDED(hr) && g_track.load(std::memory_order_relaxed)) {
+-        Piece* held = new (std::nothrow) Piece(piece, *how == 2 ? nullptr : piece->GetHeap(), piece->GetSize());
+-        if (held) {
+-            hr = (*texture)->SetPrivateDataInterface(PIECE, held);
+-            held->Release();
+-            if (FAILED(hr)) {
+-                (*texture)->Release();
+-                *texture = nullptr;
+-            }
+-            return hr;
+-        }
+-    }
+-    if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
+-    // The texture holds the piece now; where it does not, this gives the piece back.
+-    piece->Release();
+-    if (FAILED(hr) && *texture) {
+-        (*texture)->Release();
+-        *texture = nullptr;
+-    }
+-    return hr;
++    Piece* piece = piece_for(heaps, allocation, pool);
++    if (!piece) return E_OUTOFMEMORY;
++    return made_at(heaps, device, piece, desc, state, texture);
+ }
+ 
+ // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
+@@ -236,17 +402,14 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
+ // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
+ // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
+ // device said it places on 4 KiB and then does not is placed at the default alignment.
+-extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+-                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
+-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+-    *texture = nullptr;
+-    *how = 0;
+-    *saved = 0;
++static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
++                              D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
++                              UINT64* bytes, UINT32* how, UINT64* saved) {
+     D3D12_RESOURCE_DESC desc = *asked;
+-    const D3D12_RESOURCE_ALLOCATION_INFO whole = device->GetResourceAllocationInfo(0, 1, &desc);
++    const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(heaps, device, &desc);
+     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
+     D3D12_RESOURCE_ALLOCATION_INFO info = whole;
+-    if (on_4k(device, &desc, &info)) {
++    if (on_4k(heaps, device, &desc, &info)) {
+         *bytes = info.SizeInBytes;
+         if (SUCCEEDED(place(heaps, device, &desc, &info, true, state, grow, texture, how))) {
+             *how += 4;
+@@ -259,6 +422,16 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
+     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+ }
+ 
++extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
++                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
++                                           UINT64* bytes, UINT32* how, UINT64* saved) {
++    *texture = nullptr;
++    *how = 0;
++    *saved = 0;
++    *bytes = 0;
++    return guarded([&] { return texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved); });
++}
++
+ // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
+ // allocator's own counts; no pass over its heaps).
+ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
+@@ -268,6 +441,130 @@ extern "C" void larp_d3d12ma_bytes(Heaps* heaps, UINT64* all, UINT64* taken) {
+     *taken = own.Stats.AllocationBytes;
+ }
+ 
++// Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
++// placed here), the bytes taken in that heap, and the heap's size. (LarpCity PR #5691.)
++extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64* heap, UINT64* taken, UINT64* size) {
++    *heap = 0;
++    *taken = 0;
++    *size = 0;
++    Piece* piece = piece_of(texture);
++    if (!piece) return;
++    // A lock that cannot be taken answers as for a texture not placed here.
++    guarded([&]() -> HRESULT {
++        if (piece->pool >= 0) {
++            std::lock_guard<std::mutex> g(heaps->lock);
++            auto it = heaps->taken.find(piece->heap);
++            *heap = reinterpret_cast<UINT64>(piece->heap);
++            *taken = it == heaps->taken.end() ? 0 : it->second.taken;
++            *size = heaps->sizes[piece->pool];
++        }
++        return S_OK;
++    });
++    piece->Release();
++}
++
++// The heaps of the pools for textures that are no targets that hold no more than
++// `most` thousandths of their size, those that hold least first, at most `cap` of them into
++// `sparse` (as numbers, as `larp_d3d12ma_where` gives them); `count` is how many. `free` is the free
++// bytes of the other heaps of those pools: what moving the textures out of the sparse ones can take.
++// Where the list could not be grown (memory there was not), no heap is found and nothing is free:
++// nothing is moved this time, and the next look tries again. (LarpCity PR #5691.)
++extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, UINT64 cap, UINT64* count, UINT64* free) {
++    *count = 0;
++    *free = 0;
++    guarded([&]() -> HRESULT {
++        std::vector<std::pair<UINT64, ID3D12Heap*>> found;
++        UINT64 elsewhere = 0;
++        {
++            std::lock_guard<std::mutex> g(heaps->lock);
++            for (const auto& [heap, held] : heaps->taken) {
++                // A target's heap is in the map too; its pieces are never moved.
++                if (held.pool == 1) continue;
++                const UINT64 taken = held.taken;
++                const UINT64 size = heaps->sizes[held.pool];
++                if (taken * 1000 <= size * most) {
++                    growth();
++                    found.emplace_back(taken, heap);
++                } else {
++                    elsewhere += size - (std::min)(taken, size);
++                }
++            }
++        }
++        std::sort(found.begin(), found.end());
++        // Written only once the list is whole: a failure above leaves the empty answer.
++        for (const auto& [taken, heap] : found) {
++            if (*count == cap) break;
++            sparse[(*count)++] = reinterpret_cast<UINT64>(heap);
++        }
++        *free = elsewhere;
++        return S_OK;
++    });
++}
++
++// A texture like `old` (its description and pool) in `state`, placed in the free space of a heap
++// there is that holds more than `old`'s heap holds: no heap is made for it. `old` is left as it is;
++// the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there is no such
++// place, or `old` was not placed in a pool's heap. (LarpCity PR #5691.)
++static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, D3D12_RESOURCE_STATES state,
++                       ID3D12Resource** texture, UINT64* bytes) {
++    Piece* from = piece_of(old);
++    if (!from) return E_FAIL;
++    const int pool = from->pool;
++    ID3D12Heap* const old_heap = from->heap;
++    from->Release();
++    if (pool < 0 || pool == 1) return E_FAIL;
++#if defined(_MSC_VER) || !defined(_WIN32)
++    const D3D12_RESOURCE_DESC desc = old->GetDesc();
++#else
++    D3D12_RESOURCE_DESC desc;
++    old->GetDesc(&desc);
++#endif
++    const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(heaps, device, &desc);
++    if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return E_FAIL;
++    D3D12MA::ALLOCATION_DESC in = {};
++    in.CustomPool = heaps->pools[pool];
++    in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
++    D3D12MA::Allocation* allocation = nullptr;
++    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
++    if (FAILED(hr)) return hr;
++    // Only into a heap that holds more than the one it leaves, or the move frees nothing.
++    bool denser = false;
++    try {
++        if (allocation->GetHeap() != old_heap) {
++            std::lock_guard<std::mutex> g(heaps->lock);
++            auto at = heaps->taken.find(allocation->GetHeap());
++            auto was = heaps->taken.find(old_heap);
++            const UINT64 there = at == heaps->taken.end() ? 0 : at->second.taken;
++            const UINT64 here = was == heaps->taken.end() ? 0 : was->second.taken;
++            denser = there >= here;
++        }
++    } catch (...) {
++        // Nothing holds the allocation yet.
++        allocation->Release();
++        throw;
++    }
++    if (!denser) {
++        allocation->Release();
++        return E_FAIL;
++    }
++    *bytes = allocation->GetSize();
++    Piece* piece = piece_for(heaps, allocation, pool);
++    if (!piece) {
++        *bytes = 0;
++        return E_OUTOFMEMORY;
++    }
++    return made_at(heaps, device, piece, &desc, state, texture);
++}
++
++extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
++                                         D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* bytes) {
++    *texture = nullptr;
++    *bytes = 0;
++    HRESULT hr = guarded([&] { return relocate(heaps, device, old, state, texture, bytes); });
++    if (FAILED(hr)) *bytes = 0;
++    return hr;
++}
++
+ // The pools' heaps: their count and bytes (a pass over them, for a line said now and then). What
+ // `larp_d3d12ma_bytes` counts beyond these bytes is in heaps of one texture.
+ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) {
+@@ -295,28 +592,3 @@ extern "C" void larp_d3d12ma_destroy(Heaps* heaps) {
+     delete heaps;
+ }
+ 
+-extern "C" UINT64 larp_d3d12ma_texture_heap(ID3D12Resource* texture, UINT64* bytes) {
+-    *bytes = 0;
+-    IUnknown* data = nullptr;
+-    UINT size = sizeof(data);
+-    if (!texture || FAILED(texture->GetPrivateData(PIECE, &size, &data)) || !data) return 0;
+-    UINT64 at = 0;
+-    Piece* piece = nullptr;
+-    if (SUCCEEDED(data->QueryInterface(PIECE_SELF, reinterpret_cast<void**>(&piece)))) {
+-        at = reinterpret_cast<UINT64>(piece->heap());
+-        *bytes = piece->bytes();
+-        piece->Release();
+-    }
+-    data->Release();
+-    return at;
+-}
+-
+-extern "C" UINT64 larp_d3d12ma_heap_used(UINT64 heap) {
+-    std::lock_guard<std::mutex> lock(g_used_mutex);
+-    auto it = g_used.find(reinterpret_cast<ID3D12Heap*>(heap));
+-    return it == g_used.end() ? 0 : it->second;
+-}
+-
+-extern "C" void larp_d3d12ma_set_tracking(int enabled) {
+-    g_track.store(enabled != 0, std::memory_order_relaxed);
+-}
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 82f67bd..1dc7637 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -94,7 +94,13 @@ mod scope;
+ pub(crate) mod legacy;
+ pub(crate) use scope::{ACCESS_COMMON, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_NONE};
+ use scope::{ACCESS_NO_ACCESS, texture_scope};
++const SYNC_DRAW: u32 = 0x2;
++const SYNC_INDEX_INPUT: u32 = 0x4;
++const SYNC_VERTEX_SHADING: u32 = 0x8;
++const SYNC_PIXEL_SHADING: u32 = 0x10;
+ const SYNC_DEPTH_STENCIL: u32 = 0x20;
++const SYNC_RENDER_TARGET: u32 = 0x40;
++const SYNC_SPLIT: u32 = 0x8000_0000;
+ pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
+ pub(crate) const SYNC_COPY: u32 = 0x200;
+ pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
+@@ -830,9 +836,163 @@ fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>)
+     (emit_global, copy)
+ }
+ 
+-/// Deduplicates exact duplicate `Global` barriers in place and collapses the
++/// Whether an entry is one half of a split barrier (`SYNC_SPLIT` in either
++/// sync slot). Split halves must keep identical access pairs and stay
++/// paired (Microsoft's D3D12 Enhanced Barriers spec, "Split Barriers"), so
++/// they are never merged, never used to cover another entry, and never
++/// dropped by subsumption.
++fn has_split(g: Global) -> bool {
++    g.sync.iter().any(|&s| s & SYNC_SPLIT != 0)
++}
++
++/// Expands the aggregate sync scopes to the scopes they supersede
++/// (Microsoft's D3D12 Enhanced Barriers spec, "Aggregate Synchronization
++/// Scopes"): `DRAW` supersedes `INDEX_INPUT`, `VERTEX_SHADING`,
++/// `PIXEL_SHADING`, `DEPTH_STENCIL` and `RENDER_TARGET`;
++/// `ALL_SHADING` supersedes `VERTEX_SHADING`, `PIXEL_SHADING` and
++/// `COMPUTE_SHADING`. Every other bit (including `SPLIT`) is kept as-is,
++/// so an aggregate made only of its constituents does not claim the
++/// aggregate bit itself: coverage stays conservative.
++///
++/// Adapted from OceanDrive `58d4718b8b` (the same-sync merge and
++/// subsumption pass in `victory-gpu`'s `barriers.rs`).
++fn expand_sync(s: u32) -> u32 {
++    let mut bits = s;
++    if s & SYNC_DRAW != 0 {
++        bits |= SYNC_INDEX_INPUT | SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET;
++    }
++    if s & SYNC_ALL_SHADING != 0 {
++        bits |= SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING | SYNC_COMPUTE_SHADING;
++    }
++    bits
++}
++
++/// Whether sync scope `a` covers every stage of sync scope `b`, with
++/// aggregate scopes expanded on both sides ([`expand_sync`]). `ALL`
++/// covers everything.
++fn sync_covers(a: u32, b: u32) -> bool {
++    a & SYNC_ALL != 0 || expand_sync(a) & expand_sync(b) == expand_sync(b)
++}
++
++/// Whether access mask `a` covers access mask `b` on one side of a
++/// barrier. `ACCESS_COMMON` is a wildcard: as `AccessBefore` it implies
++/// the set of all write accesses, and as `AccessAfter` the data must be
++/// available for any layout-compatible access (Microsoft's spec), so it
++/// covers any specific access -- but never `NO_ACCESS`, which means no
++/// access at all and is covered only by itself. Otherwise coverage is
++/// bitwise: every bit of `b` set in `a`.
++fn access_covers(a: u32, b: u32) -> bool {
++    a == b
++        || (a == ACCESS_COMMON && b != ACCESS_NO_ACCESS)
++        || (a != ACCESS_NO_ACCESS && b != ACCESS_NO_ACCESS && a & b == b)
++}
++
++/// The union of two access masks for a merged barrier, or `None` when
++/// either is `NO_ACCESS`: a `NO_ACCESS` side flushes and invalidates
++/// nothing, so unioning it with a real access would invent work the
++/// entry never asked for. `COMMON` absorbs any specific access.
++fn merge_access(a: u32, b: u32) -> Option<u32> {
++    if a == ACCESS_NO_ACCESS || b == ACCESS_NO_ACCESS {
++        return None;
++    }
++    Some(if a == ACCESS_COMMON || b == ACCESS_COMMON { ACCESS_COMMON } else { a | b })
++}
++
++/// The `LARP_BARRIER_MERGE=0` kill-switch setting for a raw env value:
++/// only `0` (after trimming) disables the merge, anything else --
++/// including an unset variable -- leaves it on, so an A/B run differs
++/// only by that one variable.
++fn barrier_merge_setting(value: Option<&str>) -> bool {
++    !matches!(value.map(str::trim), Some("0"))
++}
++
++/// Whether the same-sync merge and subsumption in [`dedup_globals`] run
++/// (default on; `LARP_BARRIER_MERGE=0` turns them off for A/B runs,
++/// leaving only the exact-duplicate removal and `FULL` collapse).
++fn barrier_merge_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| barrier_merge_setting(std::env::var("LARP_BARRIER_MERGE").ok().as_deref()))
++}
++
++/// Deduplicates, same-sync merges, and subsumption-prunes `Global` barriers
++/// in place within a single call (see [`dedup_globals_with`]), collapses the
+ /// slice to `[FULL]` when `FULL` is already present.
+ fn dedup_globals(kept: &mut Vec<Global>) {
++    dedup_globals_with(kept, barrier_merge_enabled());
++}
++
++/// [`dedup_globals`] with the merge and subsumption pass switched by
++/// `merge_enabled` (the `LARP_BARRIER_MERGE` kill-switch). When it is
++/// on, entries with identical sync masks first merge by unioning both
++/// access slots -- only where neither side is `NO_ACCESS` and the
++/// combined pair is still one D3D12 takes in a global barrier
++/// ([`Global::global_takes`]) -- and an entry then drops when another
++/// entry in the same call covers it on both sync and both access slots
++/// ([`sync_covers`], [`access_covers`]). Split entries take no part in
++/// either step. When it is off, only the exact-duplicate removal and
++/// `FULL` collapse below run.
++fn dedup_globals_with(kept: &mut Vec<Global>, merge_enabled: bool) {
++    if merge_enabled && kept.len() > 1 {
++        if kept.contains(&FULL) {
++            // `FULL` covers every non-split entry; split halves keep
++            // their pairing beside it.
++            let splits: Vec<Global> = kept.iter().copied().filter(|&g| has_split(g)).collect();
++            kept.clear();
++            kept.push(FULL);
++            kept.extend(splits);
++            return;
++        }
++        // 1. Merge entries with identical sync masks when neither uses
++        //    `NO_ACCESS` and the combined access pair still satisfies
++        //    `Global::global_takes()`.
++        let mut merged: Vec<Global> = Vec::with_capacity(kept.len());
++        for &g in kept.iter() {
++            if has_split(g) {
++                merged.push(g);
++                continue;
++            }
++            let mut combined = false;
++            for prev in &mut merged {
++                if has_split(*prev) {
++                    continue;
++                }
++                if prev.sync == g.sync
++                    && let (Some(a0), Some(a1)) =
++                        (merge_access(prev.access[0], g.access[0]), merge_access(prev.access[1], g.access[1]))
++                {
++                    let candidate = Global { sync: prev.sync, access: [a0, a1] };
++                    if candidate.global_takes() {
++                        *prev = candidate;
++                        combined = true;
++                        break;
++                    }
++                }
++            }
++            if !combined {
++                merged.push(g);
++            }
++        }
++        // 2. Drop entries covered on both sync and both access slots by
++        //    another entry in the same call (exact duplicates keep the
++        //    first). Split entries are neither dropped nor coverers.
++        kept.clear();
++        for (i, &g) in merged.iter().enumerate() {
++            let covered = !has_split(g)
++                && merged.iter().enumerate().any(|(j, &other)| {
++                    i != j
++                        && !(g == other && i < j)
++                        && !has_split(other)
++                        && sync_covers(other.sync[0], g.sync[0])
++                        && sync_covers(other.sync[1], g.sync[1])
++                        && access_covers(other.access[0], g.access[0])
++                        && access_covers(other.access[1], g.access[1])
++                });
++            if !covered {
++                kept.push(g);
++            }
++        }
++        return;
++    }
+     if kept.len() <= 1 {
+         return;
+     }
+@@ -2048,6 +2208,157 @@ mod tests {
+         assert!(Batch::new(&[FULL], &[]).full());
+     }
+ 
++    #[test]
++    fn expand_sync_covers_draw_and_all_shading_aggregates() {
++        // Spec aggregates: DRAW = INDEX_INPUT|VERTEX|PIXEL|DEPTH_STENCIL|RENDER_TARGET,
++        // ALL_SHADING = VERTEX|PIXEL|COMPUTE (constituent bits checked individually).
++        let draw = expand_sync(SYNC_DRAW);
++        for bit in [SYNC_INDEX_INPUT, SYNC_VERTEX_SHADING, SYNC_PIXEL_SHADING, SYNC_DEPTH_STENCIL, SYNC_RENDER_TARGET] {
++            assert_ne!(draw & bit, 0, "DRAW must supersede {bit:#x}");
++        }
++        assert_eq!(draw & SYNC_COMPUTE_SHADING, 0, "DRAW must not claim compute shading");
++        let shading = expand_sync(SYNC_ALL_SHADING);
++        for bit in [SYNC_VERTEX_SHADING, SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING] {
++            assert_ne!(shading & bit, 0, "ALL_SHADING must supersede {bit:#x}");
++        }
++        assert_eq!(shading & SYNC_DEPTH_STENCIL, 0, "ALL_SHADING must not claim depth-stencil");
++        // Non-aggregates pass through, and SPLIT is preserved.
++        assert_eq!(expand_sync(SYNC_COPY), SYNC_COPY);
++        assert_ne!(expand_sync(SYNC_SPLIT | SYNC_COMPUTE_SHADING) & SYNC_SPLIT, 0);
++    }
++
++    #[test]
++    fn sync_and_access_covers_are_conservative() {
++        assert!(sync_covers(SYNC_ALL, SYNC_COPY));
++        assert!(sync_covers(SYNC_DRAW, SYNC_VERTEX_SHADING));
++        assert!(sync_covers(SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING));
++        assert!(sync_covers(SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING));
++        assert!(!sync_covers(SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING));
++        assert!(!sync_covers(SYNC_VERTEX_SHADING | SYNC_PIXEL_SHADING, SYNC_ALL_SHADING));
++        // COMMON is a wildcard for specific accesses, never for NO_ACCESS.
++        assert!(access_covers(ACCESS_COMMON, ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE));
++        assert!(access_covers(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE));
++        assert!(!access_covers(ACCESS_COMMON, ACCESS_NO_ACCESS));
++        assert!(!access_covers(ACCESS_UNORDERED_ACCESS, ACCESS_NO_ACCESS));
++        assert!(access_covers(ACCESS_NO_ACCESS, ACCESS_NO_ACCESS));
++        assert!(!access_covers(ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS));
++        // NO_ACCESS never merges; COMMON absorbs a specific access.
++        assert_eq!(merge_access(ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE), None);
++        assert_eq!(merge_access(ACCESS_SHADER_RESOURCE, ACCESS_NO_ACCESS), None);
++        assert_eq!(merge_access(ACCESS_COMMON, ACCESS_SHADER_RESOURCE), Some(ACCESS_COMMON));
++        assert_eq!(
++            merge_access(ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE),
++            Some(ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE)
++        );
++    }
++
++    #[test]
++    fn dedup_globals_merges_same_sync_and_prunes_subsumed_safely() {
++        // Ported from OceanDrive 58d4718b8b.
++        let g1 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
++        let g2 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE] };
++        let g3 = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
++        let no_acc = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE] };
++        let incompatible = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE] };
++
++        // Same-sync compatible accesses merge into one barrier.
++        let mut mergeable = vec![g1, g2];
++        dedup_globals_with(&mut mergeable, true);
++        assert_eq!(
++            mergeable,
++            vec![Global {
++                sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
++                access: [ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE],
++            }]
++        );
++
++        // `ACCESS_NO_ACCESS` and layout-incompatible pairs are preserved separately:
++        // the merged candidate would fail `global_takes()`, and nothing covers either.
++        let mut preserve = vec![g1, no_acc, incompatible];
++        dedup_globals_with(&mut preserve, true);
++        assert_eq!(preserve, vec![g1, no_acc, incompatible]);
++
++        // Broader aggregate sync + same access subsumes the narrower entry.
++        let mut subsumed = vec![g1, g3];
++        dedup_globals_with(&mut subsumed, true);
++        assert_eq!(subsumed, vec![g3]);
++    }
++
++    #[test]
++    fn dedup_globals_subsumes_via_aggregates_and_common() {
++        // DRAW covers a vertex/pixel entry on both slots (different syncs: no merge).
++        let narrow = Global { sync: [SYNC_VERTEX_SHADING, SYNC_PIXEL_SHADING], access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE] };
++        let draw = Global { sync: [SYNC_DRAW, SYNC_DRAW], access: [ACCESS_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE] };
++        let mut via_draw = vec![narrow, draw];
++        dedup_globals_with(&mut via_draw, true);
++        assert_eq!(via_draw, vec![draw]);
++
++        // ACCESS_COMMON on the covering entry subsumes a specific access.
++        let specific = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
++        let common = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [ACCESS_COMMON, ACCESS_COMMON] };
++        let mut via_common = vec![specific, common];
++        dedup_globals_with(&mut via_common, true);
++        assert_eq!(via_common, vec![common]);
++
++        // Coverage must hold on BOTH sync and BOTH access slots: a broader
++        // SyncBefore alone does not drop the narrower entry.
++        let half = Global { sync: [SYNC_ALL_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] };
++        let mut not_covered = vec![specific, half];
++        dedup_globals_with(&mut not_covered, true);
++        assert_eq!(not_covered, vec![specific, half]);
++    }
++
++    #[test]
++    fn dedup_globals_preserves_no_access_and_split_entries() {
++        // A COMMON-access entry must not subsume a NO_ACCESS entry.
++        let no_acc = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_NO_ACCESS, ACCESS_SHADER_RESOURCE] };
++        let common = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE] };
++        let mut keep_no_access = vec![no_acc, common];
++        dedup_globals_with(&mut keep_no_access, true);
++        assert_eq!(keep_no_access, vec![no_acc, common]);
++
++        // Split halves are never merged (identical sync, unionable accesses)
++        // and never dropped, even beside a broader non-split entry; a split
++        // entry is also never a coverer for a narrower non-split entry.
++        let split_a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
++        let split_b = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_SPLIT], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE] };
++        let broad = Global { sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
++        let narrow = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
++        let mut splits = vec![split_a, split_b];
++        dedup_globals_with(&mut splits, true);
++        assert_eq!(splits, vec![split_a, split_b]);
++        let mut split_beside_broad = vec![split_a, broad];
++        dedup_globals_with(&mut split_beside_broad, true);
++        assert_eq!(split_beside_broad, vec![split_a, broad]);
++        let mut split_not_coverer = vec![narrow, split_a];
++        dedup_globals_with(&mut split_not_coverer, true);
++        assert_eq!(split_not_coverer, vec![narrow, split_a]);
++        // FULL collapses non-split entries but keeps split halves.
++        let mut full_with_split = vec![narrow, FULL, split_a];
++        dedup_globals_with(&mut full_with_split, true);
++        assert_eq!(full_with_split, vec![FULL, split_a]);
++    }
++
++    #[test]
++    fn barrier_merge_kill_switch_disables_merge_and_subsumption() {
++        assert!(barrier_merge_setting(None));
++        assert!(barrier_merge_setting(Some("1")));
++        assert!(barrier_merge_setting(Some("")));
++        assert!(!barrier_merge_setting(Some("0")));
++        assert!(!barrier_merge_setting(Some(" 0 ")));
++
++        let g1 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
++        let g2 = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE] };
++        // Off: the mergeable pair survives untouched (exact dedup only).
++        let mut off = vec![g1, g2, g1];
++        dedup_globals_with(&mut off, false);
++        assert_eq!(off, vec![g1, g2]);
++        // Off: FULL still collapses, as before the merge pass existed.
++        let mut off_full = vec![g1, FULL, g2];
++        dedup_globals_with(&mut off_full, false);
++        assert_eq!(off_full, vec![FULL]);
++    }
++
+     #[test]
+     fn dedup_globals_removes_duplicates_and_collapses_under_full() {
+         let a = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+diff --git a/crates/larp-gpu/src/bufobj.rs b/crates/larp-gpu/src/bufobj.rs
+index 00cdb13..bbe1927 100644
+--- a/crates/larp-gpu/src/bufobj.rs
++++ b/crates/larp-gpu/src/bufobj.rs
+@@ -65,6 +65,20 @@ pub(crate) mod seen;
+ #[cfg(feature = "diagnostics")]
+ pub(crate) mod rings;
+ 
++/// `LARP_OBJECT_DIRECT=1` (opt-in, default off; LarpCity #5707): an
++/// object's copy in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`),
++/// written in place at a write lock's close where safe
++/// (`crate::shadow::objdirect`). Read once.
++pub(crate) fn direct_wanted() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("LARP_OBJECT_DIRECT").is_ok_and(|v| {
++            let v = v.trim();
++            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
++        })
++    })
++}
++
+ /// The heap an object of the class lies in.
+ #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+ #[repr(u8)]

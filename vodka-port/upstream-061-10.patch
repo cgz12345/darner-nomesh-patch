@@ -1,0 +1,1693 @@
+diff --git a/crates/larp-gpu/src/texheap.rs b/crates/larp-gpu/src/texheap.rs
+index fdc7b2f..9eaa5f8 100644
+--- a/crates/larp-gpu/src/texheap.rs
++++ b/crates/larp-gpu/src/texheap.rs
+@@ -43,10 +43,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
+ use windows::core::{HRESULT, Interface};
+ 
+ unsafe extern "C" {
+-    fn larp_d3d12ma_set_tracking(enabled: i32);
+-    fn larp_d3d12ma_texture_heap(texture: *mut c_void, bytes: *mut u64) -> u64;
+-    fn larp_d3d12ma_heap_used(heap: u64) -> u64;
+-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
++    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, flags: u32, heaps: *mut *mut c_void) -> HRESULT;
+     fn larp_d3d12ma_texture(
+         heaps: *mut c_void,
+         device: *mut c_void,
+@@ -59,24 +56,71 @@ unsafe extern "C" {
+         saved: *mut u64,
+     ) -> HRESULT;
+     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
+-    fn larp_d3d12ma_trim_empty(heaps: *mut c_void) -> u64;
+-    #[cfg(test)]
+-    fn larp_d3d12ma_destroy(heaps: *mut c_void);
+     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
++    // LarpCity PR #5691: heap compaction.
++    fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
++    fn larp_d3d12ma_sparse(heaps: *mut c_void, most: u64, sparse: *mut u64, cap: u64, count: *mut u64, free: *mut u64);
++    fn larp_d3d12ma_relocate(
++        heaps: *mut c_void,
++        device: *mut c_void,
++        old: *mut c_void,
++        state: i32,
++        texture: *mut *mut c_void,
++        bytes: *mut u64,
++    ) -> HRESULT;
++    #[cfg(test)]
++    fn larp_d3d12ma_info_key_equal(a: *const D3D12_RESOURCE_DESC, b: *const D3D12_RESOURCE_DESC) -> i32;
++}
++
++/// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
++const INFO_CACHE: u32 = 1;
++const NARROW_SEARCH: u32 = 2;
++
++/// Whether the device's answers for a description are kept, and a
++/// texture's bytes taken from its placing.
++fn info_cache() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    crate::perf_flags::env_bool(&ON, "LARP_TEXTURE_ALLOC_INFO_CACHE", "placed textures' allocation info asked once")
+ }
+ 
+-/// Top-tier block sizes. Keep the branch's compact mode below a 10 GiB local budget.
++/// Whether the allocator's search of a heap looks only where a texture could fit.
++fn narrow_search() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    crate::perf_flags::env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
++}
++
++fn allocator_flags() -> u32 {
++    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
++}
++
++// Larger blocks amortize driver heap creation across bursts of streaming.
++// The two busiest non-target pools each use half of this size. Keep small
++// blocks for constrained cards and respect the launcher's VRAM limit.
+ const BLOCK: u64 = 64 << 20;
+ const BLOCK_COMPACT: u64 = 32 << 20;
++const BLOCK_STREAMING: u64 = 128 << 20;
+ 
+-fn select_block_size(override_mb: Option<&str>, tight_budget: bool) -> u64 {
++fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
+     if let Some(raw) = override_mb
+         && let Ok(mb) = raw.trim().parse::<u64>()
+         && (8..=256).contains(&mb)
+     {
+         return mb << 20;
+     }
+-    if tight_budget { BLOCK_COMPACT } else { BLOCK }
++    match figures {
++        Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
++            BLOCK_STREAMING
++        }
++        Some(_) => BLOCK_COMPACT,
++        None => BLOCK,
++    }
++}
++
++/// The heap size of the pools now: the allocator's base block
++/// (`Allocator::block`), or the default before the first texture.
++/// (`crate::mips` `compact` sizes the stranded space by it.)
++pub(crate) fn block() -> u64 {
++    ALLOCATOR.get().and_then(|a| a.as_ref()).map_or(BLOCK, |a| a.block)
+ }
+ 
+ /// The allocator and its pools (the shim's `Heaps`), kept for the run.
+@@ -99,7 +143,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+     // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
+     // through `cardmem::look() -> texheap::bytes()`.
+     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
+-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::tight_budget());
++    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+     ALLOCATOR
+         .get_or_init(|| {
+             // SAFETY: plain queries and object creation; the allocator
+@@ -109,8 +153,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
+                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
+                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
+                     let mut allocator = std::ptr::null_mut();
+-                    larp_d3d12ma_set_tracking(i32::from(kept_by_heap()));
+-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
++                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
+                     Ok(Allocator { raw: allocator, block })
+                 })()
+             };
+@@ -141,7 +184,7 @@ pub(crate) fn texture(
+     host: &crate::host::Host,
+     desc: *const D3D12_RESOURCE_DESC,
+     state: D3D12_RESOURCE_STATES,
+-) -> Option<ID3D12Resource> {
++) -> Option<(ID3D12Resource, u64)> {
+     let allocator = allocator(host)?;
+     let mut texture = std::ptr::null_mut();
+     let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+@@ -184,7 +227,7 @@ pub(crate) fn texture(
+     }
+     crate::made::at("texture placed in a heap", bytes);
+     // SAFETY: a reference the call gave us.
+-    Some(unsafe { ID3D12Resource::from_raw(texture) })
++    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+ }
+ 
+ /// The bytes of the heaps on the card and, of them, those in pieces taken
+@@ -201,18 +244,89 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
+     Some([heaps, taken])
+ }
+ 
+-pub(crate) fn trim_empty() {
+-    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
+-    let bytes = unsafe { larp_d3d12ma_trim_empty(allocator.raw) };
+-    if bytes != 0 {
+-        tracing::info!(released_mb = bytes >> 20, "texture allocator: reclaimed empty card-memory blocks");
++/// The heap `texture` was placed in, as a number (never 0); `None` for a
++/// texture with a heap of its own, or one not placed here.
++/// (LarpCity PR #5691: heap compaction.)
++pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
++    let allocator = ALLOCATOR.get()?.as_ref()?;
++    let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
++    // SAFETY: the allocator is live for the run, the texture is the caller's
++    // live reference; the out pointers are ours.
++    unsafe { larp_d3d12ma_where(allocator.raw, texture.as_raw(), &mut heap, &mut taken, &mut size) };
++    (heap != 0).then_some(heap)
++}
++
++/// The heaps of the pools for textures that are no targets that hold at
++/// most `most_milli` thousandths of their size, those that hold least first
++/// (at most `cap`), and the free bytes of the other heaps of those pools.
++/// (LarpCity PR #5691: heap compaction.)
++pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
++    let allocator = ALLOCATOR.get()?.as_ref()?;
++    let mut heaps = vec![0u64; cap];
++    let (mut count, mut free) = (0u64, 0u64);
++    // SAFETY: the allocator is live for the run; `heaps` has room for `cap`
++    // numbers; the out pointers are ours.
++    unsafe { larp_d3d12ma_sparse(allocator.raw, most_milli, heaps.as_mut_ptr(), cap as u64, &mut count, &mut free) };
++    heaps.truncate(count as usize);
++    Some((heaps, free))
++}
++
++/// A texture like `old` (its description, in the copy-destination state),
++/// placed in the free space of a heap that holds more than `old`'s heap: no
++/// heap is made for it. `None` where there is no such room, or `old` was not
++/// placed in a pool's heap. `old` is left as it is: the caller copies it into
++/// the new texture and lets it go, and its heap empties with the last.
++/// (LarpCity PR #5691: heap compaction.)
++pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
++    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
++    let allocator = ALLOCATOR.get()?.as_ref()?;
++    let mut texture = std::ptr::null_mut();
++    let mut bytes = 0u64;
++    // SAFETY: the allocator, the device and `old` are live; the out pointers
++    // are ours.
++    let made = unsafe {
++        larp_d3d12ma_relocate(
++            allocator.raw,
++            host.device.as_raw(),
++            old.as_raw(),
++            D3D12_RESOURCE_STATE_COPY_DEST.0,
++            &mut texture,
++            &mut bytes,
++        )
++    };
++    if made.is_err() || texture.is_null() {
++        return None;
+     }
++    crate::made::at("texture moved to a fuller heap", bytes);
++    // SAFETY: a reference the call gave us.
++    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
++}
++
++/// Whether the pools' heaps hold enough free space for their textures to be
++/// moved together ([`sparse`], `crate::mips` `compact`): `heaps` bytes of
++/// heaps, `taken` of them in pieces. Past [`COMPACT_SLACK_BLOCKS`] heaps'
++/// worth and a quarter of the heaps, the free space is stranded in heaps
++/// that hold a few textures each. With the card past its target
++/// (`card_over`), the quarter is not waited for: the streaming pressure
++/// thins textures then.
++/// (LarpCity PR #5691: heap compaction.)
++pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
++    let free = heaps.saturating_sub(taken);
++    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+ }
+ 
++/// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
++const COMPACT_SLACK_BLOCKS: u64 = 3;
++
+ /// The pools' heaps, their count and bytes, and the bytes of all the
+ /// allocator's heaps (the rest are heaps of one texture); `None` before
+ /// the first texture. A pass over the heaps: for a line, not a frame.
+ pub(crate) fn blocks() -> Option<[u64; 3]> {
++    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
++}
++
++/// Same pass, including allocated bytes for compaction.
++pub(crate) fn block_usage() -> Option<[u64; 4]> {
+     let allocator = ALLOCATOR.get()?.as_ref()?;
+     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
+     // SAFETY: the allocator is live for the run; the out pointers are ours.
+@@ -220,81 +334,194 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
+         larp_d3d12ma_blocks(allocator.raw, &mut count, &mut pooled);
+         larp_d3d12ma_bytes(allocator.raw, &mut all, &mut taken);
+     }
+-    Some([count, pooled, all])
++    Some([count, pooled, all, taken])
+ }
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{BLOCK, BLOCK_COMPACT, select_block_size};
++    use super::*;
+ 
++    /// The cache's key holds every field of a description: two that differ
++    /// in any one are two keys.
++    #[cfg(windows)]
+     #[test]
+-    fn heap_block_override_is_bounded() {
+-        assert_eq!(select_block_size(None, true), BLOCK_COMPACT);
+-        assert_eq!(select_block_size(None, false), BLOCK);
+-        assert_eq!(select_block_size(Some(" 8 "), false), 8 << 20);
+-        assert_eq!(select_block_size(Some("256"), true), 256 << 20);
+-        assert_eq!(select_block_size(Some("7"), true), BLOCK_COMPACT);
+-        assert_eq!(select_block_size(Some("257"), false), BLOCK);
++    fn every_field_of_a_description_is_in_its_key() {
++        use windows::Win32::Graphics::Direct3D12::*;
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
++        let base = D3D12_RESOURCE_DESC {
++            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++            Alignment: 0,
++            Width: 512,
++            Height: 256,
++            DepthOrArraySize: 1,
++            MipLevels: 10,
++            Format: DXGI_FORMAT_BC7_UNORM,
++            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
++            Flags: D3D12_RESOURCE_FLAG_NONE,
++        };
++        let equal = |a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC| {
++            // SAFETY: two whole descriptions.
++            unsafe { larp_d3d12ma_info_key_equal(a, b) == 1 }
++        };
++        assert!(equal(&base, &base.clone()));
++        let changes: [fn(&mut D3D12_RESOURCE_DESC); 11] = [
++            |d| d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D,
++            |d| d.Alignment = 4096,
++            |d| d.Width = 1024,
++            |d| d.Height = 512,
++            |d| d.DepthOrArraySize = 6,
++            |d| d.MipLevels = 9,
++            |d| d.Format = DXGI_FORMAT_R8G8B8A8_UNORM,
++            |d| d.SampleDesc.Count = 4,
++            |d| d.SampleDesc.Quality = 1,
++            |d| d.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE,
++            |d| d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++        ];
++        for (i, change) in changes.iter().enumerate() {
++            let mut other = base;
++            change(&mut other);
++            assert!(!equal(&base, &other), "field {i}");
++        }
++    }
++
++    // LarpCity PR #5691: heap compaction.
++    #[test]
++    fn compaction_waits_for_stranded_space() {
++        const B: u64 = 32 << 20;
++        // Full heaps, or one heap's worth free: nothing to gain.
++        assert!(!super::compaction_wanted(20 * B, 20 * B, B, false));
++        assert!(!super::compaction_wanted(20 * B, 19 * B, B, false));
++        // A drive on a 6 GB card: 37 heaps holding 16 heaps' worth.
++        assert!(super::compaction_wanted(37 * B, 16 * B, B, false));
++        // Three heaps free of forty: under a quarter.
++        assert!(!super::compaction_wanted(40 * B, 37 * B, B, false));
++        // No heaps, or an allocator not made.
++        assert!(!super::compaction_wanted(0, 0, B, false));
++        assert!(!super::compaction_wanted(10 * B, 0, 0, false));
+     }
+-}
+ 
++    // LarpCity PR #5691: heap compaction.
++    #[test]
++    fn past_the_cards_target_the_slack_alone_decides() {
++        const B: u64 = 32 << 20;
++        // 31 heaps with 182 MB free: under a quarter, taken only when the card is over.
++        let (heaps, taken) = (31 * B, 31 * B - (182 << 20));
++        assert!(!super::compaction_wanted(heaps, taken, B, false));
++        assert!(super::compaction_wanted(heaps, taken, B, true));
++        // The allocator's own slack is never moved for.
++        assert!(!super::compaction_wanted(40 * B, 38 * B, B, true));
++        assert!(!super::compaction_wanted(10 * B, 0, 0, true));
++    }
+ 
+-pub(crate) fn kept_by_heap() -> bool {
+-    static ON: OnceLock<bool> = OnceLock::new();
+-    *ON.get_or_init(|| std::env::var_os("LARP_KEPT_BY_HEAP").is_some_and(|v| v == "1"))
+-}
++    unsafe extern "C" {
++        fn larp_d3d12ma_fail_growths(count: i32);
++    }
+ 
+-pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<(u64, u64)> {
+-    let mut bytes = 0;
+-    let heap = unsafe { larp_d3d12ma_texture_heap(texture.as_raw(), &mut bytes) };
+-    (heap != 0 && bytes != 0).then_some((heap, bytes))
+-}
++    /// The shim's counts of its heaps grow a map and a list, which throw where
++    /// memory is short: the shim answers a failure and gives the allocator's
++    /// piece back, and nothing is thrown across to Rust (which would end the
++    /// process). On WARP, which every Windows has.
++    /// (LarpCity PR #5691.)
++    #[test]
++    fn texture_heap_tracking_warp() {
++        use windows::Win32::Foundation::E_OUTOFMEMORY;
++        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
++        use windows::Win32::Graphics::Direct3D12::*;
++        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
++        use windows::Win32::Graphics::Dxgi::CreateDXGIFactory1;
++        // SAFETY: plain DXGI and D3D12 calls; the shim's on a device and
++        // allocator made here, with pointers to live locals.
++        unsafe {
++            let Ok(adapter) = CreateDXGIFactory1::<IDXGIFactory4>().and_then(|f| f.EnumWarpAdapter::<IDXGIAdapter>()) else {
++                eprintln!("no WARP adapter: skipped");
++                return;
++            };
++            let mut device: Option<ID3D12Device> = None;
++            if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).is_err() {
++                eprintln!("no WARP device: skipped");
++                return;
++            }
++            let device = device.expect("device");
++            let mut heaps = std::ptr::null_mut();
++            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
++            let desc = D3D12_RESOURCE_DESC {
++                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
++                Width: 64,
++                Height: 64,
++                DepthOrArraySize: 1,
++                MipLevels: 1,
++                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
++                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                ..Default::default()
++            };
++            let place = |texture: &mut *mut c_void| {
++                let (mut bytes, mut how, mut saved) = (0, 0, 0);
++                larp_d3d12ma_texture(heaps, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, texture, &mut bytes, &mut how, &mut saved)
++            };
++            let taken = || {
++                let (mut all, mut taken) = (0, 0);
++                larp_d3d12ma_bytes(heaps, &mut all, &mut taken);
++                taken
++            };
++
++            // Both tries (on 4 KiB, then at the default alignment) fail to count their piece.
++            larp_d3d12ma_fail_growths(2);
++            let mut texture = std::ptr::null_mut();
++            assert_eq!(place(&mut texture), E_OUTOFMEMORY);
++            assert!(texture.is_null());
++            assert_eq!(taken(), 0, "the allocator's piece is given back");
+ 
+-pub(crate) fn heap_used(heap: u64) -> u64 {
+-    unsafe { larp_d3d12ma_heap_used(heap) }
++            // And the shim works on: no lock is left taken, nothing is counted twice.
++            larp_d3d12ma_fail_growths(0);
++            place(&mut texture).ok().expect("placed once memory is there");
++            let texture = ID3D12Resource::from_raw(texture);
++            assert!(taken() > 0);
++            let (mut heap, mut heap_taken, mut heap_size) = (0, 0, 0);
++            larp_d3d12ma_where(heaps, texture.as_raw(), &mut heap, &mut heap_taken, &mut heap_size);
++            assert_ne!(heap, 0);
++            assert!(heap_taken > 0 && heap_taken <= heap_size);
++
++            // The sparse heaps' list cannot grow: none is found, nothing is free.
++            let (mut sparse, mut count, mut free) = ([0u64; 4], 7, 7);
++            larp_d3d12ma_fail_growths(1);
++            larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
++            assert_eq!((count, free), (0, 0));
++            larp_d3d12ma_sparse(heaps, 1000, sparse.as_mut_ptr(), 4, &mut count, &mut free);
++            assert_eq!(count, 1, "the heap the texture is in, once the list can grow");
++
++            drop(texture);
++            assert_eq!(taken(), 0);
++            larp_d3d12ma_trim_empty(heaps);
++            larp_d3d12ma_destroy(heaps);
++        }
++    }
++
++    #[test]
++    fn streaming_blocks_require_budget_and_headroom() {
++        let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 8 << 30 });
++        let small = card(5 << 30, 0);
++        let roomy = card(7 << 30, 1 << 30);
++        assert_eq!(select_block_size(None, None), BLOCK);
++        assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
++        assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
++        assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);
++        assert_eq!(select_block_size(None, card(6 << 30, 8 << 30)), BLOCK_COMPACT);
++        assert_eq!(select_block_size(Some(" 8 "), roomy), 8 << 20);
++        assert_eq!(select_block_size(Some("256"), small), 256 << 20);
++        assert_eq!(select_block_size(Some("7"), small), BLOCK_COMPACT);
++        assert_eq!(select_block_size(Some("257"), roomy), BLOCK_STREAMING);
++    }
+ }
+ 
+-#[test]
+-fn texture_heap_tracking_warp() {
+-    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+-    use windows::Win32::Graphics::Direct3D12::*;
+-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+-    unsafe {
+-        let factory = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+-        let adapter: IDXGIAdapter = factory.EnumWarpAdapter().unwrap();
+-        let mut device: Option<ID3D12Device> = None;
+-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+-        let device = device.unwrap();
+-        let mut allocator = std::ptr::null_mut();
+-        larp_d3d12ma_set_tracking(1);
+-        larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), 32 << 20, &mut allocator).ok().unwrap();
+-        let desc = D3D12_RESOURCE_DESC {
+-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+-            Width: 1024, Height: 1024, DepthOrArraySize: 1, MipLevels: 1,
+-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+-            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+-            ..Default::default()
+-        };
+-        let make = || {
+-            let (mut texture, mut bytes, mut how, mut saved) = (std::ptr::null_mut(), 0, 0, 0);
+-            larp_d3d12ma_texture(allocator, device.as_raw(), &desc, D3D12_RESOURCE_STATE_COMMON.0, 1, &mut texture, &mut bytes, &mut how, &mut saved).ok().unwrap();
+-            (ID3D12Resource::from_raw(texture), bytes)
+-        };
+-        let (a, ab) = make();
+-        let (b, bb) = make();
+-        let (heap, a_bytes) = heap_of(&a).unwrap();
+-        let (b_heap, b_bytes) = heap_of(&b).unwrap();
+-        assert_eq!(heap, b_heap);
+-        assert_eq!([a_bytes, b_bytes], [ab, bb]);
+-        assert_eq!(heap_used(heap), a_bytes + b_bytes);
+-        drop(a);
+-        assert_eq!(heap_used(heap), b_bytes);
+-        assert_eq!(larp_d3d12ma_trim_empty(allocator), 0);
+-        drop(b);
+-        assert_eq!(heap_used(heap), 0);
+-        assert!(larp_d3d12ma_trim_empty(allocator) > 0);
+-        larp_d3d12ma_destroy(allocator);
+-        larp_d3d12ma_set_tracking(0);
++unsafe extern "C" { fn larp_d3d12ma_trim_empty(heaps: *mut c_void) -> u64; }
++pub(crate) fn trim_empty() {
++    let Some(allocator) = ALLOCATOR.get().and_then(Option::as_ref) else { return };
++    let bytes = unsafe { larp_d3d12ma_trim_empty(allocator.raw) };
++    if bytes != 0 {
++        tracing::info!(released_mb = bytes >> 20, "texture allocator: reclaimed empty card-memory blocks");
+     }
+ }
++
++
++unsafe extern "C" { fn larp_d3d12ma_destroy(heaps: *mut c_void); }
+diff --git a/crates/larp-gpu/src/watch.rs b/crates/larp-gpu/src/watch.rs
+index bb6100b..426dc20 100644
+--- a/crates/larp-gpu/src/watch.rs
++++ b/crates/larp-gpu/src/watch.rs
+@@ -877,12 +877,16 @@ pub(crate) fn clean_ahead_or_journal(
+     Some(ep)
+ }
+ 
+-/// What [`writes`] would say of `[start, end)` from the journal alone, if
+-/// the range lies in one asked ahead ([`ask_ahead`], [`ask_once`]): the
+-/// pages written since tracking began and the asking that last found each
+-/// written, with the number of the asking that stands (as [`writes`] gives
+-/// it). `None` if the kernel would have to be asked.
+-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
++/// Zero-allocation check of whether any page written in `[start, end)`
++/// matches `pred` when the submission's ahead asking covers the range
++/// ([`ask_ahead`], [`ask_once`]). Short-circuits on the first match without
++/// allocating; returns `None` if the kernel would have to be asked
++/// (LarpCity #5646: `asked_any`).
++pub(crate) fn asked_any(
++    start: usize,
++    end: usize,
++    mut pred: impl FnMut(usize, u64) -> bool,
++) -> Option<bool> {
+     if !AHEAD_ACTIVE.load(Ordering::Acquire) || start >= end {
+         return None;
+     }
+@@ -890,42 +894,72 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
+     if first >= last {
+         return None;
+     }
+-    let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
+-    if ahead_contains(&ahead.ranges, first, last) {
+-        let asked = ahead.asked;
+-        drop(ahead);
+-        return Some((asked, journal_read_range_marked(first, last, None)));
++    {
++        let ahead = AHEAD.read().unwrap_or_else(|e| e.into_inner());
++        if !ahead_contains(&ahead.ranges, first, last) {
++            return None;
++        }
++    }
++    let s0 = first >> JOURNAL_PAGE_STRIPE_SHIFT;
++    let s1 = (last - 1) >> JOURNAL_PAGE_STRIPE_SHIFT;
++    if s0 == s1 {
++        let j = journal_shard_read(journal_shard(first));
++        return Some(j.range(first..last).any(|(&p, &w)| pred(p, w)));
++    }
++    for stripe in s0..=s1 {
++        let lo = first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
++        let hi = last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
++        let j = journal_shard_read(stripe & (JOURNAL_SHARDS - 1));
++        if j.range(lo..hi).any(|(&p, &w)| pred(p, w)) {
++            return Some(true);
++        }
+     }
+-    None
++    Some(false)
+ }
+ 
+ /// The pages of `[start, end)` (whole pages) as last written, for pages
+-/// written since tracking began: `(page number, asking)` in page order, and
+-/// this asking's number, which is higher than any in the list but those the
+-/// kernel just reported. `None` if the memory is neither write-watched nor
+-/// view memory, which is guarded.
+-pub(crate) fn writes(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+-    writes_marked(start, end, true, None)
+-}
+-
+-/// [`writes`] that also records per-2 MiB chunk marks into `marks` under the
+-/// same journal shard lock (`LARP_COLD_SKIP`, `crate::shadow::cold_skip`).
++/// written since tracking began: fills `out` (cleared first) with
++/// `(page number, asking)` in page order and returns this asking's number,
++/// which is higher than any in the list but those the kernel just reported.
++/// `None` if the memory is neither write-watched nor view memory, which is
++/// guarded (LarpCity #5646: `writes_into`, zero steady-state allocations on
++/// the ahead-covered path when `out` is reused, e.g. thread-local scratch).
++pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
++    writes_marked_into(start, end, true, None, out)
++}
++
++/// [`writes_into`] that also records per-2 MiB chunk marks into `marks`
++/// under the same journal shard lock (`LARP_COLD_SKIP`,
++/// `crate::shadow::cold_skip`).
+ pub(crate) fn writes_marked(
+     start: usize,
+     end: usize,
+     guarded: bool,
+     marks: Option<&mut Vec<(usize, u64)>>,
+ ) -> Option<(u64, Vec<(usize, u64)>)> {
++    let mut out = Vec::new();
++    writes_marked_into(start, end, guarded, marks, &mut out).map(|now| (now, out))
++}
++
++fn writes_marked_into(
++    start: usize,
++    end: usize,
++    guarded: bool,
++    marks: Option<&mut Vec<(usize, u64)>>,
++    out: &mut Vec<(usize, u64)>,
++) -> Option<u64> {
+     let _zone = larp_tracy::zone_fine!("write watch: writes in a range");
++    out.clear();
+     if start >= end {
+-        return Some((ASKED.load(Ordering::Acquire), Vec::new()));
++        return Some(ASKED.load(Ordering::Acquire));
+     }
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     let (bfirst, blast) = (first * PAGE / BLOCK, (last * PAGE).div_ceil(BLOCK));
+     // Lock-free fast path for known clean published guarded view spans.
+     if guarded && light_refresh() && PUBLISHED.all(bfirst, blast) {
+         let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+-        return Some((now, journal_read_range_marked(first, last, marks)));
++        journal_read_range_into(first, last, marks, out);
++        return Some(now);
+     }
+     // Fast read-only path: when asked ahead for the submission, parallel
+     // refresh threads share the journal without serializing on write-watch locks.
+@@ -934,13 +968,16 @@ pub(crate) fn writes_marked(
+         if ahead_contains(&ahead.ranges, first, last) {
+             let asked = ahead.asked;
+             drop(ahead);
+-            return Some((asked, journal_read_range_marked(first, last, marks)));
++            journal_read_range_into(first, last, marks, out);
++            return Some(asked);
+         }
+     }
+     // A known view: the kernel asking would fail.
+     if guarded && known_view(first * PAGE) {
+         crate::vmcalls::spared();
+-        return writes_guarded_marked(start, end, marks);
++        let (now, fresh) = writes_guarded_marked(start, end, marks)?;
++        out.extend(fresh);
++        return Some(now);
+     }
+     let ww = lock_write_watch(first * PAGE, last * PAGE);
+     if AHEAD_ACTIVE.load(Ordering::Acquire) && first < last {
+@@ -949,7 +986,8 @@ pub(crate) fn writes_marked(
+             let asked = ahead.asked;
+             drop(ahead);
+             drop(ww);
+-            return Some((asked, journal_read_range_marked(first, last, marks)));
++            journal_read_range_into(first, last, marks, out);
++            return Some(asked);
+         }
+     }
+     let Some(pages) = query_write_watch_locked(first, last, 1) else {
+@@ -957,18 +995,48 @@ pub(crate) fn writes_marked(
+         if !guarded {
+             return None;
+         }
+-        return writes_guarded_marked(start, end, marks);
++        let (now, fresh) = writes_guarded_marked(start, end, marks)?;
++        out.extend(fresh);
++        return Some(now);
+     };
+     #[cfg(feature = "diagnostics")]
+     calls::covered(first, last, start, end);
+     let now = ASKED.fetch_add(1, Ordering::AcqRel) + 1;
+     if pages.is_empty() {
+         drop(ww);
+-        return Some((now, journal_read_range_marked(first, last, marks)));
++        journal_read_range_into(first, last, marks, out);
++        return Some(now);
+     }
+-    let out = journal_record_and_read_marked(&pages, now, first, last, true, marks);
++    let fresh = journal_record_and_read_marked(&pages, now, first, last, true, marks);
++    out.extend(fresh);
+     drop(ww);
+-    Some((now, out))
++    Some(now)
++}
++
++/// [`journal_read_range_marked`] into the caller's `out` (appended, not
++/// cleared) so ahead-covered refreshes reuse scratch instead of allocating.
++fn journal_read_range_into(
++    first: usize,
++    last: usize,
++    mut marks: Option<&mut Vec<(usize, u64)>>,
++    out: &mut Vec<(usize, u64)>,
++) {
++    if first >= last {
++        return;
++    }
++    let s0 = first >> JOURNAL_PAGE_STRIPE_SHIFT;
++    let s1 = (last - 1) >> JOURNAL_PAGE_STRIPE_SHIFT;
++    if s0 == s1 {
++        let j = journal_shard_read(journal_shard(first));
++        j.extend_noted(first, last, marks, out);
++        return;
++    }
++    for stripe in s0..=s1 {
++        let lo = first.max(stripe << JOURNAL_PAGE_STRIPE_SHIFT);
++        let hi = last.min((stripe + 1) << JOURNAL_PAGE_STRIPE_SHIFT);
++        let j = journal_shard_read(stripe & (JOURNAL_SHARDS - 1));
++        j.extend_noted(lo, hi, marks.as_deref_mut(), out);
++    }
+ }
+ 
+ /// Zero-allocation fast check for clean guarded spans: returns
+@@ -3732,4 +3800,153 @@ mod watch_tests {
+         assert!(p_done.load(Ordering::Acquire));
+         assert!(!writable(view.base) && accessible(view.base, false));
+     }
++
++    /// `asked_any` short-circuits without allocating and `writes_into`
++    /// reuses the caller's buffer, both honoring ahead bounds
++    /// (LarpCity #5646, adapted to the sharded journal + `AHEAD` ranges).
++    #[test]
++    fn asked_any_and_writes_into_reuse_buffer_and_honor_ahead_bounds() {
++        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        let first = 0x50_0000usize;
++        let last = first + 4;
++        journal_clear_range(first, last);
++
++        let _ = journal_record_and_read(&[(first, 0x0001)], 39, first, last, true);
++        let _ = journal_record_and_read(&[(first + 1, 0x0001)], 42, first, last, true);
++        let _ = journal_record_and_read(&[(first + 3, 0x0001)], 41, first, last, true);
++
++        let prev = {
++            let mut a = AHEAD.write().unwrap_or_else(|e| e.into_inner());
++            let old = (
++                std::mem::replace(&mut a.ranges, vec![(first, first + 2)]),
++                a.asked,
++                a.kept,
++                AHEAD_ACTIVE.load(Ordering::Acquire),
++            );
++            a.asked = 50;
++            a.kept = false;
++            AHEAD_ACTIVE.store(true, Ordering::Release);
++            old
++        };
++
++        let (cov_start, cov_end) = (first * PAGE, (first + 2) * PAGE);
++        // Empty and ahead-uncovered ranges return None without reaching the kernel.
++        assert_eq!(asked_any(cov_start, cov_start, |_, _| true), None);
++        assert_eq!(asked_any((first + 2) * PAGE, (first + 4) * PAGE, |_, _| true), None);
++        // A covered range checks the predicate without allocating.
++        assert_eq!(asked_any(cov_start, cov_end, |_, w| w >= 42), Some(true));
++        assert_eq!(asked_any(cov_start, cov_end, |_, w| w > 42), Some(false));
++        assert_eq!(asked_any(cov_start, cov_start + PAGE, |_, w| w >= 42), Some(false));
++
++        // Covered writes fill `out` in order and preserve caller capacity across reuse.
++        let mut out = Vec::with_capacity(16);
++        let cap_before = out.capacity();
++        assert_eq!(writes_into(cov_start, cov_end, &mut out), Some(50));
++        assert_eq!(out, vec![(first, 39), (first + 1, 42)]);
++        out.clear();
++        assert_eq!(writes_into(cov_start, cov_end, &mut out), Some(50));
++        assert_eq!(out, vec![(first, 39), (first + 1, 42)]);
++        assert_eq!(out.capacity(), cap_before);
++
++        {
++            let mut a = AHEAD.write().unwrap_or_else(|e| e.into_inner());
++            a.ranges = prev.0;
++            a.asked = prev.1;
++            a.kept = prev.2;
++            AHEAD_ACTIVE.store(prev.3, Ordering::Release);
++        }
++        journal_clear_range(first, last);
++    }
++
++    #[test]
++    #[ignore]
++    fn benchmark_asked_any_and_writes_into_zero_alloc() {
++        use std::hint::black_box;
++        use std::time::Instant;
++
++        let _guard = WATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        let first = 0x54_0000usize;
++        let last = first + 4096;
++        journal_clear_range(first, last);
++        for p in (first..last).step_by(2) {
++            let asking = if p % 64 == 0 { 100 } else { 50 };
++            let _ = journal_record_and_read(&[(p, 0x0001)], asking, first, last, true);
++        }
++        let prev = {
++            let mut a = AHEAD.write().unwrap_or_else(|e| e.into_inner());
++            let old = (
++                std::mem::replace(&mut a.ranges, vec![(first, last)]),
++                a.asked,
++                a.kept,
++                AHEAD_ACTIVE.load(Ordering::Acquire),
++            );
++            a.asked = 100;
++            a.kept = false;
++            AHEAD_ACTIVE.store(true, Ordering::Release);
++            old
++        };
++
++        const QUERIES: usize = 200_000;
++        let ranges: Vec<(usize, usize)> = (0..64).map(|i| (first + i * 64, first + i * 64 + 64)).collect();
++
++        // 1. Allocating collect + scan vs short-circuiting `asked_any`.
++        let t0 = Instant::now();
++        let mut old_any = 0usize;
++        for i in 0..QUERIES {
++            let (a, b) = ranges[i & 63];
++            let v: Vec<(usize, u64)> = journal_read_range_marked(a, b, None);
++            old_any += usize::from(black_box(&v).iter().any(|&(_, w)| w >= 100));
++        }
++        let old_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
++
++        let t1 = Instant::now();
++        let mut new_any = 0usize;
++        for i in 0..QUERIES {
++            let (a, b) = ranges[i & 63];
++            let hit = asked_any(black_box(a * PAGE), black_box(b * PAGE), |_, w| w >= 100);
++            new_any += usize::from(hit == Some(true));
++        }
++        let new_any_ms = t1.elapsed().as_secs_f64() * 1000.0;
++        assert_eq!(old_any, new_any);
++
++        // 2. Allocating fresh `Vec` per call vs `writes_into` reusing scratch.
++        let t2 = Instant::now();
++        let mut old_pages = 0usize;
++        for i in 0..QUERIES {
++            let (a, b) = ranges[i & 63];
++            let v: Vec<(usize, u64)> = journal_read_range_marked(a, b, None);
++            old_pages += black_box(&v).len();
++        }
++        let old_writes_ms = t2.elapsed().as_secs_f64() * 1000.0;
++
++        let t3 = Instant::now();
++        let mut new_pages = 0usize;
++        let mut scratch = Vec::new();
++        for i in 0..QUERIES {
++            let (a, b) = ranges[i & 63];
++            scratch.clear();
++            let _ = writes_into(black_box(a * PAGE), black_box(b * PAGE), &mut scratch);
++            new_pages += black_box(&scratch).len();
++        }
++        let new_writes_ms = t3.elapsed().as_secs_f64() * 1000.0;
++        assert_eq!(old_pages, new_pages);
++
++        println!(
++            "watch asked_any vs allocating collect+scan (32 entries/range x {QUERIES}): old={old_any_ms:.2} ms -> new={new_any_ms:.2} ms ({:.2}x)",
++            old_any_ms / new_any_ms
++        );
++        println!(
++            "watch writes_into vs allocating fresh Vec (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
++            old_writes_ms / new_writes_ms
++        );
++
++        {
++            let mut a = AHEAD.write().unwrap_or_else(|e| e.into_inner());
++            a.ranges = prev.0;
++            a.asked = prev.1;
++            a.kept = prev.2;
++            AHEAD_ACTIVE.store(prev.3, Ordering::Release);
++        }
++        journal_clear_range(first, last);
++    }
+ }
+diff --git a/crates/larp-hle/src/firstperson.rs b/crates/larp-hle/src/firstperson.rs
+index 3de8908..38eb47a 100644
+--- a/crates/larp-hle/src/firstperson.rs
++++ b/crates/larp-hle/src/firstperson.rs
+@@ -21,6 +21,7 @@ static SAVED: AtomicU32 = AtomicU32::new(0);
+ /// The option's value (`crate::settings`).
+ pub fn set(on: bool) {
+     ON.store(on, Ordering::Release);
++    larp_gpu::framewarp::set_first_person(on);
+ }
+ 
+ pub fn on() -> bool {
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 7ca674c..ce11f76 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -527,12 +527,16 @@ fn scheduler() -> Option<&'static Scheduler> {
+         .as_ref()?;
+     STARTED.call_once(|| {
+         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
++        let ecores = crate::modules::placement::background_ecores_count();
+         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
+             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
+             .ok()
+             .and_then(|n| n.trim().parse::<usize>().ok())
+             .map_or_else(
+-                || dstorage_workers_for(total_ram_gib(), parallelism),
++                || {
++                    let base = dstorage_workers_for(total_ram_gib(), parallelism);
++                    if ecores >= 4 { base.min(ecores) } else { base }
++                },
+                 |n| n.clamp(1, 64),
+             );
+         let started = (0..workers)
+@@ -577,6 +581,7 @@ fn depth_now() -> (usize, usize) {
+ 
+ /// A worker: runs the next read of the most deserving queue.
+ fn work(scheduler: &'static Scheduler) {
++    crate::modules::placement::bind_background_ecores(true);
+     #[cfg(windows)]
+     // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
+     // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
+@@ -1505,8 +1510,15 @@ fn into_destination(
+             // SAFETY: the buffer holds the request's `destination_size`
+             // bytes, at least `len`, and the request's hold keeps them until
+             // it has run.
+-            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+-            return fill(out).map(drop);
++            let whole = request.destination_size as usize;
++            let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), whole) };
++            let written = fill(&mut out[..len])?;
++            // Every byte of the destination is written: those the request
++            // does not bring are zeros. The buffer's bytes are not zeroed
++            // when it is made (`larp_gpu::mips`, a pooled buffer holds an
++            // earlier read's), and its detiling reads every byte.
++            zero_rest(out, written);
++            return Ok(());
+         }
+         // (None: a page destination, which `execute` fails before.)
+         Some(Destination::Refused) | None => return Err(E_INVALIDARG),
+@@ -1527,6 +1539,13 @@ fn into_destination(
+     done.map(drop)
+ }
+ 
++/// Zeroes `out` from `written` on (nothing when the bytes written fill it).
++fn zero_rest(out: &mut [u8], written: usize) {
++    if let Some(rest) = out.get_mut(written..) {
++        rest.fill(0);
++    }
++}
++
+ /// Slots by the 2020 order, which the argument shapes at
+ /// the title's call sites match (0x18, 0x20, 0x30 and 0x40 are called).
+ static QUEUE_VTABLE: Methods<12> = Methods([
+@@ -1556,6 +1575,21 @@ pub(crate) fn module() -> HleModule {
+ mod queue_tests {
+     use super::*;
+ 
++    /// A mip buffer's destination is written whole: what the request does
++    /// not bring is zeros, whatever the buffer held before.
++    #[test]
++    fn the_rest_of_a_buffer_destination_is_zeroed() {
++        let mut out = [0xA5u8; 16];
++        zero_rest(&mut out, 10);
++        assert_eq!(out[..10], [0xA5; 10]);
++        assert_eq!(out[10..], [0; 6]);
++        let mut full = [0xA5u8; 4];
++        zero_rest(&mut full, 4);
++        assert_eq!(full, [0xA5; 4]);
++        zero_rest(&mut full, 9);
++        assert_eq!(full, [0xA5; 4]);
++    }
++
+     #[test]
+     fn dstorage_workers_are_capped_by_installed_memory() {
+         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
+diff --git a/crates/larp-hle/src/modules/gameinput.rs b/crates/larp-hle/src/modules/gameinput.rs
+index 04827d1..93eec3b 100644
+--- a/crates/larp-hle/src/modules/gameinput.rs
++++ b/crates/larp-hle/src/modules/gameinput.rs
+@@ -464,7 +464,19 @@ fn menu_input(pad: PadState, mut keys: Vec<KeyState>) -> (PadState, Vec<KeyState
+     let taken = menu::input_with_keys(held, anything, &raw_vks);
+     keys.retain(|key| key.virtual_key != 0x76);
+     mnk::MENU_OPEN.store(taken, Ordering::Relaxed);
+-    if taken { (PadState::default(), Vec::new()) } else { (pad, keys) }
++    let holding = larp_gpu::pipeline::holding_input();
++    larp_gpu::framewarp::set_menu_locked(taken || holding);
++    if taken {
++        (PadState::default(), Vec::new())
++    } else {
++        if !holding {
++            if larp_gpu::framewarp::active() {
++                larp_gpu::framewarp::set_vehicle(!matches!(crate::vehicle::seat(), crate::vehicle::Seat::None));
++            }
++            larp_gpu::framewarp::record_stick(pad.right_x, pad.right_y);
++        }
++        (pad, keys)
++    }
+ }
+ 
+ /// While the layer makes the title's pipelines the title gets a pad at
+diff --git a/crates/larp-hle/src/modules/placement.rs b/crates/larp-hle/src/modules/placement.rs
+index 27e7bc8..9c21c62 100644
+--- a/crates/larp-hle/src/modules/placement.rs
++++ b/crates/larp-hle/src/modules/placement.rs
+@@ -210,7 +210,7 @@ fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
+ /// sizes differ, or one sufficiently large domain when equal-sized L3 caches
+ /// span multiple CCDs; otherwise all of that class. `None` where the host
+ /// does not describe its cores or has several processor groups.
+-fn better() -> Option<u64> {
++fn better() -> Option<(u64, u64)> {
+     /// A cache's entry: its level at 8, its size at 12, its processors'
+     /// mask at 40 and their group at 48.
+     const ENTRY: usize = 56;
+@@ -226,7 +226,9 @@ fn better() -> Option<u64> {
+         .filter(|cache| cache.1 & fast != 0)
+         .collect();
+     let under = largest_cache_mask(&caches, fast);
+-    Some(if under & fast != 0 { under & fast } else { fast })
++    let preferred = if under & fast != 0 { under & fast } else { fast };
++    // A second equal-class cache domain is not an efficiency core.
++    Some((preferred, fast))
+ }
+ 
+ /// What `LARP_CORES` asks for (the module's text).
+@@ -261,13 +263,77 @@ fn mode() -> Mode {
+ /// bound to, and has the layer's frame threads bound as they start. Called
+ /// once, before any title code runs.
+ pub fn start() {
+-    if bound_to().is_some() {
++    if let Some(mask) = bound_to() {
++        larp_gpu::set_frame_threads(mask.count_ones() as usize);
+         larp_gpu::on_frame_thread(frame_thread);
++        if background_ecores_mask().is_some() {
++            larp_gpu::on_background_thread(bind_background_ecores);
++        }
+         #[cfg(feature = "diagnostics")]
+         larp_gpu::on_report(report);
+     }
+ }
+ 
++static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
++fn spare_cores(allowed: u64, fast: u64) -> u64 {
++    let slow = allowed & !fast;
++    if slow.count_ones() >= 4 && (allowed & fast).count_ones() >= 4 { slow } else { 0 }
++}
++
++fn background_ecores_enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        !matches!(
++            std::env::var("LARP_BG_ECORES").ok().as_deref().map(str::trim),
++            Some("0" | "off" | "false" | "OFF" | "FALSE")
++        )
++    })
++}
++
++fn background_ecores_mask() -> Option<usize> {
++    if !background_ecores_enabled() {
++        return None;
++    }
++    let bg = BACKGROUND_MASK.load(Relaxed);
++    if bg.count_ones() >= 4 {
++        Some(bg as usize)
++    } else {
++        None
++    }
++}
++
++/// Number of background E-cores available for offload (0 when disabled or non-hybrid).
++pub(crate) fn background_ecores_count() -> usize {
++    background_ecores_mask().map_or(0, |m| m.count_ones() as usize)
++}
++
++/// Binds (`ecores_only = true`) or unbinds (`false`) the current background worker
++/// thread onto non-frame E-cores so background decompression/compiles never preempt
++/// P-core title/render threads on hybrid CPUs (e.g. i5-14600KF 6P+8E).
++pub(crate) fn bind_background_ecores(ecores_only: bool) {
++    let Some(bg_mask) = background_ecores_mask() else { return };
++    // Restore the worker's original affinity on bulk loads. Its inherited
++    // mask may be narrower than the process-wide mask.
++    thread_local! { static OLD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
++    let previous = OLD.get();
++    if ecores_only == (previous != 0) { return; }
++    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
++    let old = set(current_thread(), if ecores_only { bg_mask } else { previous });
++    if old == 0 {
++        tracing::debug!("thread placement: background affinity request declined");
++        return;
++    }
++    OLD.set(if ecores_only { old } else { 0 });
++    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++    if ecores_only && !LOGGED.swap(true, Relaxed) {
++        tracing::info!(
++            ecores = listed(bg_mask as u64),
++            count = bg_mask.count_ones(),
++            "thread placement: background decompression & in-world pipeline workers offloaded to E-cores (LARP_BG_ECORES=1)"
++        );
++    }
++}
++
+ /// The processors the title's threads and the layer's frame threads are
+ /// bound to (the module's text): in [`Mode::Fast`] the host's better cores
+ /// within the process's processors, where they are fewer than those;
+@@ -285,7 +351,7 @@ fn chosen() -> Option<usize> {
+         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
+         return None;
+     }
+-    let Some(better) = better() else {
++    let Some((better, fast)) = better() else {
+         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
+         return None;
+     };
+@@ -298,12 +364,12 @@ fn chosen() -> Option<usize> {
+         );
+         return None;
+     }
++    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+     tracing::info!(
+         bound = listed(wanted),
+         free = listed(allowed as u64),
+-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
+-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
+-         libraries' threads) runs on all of the process's processors"
++        background = ?background_ecores_mask().map(|m| listed(m as u64)),
++        "thread placement: selected title and background processors"
+     );
+     Some(wanted as usize)
+ }
+@@ -610,12 +676,14 @@ fn title_priority_max() -> Option<i32> {
+                 return Some(v.clamp(-2, 15));
+             }
+         }
+-        let logical = std::thread::available_parallelism().map_or(8, |n| n.get());
++        let logical = bound_to()
++            .map(|m| m.count_ones() as usize)
++            .unwrap_or_else(|| std::thread::available_parallelism().map_or(8, |n| n.get()));
+         if logical <= 12 {
+             tracing::info!(
+                 max_priority = 1,
+                 logical,
+-                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T CPU (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
++                "title thread priority capped at ABOVE_NORMAL (+1) on <=12T bound/logical pool (MiniXS #501; LARP_TITLE_PRIORITY_MAX=off disables)"
+             );
+             Some(1)
+         } else {
+@@ -678,6 +746,14 @@ pub(crate) fn module() -> HleModule {
+ mod tests {
+     use super::{CONSOLE_PROCESSORS, largest_cache_mask};
+ 
++    #[test]
++    fn background_affinity_respects_classes_and_process_restrictions() {
++        assert_eq!(super::spare_cores(0xffff, 0x0fff), 0xf000);
++        assert_eq!(super::spare_cores(0x7fff, 0x0fff), 0);
++        assert_eq!(super::spare_cores(0xffff, 0xffff), 0);
++        assert_eq!(super::spare_cores(0xf001, 0x0fff), 0);
++    }
++
+     #[test]
+     fn symmetric_l3_domains_choose_one_console_sized_domain() {
+         let first = 0xffff;
+diff --git a/crates/larp-hle/src/mouselook.rs b/crates/larp-hle/src/mouselook.rs
+index e4b6bcb..74f27b9 100644
+--- a/crates/larp-hle/src/mouselook.rs
++++ b/crates/larp-hle/src/mouselook.rs
+@@ -236,13 +236,14 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
+     };
+     let was_locked = LOOK_LOCKED_BY_BLOCK.swap(block_locked, Ordering::Relaxed);
+     if block_locked != was_locked {
++        larp_gpu::framewarp::set_look_locked(block_locked);
+         tracing::info!(
+             locked = block_locked,
+             "mouse aiming: LookInputBlock camera-look lock state changed"
+         );
+     }
+     if block_locked {
+-        RAW_DELTA.clear();
++        discard_raw();
+         return;
+     }
+ 
+@@ -253,24 +254,26 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
+     } else {
+         0
+     };
+-    let (dx, dy) = take_delta(block as usize, now_ms);
++    let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
++    // SAFETY: these are the two look scales in the live LookInputBlock.
++    let zoom = |at: usize| {
++        let z = unsafe { (block as *const u8).add(at).cast::<f32>().read_unaligned() };
++        if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
++    };
++    let (sx, sy) = (zoom(0x30), zoom(0x34));
++    let inv_y = INVERT_Y.load(Ordering::Relaxed);
++    let scale = [sens * sx, if inv_y { sens * sy } else { -sens * sy }];
++    let (dx, dy) = take_delta(block as usize, now_ms, scale);
+     if dx == 0 && dy == 0 {
+         return;
+     }
+     let _ = std::panic::catch_unwind(|| {
+-        let sens = f32::from_bits(SENS_BITS.load(Ordering::Relaxed));
+-        // SAFETY: `block` is the live `LookInputBlock` the look just filled;
+-        // the engine clock lies in the image's data.
++        // SAFETY: `block` is the live `LookInputBlock` the look just filled.
+         unsafe {
+-            let zoom = |at: usize| {
+-                let z = (block as *const u8).add(at).cast::<f32>().read_unaligned();
+-                if z.is_finite() && (0.02..=2.0).contains(&z) { z } else { 1.0 }
+-            };
+-            let (sx, sy) = (zoom(0x30), zoom(0x34));
+             // RAGE axes: mouse right turns clockwise (heading down), mouse
+             // up (dy < 0) raises the pitch.
+             let dh = -(dx as f32) * sens * sx;
+-            let dp = if INVERT_Y.load(Ordering::Relaxed) { dy as f32 } else { -(dy as f32) } * sens * sy;
++            let dp = if inv_y { dy as f32 } else { -(dy as f32) } * sens * sy;
+             let heading = (block as *mut u8).cast::<f32>();
+             let pitch = (block as *mut u8).add(0x04).cast::<f32>();
+             let (h, p) = (heading.read_unaligned(), pitch.read_unaligned());
+@@ -303,7 +306,7 @@ fn share_latched(
+ }
+ 
+ /// The counts for one run of the look on `block`.
+-fn take_delta(block: usize, engine_ms: u32) -> (i32, i32) {
++fn take_delta(block: usize, engine_ms: u32, scale: [f32; 2]) -> (i32, i32) {
+     let now = now_us();
+     let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+     if !CAPTURED.load(Ordering::Relaxed)
+@@ -312,7 +315,7 @@ fn take_delta(block: usize, engine_ms: u32) -> (i32, i32) {
+         || radial_wheel_active()
+         || now.saturating_sub(last) > STALE_US
+     {
+-        RAW_DELTA.clear();
++        discard_raw();
+         return (0, 0);
+     }
+     let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
+@@ -321,6 +324,9 @@ fn take_delta(block: usize, engine_ms: u32) -> (i32, i32) {
+         return (last_dx, last_dy);
+     }
+     let (dx, dy) = RAW_DELTA.take();
++    // Only a fresh drain advances the watermark. A second camera can reuse
++    // this latch while new raw packets are already queued for the next tick.
++    larp_gpu::framewarp::mark_input_consumed(scale);
+     *latch = (block, now, engine_ms, dx, dy);
+     (dx, dy)
+ }
+@@ -361,9 +367,16 @@ pub(crate) fn camera_locked_for_minigame() -> bool {
+     last != 0 && now_us().saturating_sub(last) >= MINIGAME_LOCK_US
+ }
+ 
++fn discard_raw() {
++    let mut latch = LATCH.lock().unwrap_or_else(|e| e.into_inner());
++    *latch = (0, 0, 0, 0, 0);
++    RAW_DELTA.clear();
++    larp_gpu::framewarp::discard_mouse();
++}
++
+ /// Discards accumulated raw mouse counts so camera transitions do not jump.
+ pub(crate) fn clear_motion() {
+-    RAW_DELTA.clear();
++    discard_raw();
+     STICK_DELTA.clear();
+ }
+ 
+@@ -418,7 +431,7 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
+     use windows_sys::Win32::UI::WindowsAndMessaging::{ClipCursor, GetClientRect};
+     let was = CAPTURED.swap(on, Ordering::Relaxed);
+     if !on {
+-        RAW_DELTA.clear();
++        discard_raw();
+         STICK_DELTA.clear();
+         if was {
+             // SAFETY: releases the clip.
+@@ -657,7 +670,11 @@ fn raw_input(lparam: isize) {
+         if STICK_ROUTED.load(Ordering::Relaxed) {
+             STICK_DELTA.add(mouse.lLastX, mouse.lLastY);
+         } else {
++            // Serialize the pair of writes with the drain in take_delta.
++            let _guard = larp_gpu::framewarp::active()
++                .then(|| LATCH.lock().unwrap_or_else(|e| e.into_inner()));
+             RAW_DELTA.add(mouse.lLastX, mouse.lLastY);
++            larp_gpu::framewarp::record_mouse_counts(mouse.lLastX, mouse.lLastY);
+         }
+     }
+ }
+diff --git a/crates/larp-hle/src/settings/file.rs b/crates/larp-hle/src/settings/file.rs
+index b420108..26ab1d3 100644
+--- a/crates/larp-hle/src/settings/file.rs
++++ b/crates/larp-hle/src/settings/file.rs
+@@ -165,7 +165,7 @@ pub(super) fn default_text() -> String {
+             ),
+         }
+         out.push_str(&format!("[{}]\n", section(page)));
+-        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch()) {
++        for s in SETTINGS.iter().filter(|s| s.page == page && !s.at_launch() && !s.ini_only()) {
+             out.push('\n');
+             out.push_str(&format!("; {}. {}\n", s.label, s.about));
+             let mut tail = format!("Values: {}. {}", values(s), when(s.when));
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 8c43640..dd4aea4 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -132,7 +132,7 @@ pub(super) struct Menu {
+ /// at the launch alone.
+ fn on_page(s: &State, page: usize) -> Vec<usize> {
+     (0..s.opts.len())
+-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch())
++        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
+         .collect()
+ }
+ 
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index d86d372..5594a33 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -205,6 +205,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
+         },
+         // One of the option's own values, by its text.
+         Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
++        Target::FrameWarp => larp_gpu::framewarp::Mode::parse(&text).map(|m| f64::from(m as u8)),
+         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
+         // to each frame, 3 two, 4 three.
+         Target::FrameGeneration => match text.trim() {
+@@ -279,6 +280,9 @@ fn ours(target: Target, value: Option<f64>) {
+             Some(2.0) => Mode::Boost,
+             _ => Mode::On,
+         }),
++        Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
++            value.unwrap_or(0.0) as u8,
++        )),
+         Target::FrameGeneration => {
+             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
+         }
+@@ -319,6 +323,7 @@ fn ours(target: Target, value: Option<f64>) {
+ fn ours_status(target: Target) -> String {
+     match target {
+         Target::Reflex => larp_gpu::reflex::status(),
++        Target::FrameWarp => larp_gpu::framewarp::status(),
+         Target::FrameGeneration => larp_gpu::dlssfg::status(),
+         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
+         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
+@@ -649,6 +654,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
+             )),
+             Target::UpscalerScale
+             | Target::Reflex
++            | Target::FrameWarp
+             | Target::Upscaler
+             | Target::Sharpening
+             | Target::Sharpener
+@@ -687,6 +693,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
+             }
+             Target::UpscalerScale
+             | Target::Reflex
++            | Target::FrameWarp
+             | Target::Upscaler
+             | Target::Sharpening
+             | Target::Sharpener
+diff --git a/launcher/package.json b/launcher/package.json
+index 79a891f..32174bf 100644
+--- a/launcher/package.json
++++ b/launcher/package.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "larp-launcher",
+-  "version": "0.5.5",
++  "version": "0.6.1",
+   "private": true,
+   "type": "module",
+   "scripts": {
+diff --git a/launcher/src/controls.ts b/launcher/src/controls.ts
+index b701a5d..74e68d4 100644
+--- a/launcher/src/controls.ts
++++ b/launcher/src/controls.ts
+@@ -205,7 +205,7 @@ export const launchFields: LaunchFieldMeta[] = [
+   {
+     key: 'lazyPipelines',
+     label: 'Lazy Pipeline Compilation',
+-    description: 'Developer/benchmark shortcut — keep Off for normal gameplay to avoid 2–8s single-threaded compile freezes.',
++    description: 'Prepare compute and previously used graphics pipelines during loading. Unseen graphics can still stutter on first use. Leave off for full preloading.',
+     control: 'toggle',
+   },
+   {
+diff --git a/launcher/src-tauri/Cargo.lock b/launcher/src-tauri/Cargo.lock
+index a4ddb82..198076b 100644
+--- a/launcher/src-tauri/Cargo.lock
++++ b/launcher/src-tauri/Cargo.lock
+@@ -1825,7 +1825,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "larp-launcher"
+-version = "0.5.5"
++version = "0.6.1"
+ dependencies = [
+  "anyhow",
+  "reqwest 0.12.28",
+diff --git a/launcher/src-tauri/Cargo.toml b/launcher/src-tauri/Cargo.toml
+index 730dd0b..a2cb786 100644
+--- a/launcher/src-tauri/Cargo.toml
++++ b/launcher/src-tauri/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "larp-launcher"
+-version = "0.5.5"
++version = "0.6.1"
+ edition = "2024"
+ 
+ [workspace]
+diff --git a/launcher/src-tauri/src/settings.rs b/launcher/src-tauri/src/settings.rs
+index 690ce3f..3d214c9 100644
+--- a/launcher/src-tauri/src/settings.rs
++++ b/launcher/src-tauri/src/settings.rs
+@@ -30,6 +30,7 @@ pub struct Definition {
+ pub fn definitions() -> Vec<Definition> {
+     SETTINGS
+         .iter()
++        .filter(|def| !def.ini_only())
+         .map(|def| Definition {
+             key: def.key,
+             label: def.label,
+@@ -76,7 +77,7 @@ fn parse(text: &str) -> Values {
+     {
+         if let Some(def) = SETTINGS
+             .iter()
+-            .find(|def| !def.at_launch() && def.key == key)
++            .find(|def| !def.at_launch() && !def.ini_only() && def.key == key)
+             && let Some(value) = parse_value(def, value)
+         {
+             if value == DEFAULT {
+@@ -127,7 +128,7 @@ fn comment_only(line: &str) -> Option<String> {
+ }
+ 
+ fn rewrite(text: &str, changes: &Values) -> Result<String> {
+-    let defs: HashMap<_, _> = SETTINGS.iter().map(|def| (def.key, def)).collect();
++    let defs: HashMap<_, _> = SETTINGS.iter().filter(|def| !def.ini_only()).map(|def| (def.key, def)).collect();
+     for (key, value) in changes {
+         let def = defs
+             .get(key.as_str())
+@@ -264,6 +265,16 @@ pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn ini_only_warp_is_preserved_but_unavailable_to_the_launcher() {
++        let text = "[picture]\nframe_warp = on ; local experiment\n";
++        assert!(definitions().iter().all(|d| d.key != "frame_warp"));
++        assert!(!parse(text).contains_key("frame_warp"));
++        let changes = Values::from([("reflex".into(), "on".into())]);
++        assert!(rewrite(text, &changes).unwrap().contains("frame_warp = on ; local experiment"));
++        assert!(rewrite(text, &Values::from([("frame_warp".into(), "on".into())])).is_err());
++    }
++
+     #[test]
+     fn upscaler_mode_native_loads_by_text_and_number() {
+         for line in ["upscaler_mode = native\r\n", "upscaler_mode = 1.0\r\n"] {
+diff --git a/launcher/src-tauri/tauri.conf.json b/launcher/src-tauri/tauri.conf.json
+index 3f3bd00..1a3f8e3 100644
+--- a/launcher/src-tauri/tauri.conf.json
++++ b/launcher/src-tauri/tauri.conf.json
+@@ -1,7 +1,7 @@
+ {
+   "$schema": "https://schema.tauri.app/config/2",
+   "productName": "VODKA",
+-  "version": "0.5.5",
++  "version": "0.6.1",
+   "identifier": "app.cgz12345.vodka-nomesh",
+   "build": {
+     "beforeDevCommand": "pnpm dev",
+diff --git a/scripts/build-release.ps1 b/scripts/build-release.ps1
+index 2ce84f5..3f1a3b1 100644
+--- a/scripts/build-release.ps1
++++ b/scripts/build-release.ps1
+@@ -23,6 +23,7 @@ Packages a checkout with uncommitted changes to tracked files (test builds only)
+ param(
+     [string]$TargetDir = $env:CARGO_TARGET_DIR,
+     [switch]$SkipBuild,
++    [switch]$SkipInstaller,
+     [switch]$AllowDirty,
+     [switch]$Help
+ )
+@@ -59,6 +60,25 @@ function Find-Dxc {
+     throw 'DXC could not be found. Install the Windows or Vulkan SDK, or set DXC to dxc.exe.'
+ }
+ 
++function Find-Makensis {
++    if ($env:MAKENSIS) {
++        $command = Get-Command -Name $env:MAKENSIS -CommandType Application -ErrorAction SilentlyContinue |
++            Select-Object -First 1
++        if (-not $command) { throw "MAKENSIS points to '$env:MAKENSIS', which could not be found." }
++        return $command.Source
++    }
++    $command = Get-Command -Name makensis.exe -CommandType Application -ErrorAction SilentlyContinue |
++        Select-Object -First 1
++    if ($command) { return $command.Source }
++    foreach ($candidate in @(
++        (Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe'),
++        (Join-Path $env:ProgramFiles 'NSIS\makensis.exe')
++    )) {
++        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return $candidate }
++    }
++    throw 'NSIS makensis.exe could not be found. Install NSIS, set MAKENSIS, or pass -SkipInstaller.'
++}
++
+ # The build IDs (`VODKA-BUILD-ID:<commit12>-<yyyyMMddHHmmss>;`) found in an executable's bytes.
+ function Get-BuildIds([byte[]]$Bytes) {
+     $text = [Text.Encoding]::GetEncoding(28591).GetString($Bytes)
+@@ -235,11 +255,13 @@ $shaderFiles = foreach ($source in $sources) {
+ 
+ $package = 'vodka-win64'
+ $zipName = "$package.zip"
++$setupName = 'VODKA-Setup.exe'
+ $dist = Join-Path $repo 'dist'
+ $release = Join-Path $dist $package
+ $stage = Join-Path $dist ('.release-' + [guid]::NewGuid().ToString('N') + '.part')
+ $payload = Join-Path $stage $package
+ $backup = Join-Path $stage 'previous'
++$makensis = if (-not $SkipInstaller) { Find-Makensis } else { $null }
+ 
+ $rootFiles = @('vodka.exe', 'vodka-launcher.exe', 'LICENSE', 'README.md', 'CHANGELOG.md')
+ $subfolders = @{
+@@ -328,8 +350,36 @@ try {
+     }
+ 
+     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
++    $sumLines = New-Object System.Collections.Generic.List[string]
++    $sumLines.Add("$hash  $zipName")
++
++    $setup = $null
++    if ($makensis) {
++        $nsi = Join-Path $PSScriptRoot 'vodka-setup.nsi'
++        $icon = Join-Path $launcherDir 'src-tauri\icons\icon.ico'
++        $setup = Join-Path $stage $setupName
++        # Derive the uninstaller from the ZIP allowlist. User scripts and
++        # custom replacements can share the same directories.
++        $uninstallFiles = Join-Path $stage 'uninstall-files.nsh'
++        $deletes = foreach ($entryName in $entryNames) {
++            if ($entryName -notmatch '^[a-zA-Z0-9_./-]+$' -or $entryName.Contains('..')) {
++                throw "Unexpected package name: $entryName"
++            }
++            'Delete "$INSTDIR\' + $entryName.Replace('/', '\') + '"'
++        }
++        Set-Content -LiteralPath $uninstallFiles -Value $deletes -Encoding ascii
++        Invoke-Build $repo @{} {
++            & $makensis /V2 "/DVERSION=$version" "/DPAYLOAD=$payload" "/DICON=$icon" "/DOUTFILE=$setup" "/DUNINSTALL_FILES=$uninstallFiles" $nsi
++        }
++        if (-not (Test-Path -LiteralPath $setup -PathType Leaf) -or (Get-Item -LiteralPath $setup).Length -lt 1MB) {
++            throw "NSIS installer '$setup' is missing or unexpectedly small."
++        }
++        $setupHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
++        $sumLines.Add("$setupHash  $setupName")
++    }
++
+     $sums = Join-Path $stage 'SHA256SUMS.txt'
+-    Set-Content -LiteralPath $sums -Value "$hash  $zipName" -Encoding ascii
++    Set-Content -LiteralPath $sums -Value $sumLines -Encoding ascii
+ 
+     if (Test-Path -LiteralPath $release) { [IO.Directory]::Move($release, $backup) }
+     try {
+@@ -339,6 +389,9 @@ try {
+         throw
+     }
+     Move-Item -LiteralPath $zip -Destination (Join-Path $dist $zipName) -Force
++    if ($setup) {
++        Move-Item -LiteralPath $setup -Destination (Join-Path $dist $setupName) -Force
++    }
+     Move-Item -LiteralPath $sums -Destination (Join-Path $dist 'SHA256SUMS.txt') -Force
+ } finally {
+     $preserveBackup = (Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $release)
+@@ -352,4 +405,5 @@ try {
+     }
+ }
+ 
+-Write-Host "Wrote $(Join-Path $dist $zipName) and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count) shader files)."
++$installerNote = if ($makensis) { ", $(Join-Path $dist $setupName)" } else { '' }
++Write-Host "Wrote $(Join-Path $dist $zipName)$installerNote and SHA256SUMS.txt: v$version, build $buildId ($(@($shaderFiles).Count) shader files)."
+diff --git a/scripts/publish-mirror.ps1 b/scripts/publish-mirror.ps1
+index 7738812..66dac8a 100644
+--- a/scripts/publish-mirror.ps1
++++ b/scripts/publish-mirror.ps1
+@@ -30,10 +30,18 @@ $api = "https://git.gtahub.st/api/v1/repos/$Owner/$Repo"
+ $root = Split-Path -Parent $PSScriptRoot
+ 
+ $zip = Join-Path $Dist 'vodka-win64.zip'
++$setup = Join-Path $Dist 'VODKA-Setup.exe'
+ $sums = Join-Path $Dist 'SHA256SUMS.txt'
+ foreach ($f in $zip, $sums) { if (-not (Test-Path -LiteralPath $f)) { throw "Missing $f" } }
++$sumsText = Get-Content -LiteralPath $sums -Raw
+ $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLower()
+-if ((Get-Content -LiteralPath $sums -Raw) -notmatch [regex]::Escape($hash)) { throw "SHA256SUMS.txt does not list $hash" }
++if ($sumsText -notmatch [regex]::Escape($hash)) { throw "SHA256SUMS.txt does not list $hash" }
++$assets = @($zip, $sums)
++if (Test-Path -LiteralPath $setup) {
++    $setupHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash.ToLower()
++    if ($sumsText -notmatch [regex]::Escape($setupHash)) { throw "SHA256SUMS.txt does not list $setupHash for VODKA-Setup.exe" }
++    $assets = @($zip, $setup, $sums)
++}
+ 
+ # Code and tags. The token goes in a header for this one command only.
+ # git reports progress on stderr, which Windows PowerShell 5.1 would turn into an error.
+@@ -53,7 +61,7 @@ if (-not $release) {
+     $release = Invoke-RestMethod -Method Post -Headers $headers -ContentType 'application/json; charset=utf-8' `
+         -Body ([Text.Encoding]::UTF8.GetBytes($payload)) "$api/releases"
+ }
+-foreach ($f in $zip, $sums) {
++foreach ($f in $assets) {
+     $name = Split-Path -Leaf $f
+     $old = $release.assets | Where-Object name -EQ $name
+     if ($old) { Invoke-RestMethod -Method Delete -Headers $headers "$api/releases/$($release.id)/assets/$($old.id)" | Out-Null }
+diff --git a/scripts/vodka-setup.nsi b/scripts/vodka-setup.nsi
+new file mode 100644
+index 0000000..6f79902
+--- /dev/null
++++ b/scripts/vodka-setup.nsi
+@@ -0,0 +1,113 @@
++; VODKA per-user Windows installer (NSIS 3.x / MUI2)
++; Built by scripts\build-release.ps1 with:
++;   /DVERSION=x.y.z /DPAYLOAD=<staged-vodka-win64-dir> /DICON=<icon.ico> /DOUTFILE=<VODKA-Setup.exe>
++;
++; Installs into %LOCALAPPDATA%\VODKA (no admin / UAC required) so VODKA's
++; built-in self-updater can update vodka-launcher.exe and vodka.exe in place.
++
++Unicode True
++
++!include "MUI2.nsh"
++!include "FileFunc.nsh"
++
++!ifndef VERSION
++  !error "VERSION must be defined (/DVERSION=x.y.z)"
++!endif
++!ifndef PAYLOAD
++  !error "PAYLOAD must be defined (/DPAYLOAD=path)"
++!endif
++!ifndef ICON
++  !error "ICON must be defined (/DICON=path)"
++!endif
++!ifndef OUTFILE
++  !error "OUTFILE must be defined (/DOUTFILE=path)"
++!endif
++
++!define APP_NAME "VODKA"
++!define PUBLISHER "skuza-oss"
++!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
++!define APP_KEY "Software\${APP_NAME}"
++
++Name "${APP_NAME} ${VERSION}"
++OutFile "${OUTFILE}"
++InstallDir "$LOCALAPPDATA\${APP_NAME}"
++InstallDirRegKey HKCU "${APP_KEY}" "InstallDir"
++RequestExecutionLevel user
++SetCompressor /SOLID lzma
++ShowInstDetails show
++ShowUnInstDetails show
++
++; Modern UI configuration
++!define MUI_ABORTWARNING
++!define MUI_ICON "${ICON}"
++!define MUI_UNICON "${ICON}"
++!define MUI_WELCOMEPAGE_TITLE "Install ${APP_NAME} ${VERSION}"
++!define MUI_WELCOMEPAGE_TEXT "This wizard installs ${APP_NAME} and its launcher into your user folder (no administrator rights needed).$\r$\n$\r$\nAfter installation, launch ${APP_NAME} from your Desktop or Start Menu shortcut to set up your files and start playing."
++!define MUI_FINISHPAGE_RUN "$INSTDIR\vodka-launcher.exe"
++!define MUI_FINISHPAGE_RUN_TEXT "Launch ${APP_NAME}"
++!define MUI_FINISHPAGE_NOAUTOCLOSE
++
++!insertmacro MUI_PAGE_WELCOME
++!insertmacro MUI_PAGE_DIRECTORY
++!insertmacro MUI_PAGE_INSTFILES
++!insertmacro MUI_PAGE_FINISH
++
++!insertmacro MUI_UNPAGE_CONFIRM
++!insertmacro MUI_UNPAGE_INSTFILES
++!insertmacro MUI_UNPAGE_FINISH
++
++!insertmacro MUI_LANGUAGE "English"
++
++Section "Install" SecInstall
++  SetOutPath "$INSTDIR"
++
++  ; Copy only the release payload; never delete user-downloaded runtimes
++  ; (dlss, fsr, streamline, D3D12, xess, mfg, mods, bindings.ini) on upgrade.
++  File /r "${PAYLOAD}\*.*"
++
++  ; Save install dir for future upgrades
++  WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
++
++  ; Write uninstaller and HKCU Add/Remove Programs metadata
++  WriteUninstaller "$INSTDIR\Uninstall.exe"
++
++  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
++  IntFmt $0 "0x%08X" $0
++
++  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
++  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
++  WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
++  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\vodka-launcher.exe,0"
++  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
++  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
++  WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
++  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
++  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
++  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" "$0"
++
++  ; Start Menu and Desktop shortcuts (WorkingDirectory = $INSTDIR)
++  CreateDirectory "$SMPROGRAMS\${APP_NAME}"
++  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\vodka-launcher.exe" "" "$INSTDIR\vodka-launcher.exe" 0
++  CreateShortCut "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
++  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\vodka-launcher.exe" "" "$INSTDIR\vodka-launcher.exe" 0
++SectionEnd
++
++Section "Uninstall"
++  ; Remove shortcuts
++  Delete "$DESKTOP\${APP_NAME}.lnk"
++  Delete "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk"
++  Delete "$SMPROGRAMS\${APP_NAME}\Uninstall ${APP_NAME}.lnk"
++  RMDir "$SMPROGRAMS\${APP_NAME}"
++
++  ; Remove only files/folders installed by VODKA (preserve user files if any)
++  !include "${UNINSTALL_FILES}"
++  Delete "$INSTDIR\Uninstall.exe"
++  RMDir "$INSTDIR\shader-replace"
++  RMDir "$INSTDIR\scripts"
++  RMDir "$INSTDIR\licenses"
++  RMDir "$INSTDIR"
++
++  ; Clean registry entries
++  DeleteRegKey HKCU "${UNINSTALL_KEY}"
++  DeleteRegKey HKCU "${APP_KEY}"
++SectionEnd
+diff --git a/shaders/replace/6697dff15287e544.compute.hlsl b/shaders/replace/6697dff15287e544.compute.hlsl
+new file mode 100644
+index 0000000..d3c5430
+--- /dev/null
++++ b/shaders/replace/6697dff15287e544.compute.hlsl
+@@ -0,0 +1,3 @@
++// 6697dff15287e544, compute: volumetric froxel light-march (VOL_TILE_STRIDE = 16u).
++#define VOL_TILE_STRIDE 16u
++#include "volumetric_froxel_march.hlsli"

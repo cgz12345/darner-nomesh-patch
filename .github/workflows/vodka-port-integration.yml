@@ -136,7 +136,7 @@ jobs:
           Copy-Item tools/nomesh-bench.py, tools/temporal-light-report.py "$stage/tools"
           & vodka-integration/scripts/get-runtimes.ps1 -Destination $stage
           $env:GITHUB_SHA | Set-Content -Encoding ascii "$stage/BUILD-COMMIT.txt"
-          '0.7.1-vodka-test' | Set-Content -Encoding ascii "$stage/VERSION.txt"
+          '0.7.1-vodka-0.6.1-test' | Set-Content -Encoding ascii "$stage/VERSION.txt"
           $required = @('vodka.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','shader-replace','fsr/amd_fidelityfx_loader_dx12.dll','xess/libxess.dll','xess/libxess_fg.dll','xess/libxell.dll','BUILD-COMMIT.txt')
           foreach ($path in $required) {
             if (-not (Test-Path "$stage/$path")) { throw "Missing package item: $path" }
