@@ -1,0 +1,97 @@
+name: Publish verified LARP v0.7.1
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-v0.7.1.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-v0.7.1
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: v0.7.1
+      SOURCE_SHA: ad90d69c74d27bd0edd3abac16c6f78997d31861
+      MERGE_SHA: b3137fb1501164e85f8a188133daf3f3a545c995
+      BUILD_RUN: '48959369189'
+    steps:
+      - name: Verify release source and test gates
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite"; exit 1
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/compare/$SOURCE_SHA...$MERGE_SHA" --jq '.files | length')" = 0
+          for run in "$BUILD_RUN" 48959369181 48959369174; do
+            read -r sha status conclusion < <(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run" --jq '[.head_sha,.status,.conclusion] | @tsv')
+            test "$sha" = "$SOURCE_SHA"
+            test "$status" = completed
+            test "$conclusion" = success
+          done
+      - name: Download verified binary and prepare release ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p incoming dist
+          gh run download "$BUILD_RUN" --repo "$GITHUB_REPOSITORY" --name larp-nomesh-v0.7.1-test-win64 --dir incoming
+          (cd incoming && sha256sum -c SHA256SUMS.txt)
+          unzip -t incoming/larp-nomesh-v0.7.1-test-win64.zip
+          test "$(unzip -p incoming/larp-nomesh-v0.7.1-test-win64.zip BUILD-COMMIT.txt | tr -d '\r\n')" = "$SOURCE_SHA"
+          python - <<'PY'
+          from zipfile import ZipFile
+          from pathlib import Path
+          import hashlib
+          source = Path('incoming/larp-nomesh-v0.7.1-test-win64.zip')
+          target = Path('dist/larp-nomesh-v0.7.1-win64.zip')
+          with ZipFile(source) as before, ZipFile(target, 'w') as after:
+              for entry in before.infolist():
+                  data = b'0.7.1\r\n' if entry.filename == 'VERSION.txt' else before.read(entry)
+                  after.writestr(entry, data)
+          with ZipFile(source) as before, ZipFile(target) as after:
+              assert before.namelist() == after.namelist()
+              assert after.testzip() is None
+              for name in before.namelist():
+                  if name != 'VERSION.txt':
+                      assert hashlib.sha256(before.read(name)).digest() == hashlib.sha256(after.read(name)).digest(), name
+              assert after.read('VERSION.txt').strip() == b'0.7.1'
+          PY
+          (cd dist && sha256sum larp-nomesh-v0.7.1-win64.zip > SHA256SUMS.txt)
+      - name: Publish v0.7.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'NOTES'
+          ## v0.7.1 — LARP NoMesh
+          
+          This release uses the LARP-based implementation. It includes a substantial round of compatibility, rendering, and stability work following community feedback on v0.7.0 and earlier releases.
+          
+          ### Changes
+          
+          - NoMesh compatibility and resource lifetime fixes, including legacy D3D12 barriers, cross-queue synchronization, and indirect mesh dispatch handling.
+          - Improved handling of shader and pipeline caches, persistent cache paths, memory pressure, and pipeline residency.
+          - Rendering fixes targeting lighting, shadows, reflections and visual artifacts.
+          - Updated temporal inputs and validation for frame generation and super resolution, including FSR, DLSS, XeSS, DittoSR and MVFG where supported. XeSS FG includes updated SDK 3.0.2 integration and more useful diagnostics.
+          - Windows package includes the matching launcher, shader replacements and required redistributable runtimes. Preserve your existing saves and cache; do not mix DLLs or shader replacements from different builds.
+          
+          ### What's next
+          
+          **The next version may be based on Vodka rather than LARP.** We are working on the Vodka migration separately; it needs further stability, rendering and performance work, so the next release may take some time. Thank you for your patience and all the detailed feedback.
+          
+          ### Testing and known limitations
+          
+          Windows x64 compilation and package integrity checks, D3D12 compatibility regression tests, benchmark system tests and DittoSR WARP smoke tests passed. Physical GPU gameplay coverage remains limited; this does not guarantee that all reported crashes, visual artifacts or frame-generation issues are resolved. On older GPUs, start with frame generation disabled if you encounter problems. Keep a working previous version and your cache and saves.
+          
+          Thanks to all contributors and testers, including @itszzshotz for the Pascal investigations and FidelityFX build fix. Please continue reporting your GPU, driver, settings and logs.
+          
+          NOTES
+          printf '\nBinary built from `%s`; merged into main as `%s` (identical source tree).\n' "$SOURCE_SHA" "$MERGE_SHA" >> release-notes.md
+          gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --target "$MERGE_SHA" --title "v0.7.1 — LARP NoMesh" --notes-file release-notes.md --latest dist/larp-nomesh-v0.7.1-win64.zip dist/SHA256SUMS.txt
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json tagName,isDraft,isPrerelease,assets,url
