@@ -72,3 +72,4 @@ larp-nomesh-v071-perf-visual.patch
 larp-nomesh-v071-heap-counted-mesh.patch
 larp-nomesh-v071-audio-fallback.patch
 larp-nomesh-v071-stream-budget.patch
+larp-nomesh-v071-elastic-stream-budget.patch
