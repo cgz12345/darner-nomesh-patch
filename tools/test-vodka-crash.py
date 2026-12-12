@@ -38,6 +38,7 @@ def extract(file, name, kind="fn"):
 
 
 parts = ["#![allow(dead_code)]", "use std::sync::Mutex;"]
+parts.extend(extract("pipeline/make.rs", name) for name in ["in_world_caps", "worker_lanes", "in_world_pipeline_lanes_preserve_requested_jobs_under_pressure"])
 parts.extend([extract("pager.rs", "auto_category_target"), extract("pager.rs", "auto_category_target_only_lowers_small_cards_without_an_asked_budget")])
 barrier_names = ("ACCESS_COPY_SOURCE", "ACCESS_COPY_DEST", "ACCESS_SHADER_RESOURCE", "LAYOUT_COMMON", "LAYOUT_COPY_SOURCE", "LAYOUT_COPY_DEST", "LAYOUT_UNORDERED_ACCESS", "ALL_SUBRESOURCES", "WHOLE")
 parts.extend(["mod barriers {", *(extract("barriers.rs", name, "const") for name in barrier_names), *(extract("barriers.rs", name) for name in ["holds", "subresource_in_range", "resolve_subresource_layout"]), "}"])

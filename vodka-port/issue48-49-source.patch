@@ -1,0 +1,221 @@
+diff --git a/crates/larp-gpu/src/pipeline/make.rs b/crates/larp-gpu/src/pipeline/make.rs
+index 243af6d..02f75e8 100644
+--- a/crates/larp-gpu/src/pipeline/make.rs
++++ b/crates/larp-gpu/src/pipeline/make.rs
+@@ -1801,7 +1801,7 @@ fn start(p: &Arc<Pending>, priority: u8) {
+         if new {
+             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+         }
+-        if priority == REQUESTED {
++        if priority == REQUESTED || !bulk_building() {
+             AVAILABLE.notify_all();
+         } else {
+             AVAILABLE.notify_one();
+@@ -1809,32 +1809,46 @@ fn start(p: &Arc<Pending>, priority: u8) {
+     }
+ }
+ 
+-/// How many pipeline workers may run concurrently during active gameplay
+-/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T),
+-/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
+-fn in_world_worker_cap() -> usize {
+-    static CAP: OnceLock<usize> = OnceLock::new();
+-    *CAP.get_or_init(|| {
+-        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+-        let default = (logical / 6).clamp(1, 3);
+-        let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
+-            .ok()
+-            .and_then(|s| s.trim().parse::<usize>().ok())
+-            .map(|n| n.max(1))
+-            .unwrap_or(default);
+-        tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
+-        cap
+-    })
++fn in_world_caps(logical: usize, asked: Option<usize>) -> (usize, usize) {
++    let background = asked.unwrap_or((logical / 6).clamp(1, 3)).clamp(1, 32);
++    let requested = (logical / 3).clamp(2, 3).max(background);
++    (background, requested)
+ }
+ 
+-fn in_world_requested_cap() -> usize {
+-    static CAP: OnceLock<usize> = OnceLock::new();
+-    *CAP.get_or_init(|| {
++fn in_world_caps_current() -> (usize, usize) {
++    static CAPS: OnceLock<(usize, usize)> = OnceLock::new();
++    *CAPS.get_or_init(|| {
+         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
++        let asked = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
++            .ok().and_then(|n| n.trim().parse().ok());
++        let (background, requested) = in_world_caps(logical, asked);
++        tracing::info!(background, requested, logical, "host pipeline workers: in-world concurrency caps");
++        (background, requested)
+     })
+ }
+ 
++fn worker_lanes(worker: usize, bulk: bool, memory_ok: bool, caps: (usize, usize)) -> (bool, bool) {
++    let background = (bulk || worker < caps.0) && memory_ok;
++    let requested = bulk || worker < caps.1;
++    (background, requested)
++}
++
++#[test]
++fn in_world_pipeline_lanes_preserve_requested_jobs_under_pressure() {
++    assert_eq!(in_world_caps(8, None), (1, 2));
++    assert_eq!(in_world_caps(12, None), (2, 3));
++    assert_eq!(in_world_caps(32, None), (3, 3));
++    assert_eq!(in_world_caps(8, Some(4)), (4, 4));
++    assert_eq!(in_world_caps(8, Some(0)), (1, 2));
++    let caps = in_world_caps(8, None);
++    assert_eq!(worker_lanes(0, false, true, caps), (true, true));
++    assert_eq!(worker_lanes(1, false, true, caps), (false, true));
++    assert_eq!(worker_lanes(1, false, false, caps), (false, true));
++    assert_eq!(worker_lanes(2, false, true, caps), (false, false));
++    assert_eq!(worker_lanes(7, true, true, caps), (true, true));
++    assert_eq!(worker_lanes(7, true, false, caps), (false, true));
++}
++
+ /// Whether burst worker `index` leaves once the startup menu hold ends
+ /// (`index >= steady && !holding`).
+ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
+@@ -1843,21 +1857,19 @@ fn leaves(index: usize, steady: usize, holding: bool) -> bool {
+ 
+ fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
+     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+-    let cap = in_world_worker_cap();
+-    let req_cap = in_world_requested_cap();
++    let caps = in_world_caps_current();
+     loop {
+         if leaves(worker, steady, holding_input()) {
+             queue.done(worker);
+             return None;
+         }
+-        // MiniXS #501: during gameplay (!bulk_building()), cap background QUEUED
+-        // workers to `in_world_worker_cap()` (2 on 6C/12T), while letting up to
+-        // `req_cap` (4 on 6C/12T) drain on-screen REQUESTED pipelines quickly.
+-        let popped = if bulk_building() || worker < cap {
++        let (background, requested) = worker_lanes(worker, bulk_building(), background_allowed(worker), caps);
++        let popped = if background {
+             queue.pop(worker)
+-        } else if worker < req_cap {
++        } else if requested {
+             queue.pop_requested(worker)
+         } else {
++            queue.done(worker);
+             None
+         };
+         if let Some(p) = popped {
+@@ -1974,7 +1986,7 @@ fn avail_memory_headroom() -> Option<(u64, u64)> {
+ }
+ 
+ /// The commit/physical RAM headroom under which bulk compilation is throttled to
+-/// [`THROTTLED_WORKERS`] ([`wait_for_commit_headroom`], and offline
++/// [`THROTTLED_WORKERS`] ([`background_allowed`], and offline
+ /// [`effective_compile_slots`]).
+ const COMMIT_LOW_BYTES: u64 = 2 << 30;
+ /// The workers that keep compiling while memory headroom is low.
+@@ -1984,7 +1996,7 @@ const THROTTLED_WORKERS: usize = 2;
+ /// `prepare-shaders --pipelines`) may compile at once with
+ /// `commit_headroom` bytes left: all of them when it is not known or at
+ /// [`COMMIT_LOW_BYTES`] and over, [`THROTTLED_WORKERS`] under it, as a
+-/// run's bulk compile ([`wait_for_commit_headroom`]). Never none.
++/// run's bulk compile ([`background_allowed`]). Never none.
+ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Option<u64>) -> usize {
+     let max = max_threads.max(1);
+     match commit_headroom {
+@@ -1993,51 +2005,31 @@ pub(crate) fn effective_compile_slots(max_threads: usize, commit_headroom: Optio
+     }
+ }
+ 
+-/// Issue #129 / #239 / PR #209: during bulk first-time pipeline compilation,
+-/// cap extra workers (`worker >= 2`) if Windows commit headroom OR available
+-/// physical RAM drops below 2 GiB until both recover above 3 GiB (or bulk
+-/// compilation ends), preventing OOM / pagefile thrashing without deadlocking
+-/// popped jobs.
+-fn wait_for_commit_headroom(worker: usize) {
+-    const RESUME_BYTES: u64 = 3 << 30;
+-    const SAMPLE_STRIDE: u64 = 8;
+-
+-    static CHECKS: AtomicU64 = AtomicU64::new(0);
+-    static THROTTLED: AtomicBool = AtomicBool::new(false);
+-    static WARNED: AtomicBool = AtomicBool::new(false);
++fn compilation_pressure(previous: bool, physical: Option<u64>, commit: Option<u64>) -> bool {
++    let floor = if previous { 3_u64 << 30 } else { 2_u64 << 30 };
++    physical.is_some_and(|n| n < floor) || commit.is_some_and(|n| n < floor)
++}
+ 
++fn background_allowed(worker: usize) -> bool {
+     if worker < THROTTLED_WORKERS {
+-        return;
+-    }
+-    let already = THROTTLED.load(Ordering::Relaxed);
+-    if !already && !CHECKS.fetch_add(1, Ordering::Relaxed).is_multiple_of(SAMPLE_STRIDE) {
+-        return;
+-    }
+-    let Some((mut commit, mut phys)) = avail_memory_headroom() else {
+-        return;
+-    };
+-    if !already && commit >= COMMIT_LOW_BYTES && phys >= COMMIT_LOW_BYTES {
+-        return;
+-    }
+-    THROTTLED.store(true, Ordering::Relaxed);
+-    if !WARNED.swap(true, Ordering::Relaxed) {
+-        tracing::warn!(
+-            avail_commit_mb = commit >> 20,
+-            avail_phys_mb = phys >> 20,
+-            "host pipeline workers: low Windows memory headroom; throttling bulk compile to 2 workers until memory drains"
+-        );
++        return true;
+     }
+-    while (commit < RESUME_BYTES || phys < RESUME_BYTES) && bulk_building() {
+-        std::thread::sleep(Duration::from_millis(100));
+-        match avail_memory_headroom() {
+-            Some((c, p)) => {
+-                commit = c;
+-                phys = p;
+-            }
+-            None => break,
++    static PRESSURE: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
++    let mut sample = PRESSURE.lock().unwrap_or_else(|e| e.into_inner());
++    if let Some((at, pressure)) = *sample {
++        if at.elapsed() < Duration::from_millis(100) {
++            return !pressure;
+         }
+     }
+-    THROTTLED.store(false, Ordering::Relaxed);
++    let (commit, physical) = avail_memory_headroom().map_or((None, None), |(c, p)| (Some(c), Some(p)));
++    let previous = sample.is_some_and(|(_, pressure)| pressure);
++    let pressure = compilation_pressure(previous, physical, commit);
++    if pressure != previous {
++        tracing::info!(pressure, physical_mib = ?physical.map(|n| n >> 20), commit_mib = ?commit.map(|n| n >> 20),
++            "pipeline compilation: background concurrency memory gate");
++    }
++    *sample = Some((Instant::now(), pressure));
++    !pressure
+ }
+ 
+ /// Whether bulk startup/loading pipeline compilation is active (menu hold or
+@@ -2305,18 +2297,16 @@ fn workers() -> bool {
+                             WORKERS.fetch_sub(1, Ordering::Relaxed);
+                             return;
+                         }
+-                        let bulk = bulk_building();
+-                        sync_worker_priority(bulk, &mut current_bulk);
+-                        if !bulk {
+-                            sync_driver_compiler_priority(false);
+-                        } else {
+-                            wait_for_commit_headroom(i);
+-                        }
+                         let asked = Instant::now();
+                         let Some(p) = next(i, steady) else {
+                             WORKERS.fetch_sub(1, Ordering::Relaxed);
+                             return;
+                         };
++                        let bulk = bulk_building();
++                        sync_worker_priority(bulk, &mut current_bulk);
++                        if !bulk {
++                            sync_driver_compiler_priority(false);
++                        }
+                         let began = Instant::now();
+                         BUSY.fetch_add(1, Ordering::Relaxed);
+                         p.make();
