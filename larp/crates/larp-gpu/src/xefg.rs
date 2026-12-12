@@ -144,8 +144,7 @@ static VERSION: OnceLock<String> = OnceLock::new();
 /// The multiplier asked for (`LARP_XESS_FG` or `settings.ini` `frame_generator = xess`:
 /// 2 to 4; anything else: off).
 fn asked() -> u32 {
-    static ASKED: OnceLock<u32> = OnceLock::new();
-    *ASKED.get_or_init(|| match std::env::var("LARP_XESS_FG") {
+    match std::env::var("LARP_XESS_FG") {
         Ok(v) if !v.trim().is_empty() => v
             .trim()
             .trim_end_matches(['x', 'X'])
@@ -154,12 +153,30 @@ fn asked() -> u32 {
             .filter(|n| (2..=4).contains(n))
             .unwrap_or(0),
         _ => crate::dlssfg::asked_xess_multiplier(),
-    })
+    }
+}
+
+static STARTUP_REQUEST: OnceLock<u32> = OnceLock::new();
+static STARTUP_FAILURE: OnceLock<String> = OnceLock::new();
+
+fn startup_failure(reason: String) {
+    tracing::warn!(%reason, "XeSS frame generation: initialization failed");
+    let _ = STARTUP_FAILURE.set(reason);
+}
+
+pub(crate) fn unavailable_status() -> String {
+    if let Some(reason) = STARTUP_FAILURE.get() {
+        format!("XeSS FG: {reason}")
+    } else if STARTUP_REQUEST.get() == Some(&0) {
+        "XeSS FG: enabled for next launch; restart required".to_owned()
+    } else {
+        "XeSS FG: waiting for swap chain initialization".to_owned()
+    }
 }
 
 /// XeSS frame generation is asked for in this run (the upscaler dispatch then gathers its inputs).
 pub(crate) fn on() -> bool {
-    asked() > 0
+    STARTUP_REQUEST.get().copied().unwrap_or_else(asked) > 0
 }
 
 /// Intel's swap chain presents in this run (made at the swap chain's creation). Read without [`RUNNING`]'s lock: the
@@ -382,13 +399,17 @@ pub(crate) fn swap_chain(
     hwnd: HWND,
     desc: &DXGI_SWAP_CHAIN_DESC1,
 ) -> Option<IDXGISwapChain3> {
-    if !on() {
+    let requested = *STARTUP_REQUEST.get_or_init(asked);
+    if requested == 0 { return None; }
+    let Some(api) = api() else {
+        startup_failure(API.get().and_then(|r| r.as_ref().err()).cloned().unwrap_or_else(|| "SDK unavailable".to_owned()));
         return None;
-    }
-    let api = api()?;
+    };
     let mut xell = null_mut();
     // SAFETY: the host device and room for the handle.
-    if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
+    let code = unsafe { (api.xell_create)(device.as_raw(), &mut xell) };
+    if code != SUCCESS || xell.is_null() {
+        startup_failure(format!("XeLL context creation failed (code {code})"));
         tracing::warn!("XeSS frame generation: XeLL could not be made; presenting without it");
         return None;
     }
@@ -398,7 +419,9 @@ pub(crate) fn swap_chain(
     unsafe { (api.xell_sleep_mode)(xell, &SleepParams { minimum_interval_us: 0, bits: 1 }) };
     let mut fg = null_mut();
     // SAFETY: as above.
-    if unsafe { (api.create)(device.as_raw(), &mut fg) } != SUCCESS || fg.is_null() {
+    let code = unsafe { (api.create)(device.as_raw(), &mut fg) };
+    if code != SUCCESS || fg.is_null() {
+        startup_failure(format!("FG context creation failed (code {code})"));
         tracing::warn!("XeSS frame generation: not supported on this device; presenting without it");
         return None;
     }
@@ -427,13 +450,14 @@ pub(crate) fn swap_chain(
         if code == SUCCESS { (api.swap_chain_ptr)(fg, &IDXGISwapChain4::IID, &mut chain) } else { code }
     };
     if code != SUCCESS || chain.is_null() {
+        startup_failure(format!("swap chain initialization failed (code {code})"));
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
         return None;
     }
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.
     unsafe { (api.properties)(fg, &mut props) };
-    let interpolated = (asked() - 1).min(props.max_supported_interpolations.max(1));
+    let interpolated = (requested - 1).min(props.max_supported_interpolations.max(1));
     let most = props.max_supported_interpolations.saturating_add(1);
     let actual = interpolated.saturating_add(1);
     if asked() > most {
@@ -455,6 +479,7 @@ pub(crate) fn swap_chain(
     let swap_chain: IDXGISwapChain3 = match unsafe { IDXGISwapChain4::from_raw(chain) }.cast() {
         Ok(sc) => sc,
         Err(e) => {
+            startup_failure(format!("swap chain interface unavailable: {e}"));
             tracing::warn!(error = %e, "XeSS frame generation: swap chain did not cast to IDXGISwapChain3; presenting without it");
             return None;
         }
@@ -633,7 +658,13 @@ fn sleep(api: &Api, r: &mut Running) {
 fn set_enabled(api: &Api, r: &mut Running, on: bool) {
     if r.enabled != on {
         // SAFETY: a live context.
-        unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        let code = unsafe { (api.set_enabled)(r.fg, u32::from(on)) };
+        if code != SUCCESS {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Relaxed) { tracing::warn!(code, on, "XeSS FG enable/disable failed"); }
+            SHOWN_EACH.store(0, Relaxed);
+            return;
+        }
         r.enabled = on;
         if !on {
             r.meter.pauses += 1;

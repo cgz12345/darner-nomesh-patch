@@ -306,8 +306,8 @@ pub fn status() -> String {
         return crate::xefg::status().map_or_else(|| "XeSS FG: waiting for valid frame inputs (restart to change generator)".to_owned(),
             |(version, count)| format!("XeSS FG {version}: {count}x"));
     }
-    if ASKED_GENERATOR.load(Relaxed) == 5 {
-        return "XeSS FG: restart required; if not available check libxess_fg.dll and play.log".to_owned();
+    if asked_xess_multiplier() > 0 {
+        return crate::xefg::unavailable_status();
     }
     let asked = asked();
     if asked == 0 {

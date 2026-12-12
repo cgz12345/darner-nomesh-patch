@@ -457,12 +457,15 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
 }
 
 fn refresh_drawn_commit_guard() {
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+    let Some(commit) = SystemCommit::sample() else { return };
+    if commit.headroom() >= LOW_COMMIT_HEADROOM_BYTES {
+        if DRAWN_COMMIT_LOW.swap(false, Ordering::Relaxed) {
+            DRAWN_COMMIT_WARNED.store(false, Ordering::Relaxed);
+            tracing::info!("pipelines: Windows commit headroom recovered; resuming drawn-pipeline retention");
+        }
         return;
     }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
+    if drawn_commit_headroom_low(commit.headroom()) {
         DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
         if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -1680,7 +1683,7 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                    if keep_drawn_pipelines_enabled() && (drawn_commit_headroom_low(commit.headroom()) || DRAWN_COMMIT_LOW.load(Ordering::Relaxed)) {
                         refresh_drawn_commit_guard();
                     }
                 }
