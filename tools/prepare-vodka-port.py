@@ -111,7 +111,7 @@ def materialize(vodka, destination, ledger, omit_manual=False):
     if not omit_manual:
         git(destination, "init", "-q")
         try:
-            for patch in (*MANUAL, *(str(p.relative_to(REPO)) for p in sorted((REPO / "vodka-port").glob("upstream-061-*.patch"))), "vodka-port/issue48-49-source.patch"):
+            for patch in (*MANUAL, *(str(p.relative_to(REPO)) for p in sorted((REPO / "vodka-port").glob("upstream-061-*.patch"))), "vodka-port/issue48-49-source.patch", "vodka-port/fg-inputs-source.patch"):
                 git(destination, "apply", "--check", str(REPO / patch))
                 git(destination, "apply", str(REPO / patch))
                 git(destination, "apply", "--reverse", "--check", str(REPO / patch))

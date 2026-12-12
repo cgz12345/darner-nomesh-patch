@@ -42,6 +42,7 @@ jobs:
           name: migration-ledger
           path: migration.json
   check:
+    needs: launcher
     runs-on: windows-2025
     timeout-minutes: 55
     steps:
@@ -122,12 +123,16 @@ jobs:
           cargo build --locked --release -p larp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (-not (Test-Path target/release/vodka.exe)) { throw 'Vodka executable not produced' }
+      - uses: actions/download-artifact@v4
+        with:
+          name: vodka-nomesh-multilingual-launcher
+          path: launcher-dist
       - name: Package portable comparison candidate
         shell: pwsh
         run: |
           $stage = Join-Path $PWD 'dist/vodka-071'
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item vodka-integration/target/release/vodka.exe $stage
+          Copy-Item vodka-integration/target/release/vodka.exe, launcher-dist/vodka-launcher.exe $stage
           Copy-Item vodka-integration/target/shader-replace $stage -Recurse
           Copy-Item vodka-integration/LICENSE $stage
           Copy-Item examples/Play-LARP-NoMesh.cmd, examples/Launch-LARP-NoMesh.ps1 $stage
@@ -137,7 +142,7 @@ jobs:
           & vodka-integration/scripts/get-runtimes.ps1 -Destination $stage
           $env:GITHUB_SHA | Set-Content -Encoding ascii "$stage/BUILD-COMMIT.txt"
           '0.7.1-vodka-0.6.1-test' | Set-Content -Encoding ascii "$stage/VERSION.txt"
-          $required = @('vodka.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','shader-replace','fsr/amd_fidelityfx_loader_dx12.dll','xess/libxess.dll','xess/libxess_fg.dll','xess/libxell.dll','BUILD-COMMIT.txt')
+          $required = @('vodka.exe','vodka-launcher.exe','Play-LARP-NoMesh.cmd','Launch-LARP-NoMesh.ps1','D3D12/D3D12Core.dll','shader-replace','fsr/amd_fidelityfx_loader_dx12.dll','fsr/amd_fidelityfx_upscaler_dx12.dll','fsr/amd_fidelityfx_framegeneration_dx12.dll','dlss/nvngx_dlss.dll','streamline/sl.interposer.dll','streamline/sl.dlss_g.dll','streamline/nvngx_dlssg.dll','mfg/MFGUnlocker.dll','xess/libxess.dll','xess/libxess_fg.dll','xess/libxell.dll','BUILD-COMMIT.txt')
           foreach ($path in $required) {
             if (-not (Test-Path "$stage/$path")) { throw "Missing package item: $path" }
           }
