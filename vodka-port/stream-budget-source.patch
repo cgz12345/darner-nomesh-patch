@@ -1,0 +1,24 @@
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -304,7 +304,7 @@
+     }
+     let available = if process_budget == 0 { physical } else { process_budget.min(physical) };
+     let base = available / 3;
+-    let budget = if ((6 << 30)..(8 << 30)).contains(&physical) && process_budget >= (4 << 30) {
++    let budget = if ((5500 << 20)..(8 << 30)).contains(&physical) && process_budget >= (4 << 30) {
+         base.max(2400 << 20)
+     } else {
+         base
+@@ -2121,6 +2121,11 @@
+         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
+         assert_eq!(auto_category_target(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
+         assert_eq!(auto_category_target(0, 6 << 30, 8 << 30), 2 << 30);
++        assert_eq!(auto_category_target(0, 5335 * MIB, 6103 * MIB), 2400 * MIB);
++        assert_eq!(auto_category_target(0, 4500 * MIB, 5980 * MIB), 2400 * MIB);
++        assert_eq!(auto_category_target(0, 4500 * MIB, 5120 * MIB), 1500 * MIB);
++        assert_eq!(auto_category_target(0, 3 << 30, 6103 * MIB), 1 << 30);
++        assert_eq!(auto_category_target(1778 * MIB, 5335 * MIB, 6103 * MIB), 1778 * MIB);
+         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30), 0);
+         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30), 0);
+         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30), 0);
